@@ -1,0 +1,42 @@
+[package]
+name = "gallery-faces"
+description = "Gallery people domain and the FaceEngine trait"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = ["tract"]
+# Pure-Rust ONNX inference (default engine).
+tract = ["dep:tract-onnx"]
+# ONNX Runtime, loaded dynamically at run time (`ORT_DYLIB_PATH` or
+# `faces.ort_library`); no binaries are bundled or downloaded at build time.
+ort = ["dep:ort"]
+
+[dependencies]
+gallery-db.workspace = true
+gallery-types = { workspace = true, features = ["sqlite"] }
+image = { version = "0.25.10", default-features = false }
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+unicode-normalization.workspace = true
+tract-onnx = { version = "0.23.11", default-features = false, optional = true }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-20"], optional = true }
+
+[dev-dependencies]
+gallery-auth.workspace = true
+gallery-library.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+proptest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

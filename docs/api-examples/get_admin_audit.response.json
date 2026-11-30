@@ -1,0 +1,15 @@
+{
+  "items": [
+    {
+      "id": 9001,
+      "at": "2024-05-17T09:29:30Z",
+      "user_id": 1,
+      "device_id": null,
+      "action": "device_paired",
+      "target": "device:3",
+      "ip": "192.0.2.10",
+      "success": true
+    }
+  ],
+  "next": "eyJrIjoxNzE1OTM4MjAwMDAwLCJpZCI6MTIzNH0"
+}

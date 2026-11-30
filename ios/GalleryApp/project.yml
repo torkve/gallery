@@ -1,0 +1,77 @@
+# XcodeGen spec (https://github.com/yonaskolb/XcodeGen). Generate the project with
+#   brew install xcodegen && cd ios/GalleryApp && xcodegen generate
+# (CI does this on a GitHub macOS runner: .github/workflows/ios.yml, ios/SETUP.md).
+# DEVELOPMENT_TEAM, signing style, provisioning profiles, GALLERY_BUNDLE_ID,
+# GALLERY_SERVER_ORIGIN and the build number live in Config/*.xcconfig so CI can inject
+# them (Config/Signing.xcconfig, git-ignored) without touching this file.
+name: GalleryBackup
+configFiles:
+  Debug: Config/Debug.xcconfig
+  Release: Config/Release.xcconfig
+options:
+  bundleIdPrefix: org.gallery
+  developmentLanguage: en
+  createIntermediateGroups: true
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    # GALLERY_BUNDLE_ID, GALLERY_SERVER_ORIGIN, DEVELOPMENT_TEAM, CODE_SIGN_STYLE and
+    # CURRENT_PROJECT_VERSION come from Config/Base.xcconfig (defaults) and
+    # Config/Signing.xcconfig (yours / CI's). Do not set them here: a project-level value
+    # would override the xcconfig.
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    LOCALIZATION_PREFERS_STRING_CATALOGS: NO
+packages:
+  GalleryCore:
+    path: ../GalleryCore
+targets:
+  GalleryBackup:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: App
+      - path: Shared
+    dependencies:
+      - package: GalleryCore
+      - target: GalleryUploadExtension
+        embed: true
+        codeSign: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(GALLERY_BUNDLE_ID)
+        INFOPLIST_FILE: App/Info.plist
+        PROVISIONING_PROFILE_SPECIFIER: $(PP_APP)
+        CODE_SIGN_ENTITLEMENTS: App/GalleryBackup.entitlements
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SUPPORTS_MACCATALYST: NO
+  GalleryUploadExtension:
+    # ExtensionKit extension for the PhotoKit background resource upload extension point
+    # (com.apple.photos.background-upload, iOS 26.1+). Embedded in the app's Extensions folder.
+    type: extensionkit-extension
+    platform: iOS
+    deploymentTarget: "26.1"
+    sources:
+      - path: UploadExtension
+      - path: Shared
+    dependencies:
+      - package: GalleryCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(GALLERY_BUNDLE_ID).upload
+        INFOPLIST_FILE: UploadExtension/Info.plist
+        PROVISIONING_PROFILE_SPECIFIER: $(PP_UPLOAD)
+        CODE_SIGN_ENTITLEMENTS: UploadExtension/GalleryUploadExtension.entitlements
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) GALLERY_UPLOAD_EXTENSION
+schemes:
+  GalleryBackup:
+    build:
+      targets:
+        GalleryBackup: all
+        GalleryUploadExtension: all
+    run:
+      config: Debug

@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#1f6feb">
+  <title>Gallery</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icons/icon.svg">
+  <link rel="stylesheet" href="/css/app.css">
+  <link rel="modulepreload" href="/js/core/dom.js">
+  <link rel="modulepreload" href="/js/core/api.js">
+  <link rel="modulepreload" href="/js/core/router.js">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <div id="app" class="boot" aria-busy="true">
+    <p class="boot-message">Gallery</p>
+  </div>
+  <noscript><p class="noscript">Gallery needs JavaScript.</p></noscript>
+
+  <!-- Live regions: screen-reader announcements and toasts (see js/core/ui/toast.js). -->
+  <div id="announcer" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
+  <div id="toasts" class="toasts" role="region" aria-live="polite"></div>
+
+  <!--
+    Templates are cloned with fromTemplate() (js/core/dom.js). Elements with a
+    data-slot attribute are returned by name. Never put user data into templates as
+    markup: fill slots with textContent / h().
+  -->
+  <template id="tpl-shell">
+    <a class="skip-link" href="#main" data-slot="skip">Skip to content</a>
+    <header class="topbar">
+      <button type="button" class="icon-button nav-toggle" data-slot="navToggle" aria-controls="nav" aria-expanded="false"></button>
+      <a class="brand" href="/" data-slot="brand"></a>
+      <div class="topbar-actions" data-slot="actions"></div>
+    </header>
+    <div class="layout">
+      <nav id="nav" class="sidenav" data-slot="nav"></nav>
+      <div class="nav-scrim" data-slot="scrim" hidden></div>
+      <main id="main" class="main" tabindex="-1" data-slot="main"></main>
+    </div>
+  </template>
+
+  <template id="tpl-public">
+    <main id="main" class="public-main" tabindex="-1" data-slot="main"></main>
+    <footer class="public-footer" data-slot="footer"></footer>
+  </template>
+</body>
+</html>

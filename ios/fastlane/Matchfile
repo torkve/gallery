@@ -1,0 +1,11 @@
+# fastlane match: certificates and provisioning profiles stored (encrypted) in a git
+# repo, so signing is fully headless on the CI macOS runner.
+git_url ENV["MATCH_GIT_URL"]
+storage_mode "git"
+
+# The app and its PhotoKit upload extension are managed together.
+app_identifier [ENV["IOS_BUNDLE_ID"], "#{ENV['IOS_BUNDLE_ID']}.upload"]
+team_id ENV["APPLE_TEAM_ID"]
+
+# `type` is overridden per lane (development / appstore / adhoc).
+type "development"

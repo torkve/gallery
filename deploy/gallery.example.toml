@@ -1,0 +1,312 @@
+# Gallery server configuration (gallery.toml), default location /etc/gallery/gallery.toml
+# (override with --config or $GALLERY_CONFIG).
+#
+# Every key of crates/gallery-server/src/config.rs is listed. Keys not marked "required"
+# show their default value; commented-out keys have no default value (unset) or a
+# computed default described next to them. Unknown keys are rejected at start, so a
+# typo fails loudly instead of being ignored.
+#
+# Check a file without starting the server (TOML syntax, unknown keys, value ranges and
+# cross-field rules; never opens the database or the network):
+#   sudo -u gallery gallery --config /etc/gallery/gallery.toml models list
+# Not checked by that: whether default_timezone is a real IANA zone, whether the TLS
+# files and credentials are readable, and files mode on a unix listener — `serve`
+# reports those at start.
+
+# Required. Public origin of the server: https, a host, optionally a port; no path,
+# query, fragment or credentials. It is the WebAuthn relying party (passkeys are bound
+# to this host name), the origin the CSRF check compares `Origin` with, the `htu` every
+# DPoP proof must name, and the server address in pairing QR codes. The certificate for
+# this name must be publicly trusted (browsers and phones use system trust; there is no
+# self-signed mode). Changing it later invalidates every registered passkey.
+public_url = "https://photos.example.org"
+
+# Required. "IP:PORT" or "unix:/absolute/path.sock".
+# With tls.mode = "proxy" it must be a loopback address or a unix socket, so the plain
+# HTTP port is never reachable from the network. With tls.mode = "files" it must be TCP,
+# e.g. "0.0.0.0:443" or "[::]:443".
+listen = "127.0.0.1:8080"
+
+# Required: exactly one of the two modes.
+[tls]
+# Plain HTTP behind a reverse proxy that terminates TLS (Caddy, nginx: deploy/Caddyfile,
+# deploy/nginx-gallery.conf).
+mode = "proxy"
+# Peers whose X-Forwarded-For header is used to find the client address (rate limits,
+# audit log, session list). Exact IP addresses, no CIDR ranges. X-Forwarded-For is the
+# only forwarded header the server reads; scheme and host always come from public_url.
+# X-Forwarded-Proto, X-Forwarded-Host, Forwarded and X-Real-IP are never used.
+# Security notes:
+#  * Nothing is trusted implicitly: not loopback, not a unix-socket peer. With an empty
+#    list (and trust_unix_socket = false) every client appears with the proxy's
+#    address, so per-client limits act on all clients together; the server warns.
+#  * The client is the rightmost X-Forwarded-For entry that is not a trusted proxy;
+#    make the proxy overwrite (nginx: $remote_addr) rather than trust client values.
+trusted_proxies = ["127.0.0.1", "::1"]
+# With listen = "unix:…": trust X-Forwarded-For from the peers of that socket (the
+# proxy is whoever can connect: see socket_mode and the directory permissions).
+trust_unix_socket = false
+# Permission bits of the unix listener's socket file, set after binding whatever the
+# process umask: 0o660 lets the service user and its group (add the proxy's user to the
+# gallery group) connect. Ignored for TCP listeners.
+socket_mode = 0o660
+
+# Alternatively, terminate TLS in the server itself with PEM certificate files. TLS 1.3
+# and 1.2, HTTP/1.1 only (no HTTP/2 in this mode). The files are re-read when their
+# mtime or size changes (checked every 60 s) and on SIGHUP; a broken renewal keeps the
+# previous certificate and logs an error. Send SIGHUP to the main process only
+# (systemctl kill -s HUP --kill-who=main gallery); in proxy mode the server has no
+# SIGHUP handler and SIGHUP stops it. Binding port 443 needs CAP_NET_BIND_SERVICE
+# (deploy/systemd/tls-files.conf). Forwarded headers are never trusted in this mode.
+#   mode = "files"
+#   cert = "/etc/gallery/tls/fullchain.pem"
+#   key  = "/etc/gallery/tls/privkey.pem"
+
+# Required. Absolute paths.
+[paths]
+# gallery.db (+ -wal/-shm, -jobs.lock), backups/, models/ and companions/ (reference
+# face images sent by phones). The database is the only copy of all curation: back up.
+data_dir  = "/var/lib/gallery"
+# Disposable: thumbnails, previews, transcodes (derivatives/), map tiles (tiles/).
+# The derivative cache is bounded by [cache] derivatives_mb below. Rough estimate:
+# 0.5-1 MB per photo (a 2048 px preview and two thumbnails) plus the transcodes of
+# non-browser videos.
+cache_dir = "/var/cache/gallery"
+# Files of removed media, deleted after library.trash_retention_days. Keep it on the
+# same file system as the library so removing is a rename, and outside the library tree
+# or in a dot-directory (dot-directories are not scanned).
+trash_dir = "/srv/photos/.gallery-trash"
+# Upload staging (an absolute path). Must be on the same file system as the first
+# library root so that an import is an atomic rename. Default:
+# <first root>/.gallery-staging
+# staging_dir = "/srv/photos/.gallery-staging"
+
+# Required.
+[library]
+# Library roots (absolute). New files are placed in the first one; all of them are
+# scanned by the daily reconcile job and must be readable by the media worker (and
+# writable: removing a photo moves its file to trash_dir). The stored paths are
+# relative to these roots; after moving the files, change this list and re-point the
+# root with `gallery root move OLD NEW` (server stopped; docs/OPERATIONS.md "Moving the
+# library or the server").
+roots = ["/srv/photos"]
+# Placement of new files below the first root, from the local capture date (strftime
+# %Y, %m, %d), as Shotwell does. Name collisions get _1, _2 … — never overwritten.
+directory_pattern = "%Y/%m/%d"
+# Required. IANA zone for capture times without a UTC offset, and the zone
+# backup.daily_at is read in (daylight-saving aware).
+default_timezone = "Europe/Moscow"
+# Days a trashed item stays in the trash; then its files are deleted (unlinked) by the
+# daily trash_retention job, which also empties trash_dir of files older than this.
+trash_retention_days = 30
+# Write tags/rating/title/comment to .xmp sidecars next to the media
+# (`IMG_1.JPG.xmp`, read by digiKam and darktable), kept up to date by a background
+# job. Media files are never touched; sidecars written by other programs are never
+# replaced.
+xmp_sidecars = false
+
+[events]
+mode = "day"               # "day" (Shotwell rule, 04:00 boundary) or "smart"
+smart_gap_hours = 3.0      # smart: split a day at gaps longer than this
+smart_distance_km = 30.0   # smart: split when the location jumps further than this
+# Name unnamed automatic events after their dominant place (hourly). Each event is
+# named once; renaming or clearing a name afterwards sticks.
+auto_name = false
+
+[faces]
+# Detection, recognition and clustering. Needs the model files (`gallery models fetch`);
+# without them the server starts, logs a warning and face jobs wait. A running server
+# checks for the model files every 30 s and loads them without a restart.
+enabled = true
+# models_dir = "/var/lib/gallery/models"   # default: <data_dir>/models
+engine = "tract"                           # "tract" (pure Rust) or "ort" (ONNX Runtime;
+                                           # build with --features faces-ort)
+detector = "yunet-2026may"                 # catalogue ids: `gallery models list`
+recognizer = "sface-2021dec"               # changing it re-embeds every face
+# ort_library = "/usr/lib/libonnxruntime.so"  # engine = "ort" only (else $ORT_DYLIB_PATH)
+# Cosine-similarity thresholds (0..1). Unset = the recogniser's catalogue values
+# (sface-2021dec: match 0.42, cluster 0.48).
+# match_threshold = 0.42                   # above: suggested for a person (needs review)
+# cluster_threshold = 0.48                 # edge threshold of the clustering graph
+# auto_confirm_threshold = 0.75            # unset (default): suggestions always need
+                                           # review; must be >= match_threshold
+min_quality = 0.45                         # lower-quality faces are stored, not matched
+min_cluster_size = 3                       # smallest cluster shown
+detect_edge = 1280                         # detector input, longest side (160..4096)
+detect_score = 0.7                         # minimum detector score
+
+[workers]
+# Threads of the CPU-heavy job pool (faces, hashing jobs) and, separately, of
+# upload/import hashing. Default: half the CPU cores (at least 1) for each.
+# cpu_threads = 4
+# Concurrent sandboxed media-worker processes (decoding, thumbnails, ffmpeg).
+media_workers = 2
+# Per-request wall-clock limit, waiting for a free worker included; the worker's
+# process group is killed when it is exceeded while the request runs.
+# Video transcodes have their own limits instead (transcode_* below).
+media_worker_timeout_secs = 300
+# RLIMIT_AS of a media worker and its ffmpeg children, MiB. Caps what a malicious or
+# broken file can make a decoder allocate.
+media_worker_memory_mb = 2048
+# RLIMIT_CPU of a media worker and its ffmpeg children, seconds (the worker retires
+# itself after half of it). CPU time counts across threads. Transcodes run in separate
+# workers with transcode_cpu_secs instead.
+media_worker_cpu_secs = 600
+# Media worker executable. Default: this `gallery` binary, run as `gallery media-worker`.
+# media_worker_program = "/usr/local/bin/gallery"
+# ffmpeg / ffprobe executables. Default: looked up on PATH.
+# ffmpeg_path = "/usr/bin/ffmpeg"
+# ffprobe_path = "/usr/bin/ffprobe"
+# `-threads` of every ffmpeg run (1..=16).
+ffmpeg_threads = 2
+# Wall-clock limit of one ffprobe / poster-frame run, seconds.
+ffmpeg_timeout_secs = 600
+# Concurrent video transcodes (browser-playable H.264/AAC copies), each in its own
+# sandboxed worker.
+transcode_workers = 1
+# Wall-clock limit of one transcode, seconds (6 h: a multi-hour video still finishes,
+# a runaway ffmpeg is killed).
+transcode_timeout_secs = 21600
+# RLIMIT_CPU of a transcoding worker and its ffmpeg, seconds of CPU time over all
+# threads. Default: transcode_timeout_secs * ffmpeg_threads.
+# transcode_cpu_secs = 43200
+
+# Concurrency per job kind (>= 1), overriding the kind's default; honoured for every
+# job kind. An unknown kind stops `gallery serve` at start-up with the list of kinds
+# (derivatives, transcode, sha256_backfill, staging_gc, reconcile, trash_retention,
+# db_backup, geo, faces, xmp_sidecar, event_auto_name, …).
+[workers.job_concurrency]
+# derivatives = 2      # default: workers.media_workers
+# faces = 2
+
+[cache]
+# Size budget of the derivative cache (thumbnails, previews, transcodes, face crops in
+# paths.cache_dir/derivatives), MiB. When new files take the cache above it, the least
+# recently used files are deleted down to 90 % of it (also checked at start-up and
+# every 10 minutes); 0 = unbounded.
+derivatives_mb = 20480
+
+[map]
+# The server fetches tiles for the browser (CSP img-src 'self'), so the tile provider
+# never sees the browser or which places are viewed. https only (http only for a
+# loopback host); exactly one {z}, {x} and {y}. Respect the provider's usage policy
+# (https://operations.osmfoundation.org/policies/tiles/).
+tile_url = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+attribution = "© OpenStreetMap contributors"
+tile_cache_mb = 512
+max_zoom = 19
+# Default: "gallery/<version> (self-hosted photo server tile cache)". Do not put personal
+# data here unless you mean to.
+# user_agent = "gallery/0.1 (self-hosted photo server tile cache)"
+max_concurrent_fetches = 2   # the OpenStreetMap policy allows 2
+fetches_per_minute = 600     # above it, stale tiles are served or the request gets 503
+fetch_timeout_secs = 10
+max_tile_kb = 1024
+
+[uploads]
+# Largest accepted file, MiB. Keep the reverse proxy's body limit at least this large.
+max_file_mb = 16384
+# Uploads are refused (507 insufficient_storage) when staging or the library would have
+# less free space than this, MiB.
+min_free_mb = 4096
+# Bytes a device (or a browser user) may have in staging at once, MiB.
+device_staging_quota_mb = 8192
+# Lifetime of an unfinished upload and of its Upload-Token, hours. A leaked token can
+# only append bytes that must hash to the declared SHA-256.
+token_ttl_hours = 24
+
+# Phone sync rules, sent to the apps by GET /api/v1/sync/state.
+[sync]
+album_tag_root = "Albums"    # albums map to tags below this root tag
+album_mapping = "tag"        # "tag" (Albums/<name>) or "event" (a manual event)
+favorite = "rating5"         # "rating5" or "flagged"
+upload_hidden = false        # upload assets hidden on the phone (as hidden media)
+screenshots = "include"      # "include", "exclude" or "tag" (tag Screenshots)
+bursts = "all"               # "all" frames (picked one flagged) or "picked_only"
+# Phone deletions move the item to the server trash (never purge) — only for items that
+# device uploaded itself and no other device links, and only if the user also enables
+# it in the app. A stolen phone with this on can trash what it uploaded.
+propagate_deletions = false
+max_deletions_per_call = 50  # more deletions in one call are rejected per item
+# Newly paired devices also get the narrow `people` scope (list people, link contacts
+# and albums, send contact photos as reference faces) when pairing names no scopes.
+people_scope_by_default = false
+
+[backup]
+# Daily online snapshot of gallery.db (SQLite backup API, integrity-checked). Any
+# file system works (no hard links needed). Default: <data_dir>/backups. Another disk is
+# better — add it to the unit's ReadWritePaths= (it is read-only to the service
+# otherwise) — and copy the snapshots off the machine (docs/OPERATIONS.md).
+# dir = "/var/lib/gallery/backups"
+# Local wall-clock time in library.default_timezone, HH:MM (stays put across
+# daylight-saving changes).
+daily_at = "03:30"
+# Snapshots older than this are deleted after each successful snapshot (scheduled or
+# `gallery backup`); the newest is always kept.
+retention_days = 14
+
+[auth]
+session_idle_minutes = 10080   # 7 days without use ends a browser session
+session_absolute_days = 30     # hard limit; also the cookie Max-Age
+reauth_minutes = 10            # window after a login in which sensitive operations
+                               # (passkeys, TOTP, recovery codes, pairing, user admin,
+                               # purge, password change) are allowed
+device_token_minutes = 10      # lifetime of a phone's DPoP-bound access token
+dpop_skew_secs = 60            # allowed clock difference for DPoP proofs
+# Key material. By default the server reads the systemd credentials gallery-pepper and
+# gallery-totp-key from $CREDENTIALS_DIRECTORY (LoadCredentialEncrypted= in
+# deploy/gallery.service). Explicit files take precedence; a configured file that cannot
+# be read stops the server. A key file next to the database protects nothing, so prefer
+# credentials. Without any pepper the server warns and hashes passwords without one;
+# without a TOTP key, TOTP secrets are stored unencrypted.
+# pepper_file = "/etc/gallery/pepper"
+# totp_key_file = "/etc/gallery/totp-key"
+# Require Android Key Attestation / iOS App Attest when pairing. Not implemented:
+# true is rejected at start.
+require_attestation = false
+# Local testing only: a password alone signs in when the account has no second factor,
+# and first-run setup accepts a password with the TOTP code left empty. Refused unless
+# the server listens on loopback (or a unix socket) with no trusted reverse proxy.
+# Turning it off again locks password-only accounts out until `gallery user reset`.
+allow_password_only = false
+# Audit-log entries older than this are deleted (checked every 10 minutes); 0 keeps
+# them forever.
+audit_retention_days = 365
+
+[limits]
+# Request admission, applied to every request before routing (docs/SECURITY.md
+# "Rate limits and abuse resistance"). 0 disables a limit.
+# Requests per minute and client address (IPv6 per /64; the address after
+# trusted_proxies processing). Above it: 429 with Retry-After. The web timeline loads
+# many thumbnails at once, so keep this generous.
+requests_per_minute = 6000
+# Requests in progress at once (a request counts until its response body is sent);
+# more are refused immediately with 503 + Retry-After.
+max_concurrent_requests = 512
+# Of those, at most this many per client address (IPv6 per /64): one slow reader cannot
+# hold the whole cap. Above it: 429 with Retry-After.
+max_concurrent_per_client = 64
+# Largest request body, KiB (0: no limit at all — JSON bodies are then buffered in
+# memory whatever their size, also on public routes; keep a limit). Upload chunks (PATCH /uploads/{id}) and external version
+# uploads (POST /media/{id}/versions) are exempt: they stream to disk under the
+# [uploads] limits.
+max_body_kb = 2048
+
+[import]
+# Shotwell import (docs/IMPORT.md). Used by `gallery import-shotwell` only.
+# shotwell_db = "/srv/import/photo.db"     # a COPY of Shotwell's photo.db (or --db)
+# shotwell_timezone = "Europe/Moscow"      # required for import-shotwell (or --timezone)
+# Prefix rewrites when Shotwell saw the files under another path (or --path-map):
+# [[import.path_map]]
+# from = "/home/user/Pictures"
+# to = "/srv/photos"
+
+[dev]
+# Development only; both are refused by release builds. Never enable in production.
+# Replace authentication with a stub that treats every request as the admin (or the
+# principal in X-Gallery-Dev-Principal). Also refused unless listening on loopback or a
+# unix socket with an empty trusted_proxies and trust_unix_socket = false; requests with
+# forwarding headers are refused.
+insecure_stub_auth = false
+# Cheap Argon2 parameters for tests.
+weak_password_hashing = false

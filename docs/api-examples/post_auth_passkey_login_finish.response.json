@@ -1,0 +1,10 @@
+{
+  "status": "second_factor_required",
+  "second_factor": [
+    "totp",
+    "passkey",
+    "recovery_code"
+  ],
+  "login_ticket": "lt_9wQ0cTzN1rKp",
+  "expires": "2024-05-17T09:35:00Z"
+}

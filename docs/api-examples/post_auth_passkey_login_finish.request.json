@@ -1,0 +1,14 @@
+{
+  "ceremony_id": "c_8sLq2VbN0yHw",
+  "credential": {
+    "id": "AaFdkcD4SuPjF-jwUoRwH8-ZHuY5RW46fsZmEvBX6RNKHaGtVzpATs06KQVheIOjYz-YneG4cmQOedzl0e0jF951ukx17Hl9jeGgWz5_DKZCO12p2-2LlzjK",
+    "rawId": "AaFdkcD4SuPjF-jwUoRwH8-ZHuY5RW46fsZmEvBX6RNKHaGtVzpATs06KQVheIOjYz-YneG4cmQOedzl0e0jF951ukx17Hl9jeGgWz5_DKZCO12p2-2LlzjK",
+    "type": "public-key",
+    "response": {
+      "clientDataJSON": "…",
+      "authenticatorData": "…",
+      "signature": "…",
+      "userHandle": "…"
+    }
+  }
+}

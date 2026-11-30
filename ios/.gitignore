@@ -1,0 +1,6 @@
+.toolchain/
+.build/
+.swiftpm/
+GalleryApp/*.xcodeproj/
+DerivedData/
+xcuserdata/

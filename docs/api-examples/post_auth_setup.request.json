@@ -1,0 +1,9 @@
+{
+  "setup_token": "K7Q2-M9XD-4TPA-W3ZR",
+  "ceremony_id": "c_5JvJ0r3f2aQx",
+  "proof": {
+    "method": "password",
+    "password": "correct horse battery staple",
+    "totp_code": "492039"
+  }
+}

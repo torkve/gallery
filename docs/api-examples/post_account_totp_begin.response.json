@@ -1,0 +1,8 @@
+{
+  "ceremony_id": "c_t0TpX2nQ",
+  "totp": {
+    "secret": "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
+    "otpauth_uri": "otpauth://totp/Gallery:anna?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP&issuer=Gallery&algorithm=SHA1&digits=6&period=30",
+    "qr_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 33 33\">…</svg>"
+  }
+}

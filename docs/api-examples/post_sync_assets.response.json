@@ -1,0 +1,15 @@
+{
+  "results": [
+    {
+      "local_id": "9F983DBA-EC35-42B8-8773-B597CF782EDD/L0/001",
+      "outcome": "applied",
+      "media_id": 1306
+    },
+    {
+      "local_id": "1B2C3D4E-0000-4F55-9A11-3E2B1C0D9F88/L0/001",
+      "outcome": "ignored",
+      "media_id": 1290
+    }
+  ],
+  "cursor": "ptok:AAAAAQAAAB4AAAAA"
+}

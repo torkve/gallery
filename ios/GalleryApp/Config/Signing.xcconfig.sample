@@ -1,0 +1,11 @@
+// Copy to Signing.xcconfig (git-ignored) or let CI generate it (fastlane writes it).
+// DEVELOPMENT_TEAM is your 10-character Apple Developer Team ID. PP_APP / PP_UPLOAD are
+// the provisioning-profile names fastlane match creates.
+GALLERY_BUNDLE_ID = com.example.gallery
+GALLERY_SERVER_ORIGIN = https:/$()/photos.example.org
+DEVELOPMENT_TEAM = ABCDE12345
+CODE_SIGN_STYLE = Manual
+CODE_SIGN_IDENTITY = Apple Distribution
+PP_APP = match AppStore com.example.gallery
+PP_UPLOAD = match AppStore com.example.gallery.upload
+CURRENT_PROJECT_VERSION = 1

@@ -1,0 +1,6 @@
+id=gallery-backup
+name=Gallery Backup (system install)
+version=@VERSION@
+versionCode=@VERSION_CODE@
+author=gallery
+description=Installs Gallery Backup as a persistent privileged app in /system/priv-app with its privapp-permissions whitelist.

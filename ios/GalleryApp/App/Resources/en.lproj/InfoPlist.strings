@@ -1,0 +1,4 @@
+"CFBundleDisplayName" = "Gallery Backup";
+"NSPhotoLibraryUsageDescription" = "Gallery Backup copies your photos and videos to your own gallery server and keeps albums, favourites and edits in sync.";
+"NSContactsUsageDescription" = "Only if you choose to link people: contact names and photos are sent to your gallery server as reference faces.";
+"NSCameraUsageDescription" = "The camera is used only to scan the pairing QR code shown by your gallery server.";

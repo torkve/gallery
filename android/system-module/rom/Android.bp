@@ -1,0 +1,37 @@
+// ROM integration variant (AOSP / LineageOS tree), e.g. vendor/gallery/Android.bp.
+// Copy app-system-release.apk next to this file as GalleryBackup.apk and the XMLs from
+// ../template/system/etc/, then add to the device makefile:
+//   PRODUCT_PACKAGES += GalleryBackup
+android_app_import {
+    name: "GalleryBackup",
+    apk: "GalleryBackup.apk",
+    // Keep the APK's own signature so later updates (adb install -r) are accepted.
+    presigned: true,
+    privileged: true,
+    dex_preopt: {
+        enabled: false,
+    },
+    required: [
+        "privapp-permissions-org.gallery.android.xml",
+        "gallery-backup-sysconfig.xml",
+        "default-permissions-org.gallery.android.xml",
+    ],
+}
+
+prebuilt_etc {
+    name: "privapp-permissions-org.gallery.android.xml",
+    src: "privapp-permissions-org.gallery.android.xml",
+    sub_dir: "permissions",
+}
+
+prebuilt_etc {
+    name: "gallery-backup-sysconfig.xml",
+    src: "gallery-backup.xml",
+    sub_dir: "sysconfig",
+}
+
+prebuilt_etc {
+    name: "default-permissions-org.gallery.android.xml",
+    src: "default-permissions-org.gallery.android.xml",
+    sub_dir: "default-permissions",
+}

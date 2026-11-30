@@ -1,0 +1,24 @@
+[package]
+name = "gallery-types"
+description = "Gallery domain types and wire DTOs (the frozen API contract)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# ToSql/FromSql impls for ids, enums and value types (enabled by gallery-db).
+sqlite = ["dep:rusqlite"]
+
+[dependencies]
+base64.workspace = true
+rusqlite = { workspace = true, optional = true }
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+unicode-normalization.workspace = true
+
+[lints]
+workspace = true

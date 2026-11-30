@@ -1,0 +1,16 @@
+[package]
+name = "shotwell-import"
+description = "Read-only reader for a Shotwell photo.db: neutral typed model plus validation report"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+rusqlite = { workspace = true, features = ["backup"] }
+serde.workspace = true
+thiserror.workspace = true
+unicode-normalization.workspace = true
+
+[lints]
+workspace = true

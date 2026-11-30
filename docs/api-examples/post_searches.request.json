@@ -1,0 +1,19 @@
+{
+  "name": "Лучшее с дачи",
+  "query": {
+    "op": "all",
+    "of": [
+      {
+        "op": "rating",
+        "cmp": "gte",
+        "value": 3
+      },
+      {
+        "op": "text",
+        "field": "tag",
+        "mode": "contains",
+        "value": "дача"
+      }
+    ]
+  }
+}

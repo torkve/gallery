@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Runtime permissions pre-granted to the system app by DefaultPermissionGrantPolicy
+     (applied at first boot / after an OTA on ROM builds; the Magisk service.sh grants
+     them on every boot because a Magisk install changes no build fingerprint). -->
+<exceptions>
+    <exception package="org.gallery.android">
+        <permission name="android.permission.READ_MEDIA_IMAGES" fixed="false" />
+        <permission name="android.permission.READ_MEDIA_VIDEO" fixed="false" />
+        <permission name="android.permission.ACCESS_MEDIA_LOCATION" fixed="false" />
+        <permission name="android.permission.POST_NOTIFICATIONS" fixed="false" />
+        <permission name="android.permission.READ_EXTERNAL_STORAGE" fixed="false" />
+    </exception>
+</exceptions>

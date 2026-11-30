@@ -1,0 +1,62 @@
+[package]
+name = "gallery-library"
+description = "Gallery library domain: media, tags, events, search, ingest, Shotwell mapping, geo, phone sync"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+cap-std.workspace = true
+crc32fast.workspace = true
+futures-util.workspace = true
+gallery-db.workspace = true
+gallery-types = { workspace = true, features = ["sqlite"] }
+jiff.workspace = true
+quick-xml = "0.42.0"
+# Same version as gallery-db's; adds user-defined SQL functions (Unicode case folding).
+rusqlite = { workspace = true, features = ["functions", "backup"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["fs"] }
+tracing.workspace = true
+# Ingest package (phase 3b): media worker, content hashes, free-space checks.
+gallery-media.workspace = true
+getrandom.workspace = true
+md-5 = "0.11.0"
+rustix = { version = "1.1.6", features = ["fs", "process"] }
+sha2.workspace = true
+
+# Shotwell import mapping (phase 3c): the read-only photo.db reader; the backup API
+# makes the dry-run's private copy of gallery.db.
+shotwell-import.workspace = true
+unicode-normalization.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+zip.workspace = true
+# Ingest tests: synthetic JPEG/PNG/video fixtures.
+gallery-media = { workspace = true, features = ["fixtures"] }
+
+# Test-only media worker for this crate's ingest tests (`gallery media-worker` in
+# production); integration tests cannot depend on the `gallery` binary.
+[[bin]]
+name = "gallery-library-test-worker"
+path = "src/bin/gallery-library-test-worker.rs"
+test = false
+doc = false
+
+# Dev-only generator of the embedded reverse-geocoding snapshot (`src/geo/data/`).
+[[bin]]
+name = "gallery-geodata-build"
+path = "src/bin/gallery-geodata-build.rs"
+test = false
+doc = false
+
+[lints]
+workspace = true

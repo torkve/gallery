@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>en</string>
+		<string>ru</string>
+	</array>
+	<key>CFBundleDisplayName</key>
+	<string>Gallery Backup</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>$(PRODUCT_NAME)</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>CFBundleVersion</key>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>LSRequiresIPhoneOS</key>
+	<true/>
+	<key>UILaunchScreen</key>
+	<dict/>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+	</dict>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+	<key>UISupportedInterfaceOrientations~ipad</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationPortraitUpsideDown</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+	<!-- Usage strings (English defaults; localised in InfoPlist.strings). -->
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Gallery Backup copies your photos and videos to your own gallery server and keeps albums, favourites and edits in sync.</string>
+	<key>NSContactsUsageDescription</key>
+	<string>Only if you choose to link people: contact names and photos are sent to your gallery server as reference faces.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>The camera is used only to scan the pairing QR code shown by your gallery server.</string>
+	<!-- Background: BGAppRefreshTask (fetch) and BGProcessingTask (processing). -->
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>fetch</string>
+		<string>processing</string>
+	</array>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>$(GALLERY_BUNDLE_ID).refresh</string>
+		<string>$(GALLERY_BUNDLE_ID).processing</string>
+	</array>
+	<!-- Read by the code (AppGroup.swift). -->
+	<key>GalleryAppGroup</key>
+	<string>group.$(GALLERY_BUNDLE_ID)</string>
+	<key>GalleryKeychainGroup</key>
+	<string>$(AppIdentifierPrefix)$(GALLERY_BUNDLE_ID).shared</string>
+	<key>GalleryBundleID</key>
+	<string>$(GALLERY_BUNDLE_ID)</string>
+	<key>GalleryUploadExtensionOrigin</key>
+	<string>$(GALLERY_SERVER_ORIGIN)</string>
+	<!-- Default ATS: HTTPS with a publicly trusted certificate only (DESIGN.md §10). -->
+</dict>
+</plist>

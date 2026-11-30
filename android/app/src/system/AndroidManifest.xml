@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- System (privileged) build, installed into /system/priv-app (Magisk module or ROM).
+     Every privileged permission requested here MUST be listed in
+     system-module/template/system/etc/permissions/privapp-permissions-org.gallery.android.xml:
+     with ro.control_privapp_permissions=enforce a missing entry stops the device from
+     booting. The build checks this (verifySystemPrivappPermissions). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <!-- Start the upload foreground service from the background without the
+         battery-optimisation exemption (also the privileged-mode probe in AppGraph). -->
+    <uses-permission
+        android:name="android.permission.START_FOREGROUND_SERVICES_FROM_BACKGROUND"
+        tools:ignore="ProtectedPermissions" />
+
+    <!-- Persistent: started by the system after boot and kept running (honoured only
+         for system apps). -->
+    <application
+        android:persistent="true"
+        tools:ignore="UnusedAttribute" />
+</manifest>

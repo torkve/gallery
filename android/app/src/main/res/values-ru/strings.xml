@@ -1,0 +1,195 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Резервная копия галереи</string>
+
+    <!-- Сопряжение -->
+    <string name="pair_title">Подключение к галерее</string>
+    <string name="pair_intro">В веб-интерфейсе галереи откройте «Аккаунт → Устройства → Подключить устройство» и отсканируйте показанный QR-код.</string>
+    <string name="pair_scan">Сканировать QR-код</string>
+    <string name="pair_scan_hint">Наведите камеру на QR-код подключения</string>
+    <string name="pair_paste_label">Или вставьте строку подключения</string>
+    <string name="pair_paste_hint">gallery-pair:v1?server=…&amp;code=…</string>
+    <string name="pair_continue">Продолжить</string>
+    <string name="pair_cancel">Отмена</string>
+    <string name="pair_confirm_title">Подключиться к этому серверу?</string>
+    <string name="pair_confirm_text">Телефон будет зарегистрирован на сервере %1$s. Продолжайте, только если это ваш сервер.</string>
+    <string name="pair_device_name">Имя устройства</string>
+    <string name="pair_connect">Подключить</string>
+    <string name="pair_busy">Регистрация устройства…</string>
+    <string name="pair_camera_denied">Для сканирования нужен доступ к камере. Можно вставить строку подключения вручную.</string>
+    <string name="pair_err_format">Неверный код подключения: %1$s</string>
+    <string name="pair_err_code">Код подключения неизвестен, уже использован или истёк. Создайте новый QR-код в веб-интерфейсе.</string>
+    <string name="pair_err_exists">Ключ этого устройства уже зарегистрирован. Создайте новый QR-код и повторите попытку — будет создан новый ключ.</string>
+    <string name="pair_err_proof">Сервер отклонил подпись устройства. Проверьте дату и время на телефоне.</string>
+    <string name="pair_err_server">Сервер отказал в подключении (%1$s, HTTP %2$d).</string>
+    <string name="pair_err_network">Сервер недоступен: %1$s</string>
+    <string name="pair_err_forbidden">Сервер отказался подключать устройство (%1$s): аккаунт, создавший QR-код, не может выдать запрошенные права или больше не имеет роли для загрузки фото. Обратитесь к администратору или создайте новый код с правами по умолчанию.</string>
+    <string name="notice_dismiss">OK</string>
+    <string name="pair_err_key">Не удалось создать ключ устройства: %1$s</string>
+
+    <!-- Вкладки -->
+    <string name="tab_status">Состояние</string>
+    <string name="tab_history">История</string>
+    <string name="tab_folders">Папки</string>
+    <string name="tab_settings">Настройки</string>
+
+    <!-- Состояние -->
+    <string name="status_server">Сервер</string>
+    <string name="status_account">Аккаунт: %1$s (устройство №%2$d)</string>
+    <string name="status_key_strongbox">Ключ устройства: StrongBox (аппаратный модуль безопасности)</string>
+    <string name="status_key_tee">Ключ устройства: аппаратная защита (TEE)</string>
+    <string name="status_key_software">Ключ устройства: только программная защита (в телефоне нет защищённого модуля)</string>
+    <string name="status_key_unknown">Ключ устройства: уровень защиты неизвестен</string>
+    <string name="status_uploaded">Сохранено</string>
+    <string name="status_pending">В очереди</string>
+    <string name="status_failed">Ошибки</string>
+    <string name="status_excluded">Исключено</string>
+    <string name="status_ignored">Удалено на сервере</string>
+    <string name="status_idle">Ожидание</string>
+    <string name="status_waiting">Ожидание: %1$s</string>
+    <string name="status_sync_now">Сохранить сейчас</string>
+    <string name="status_retry_failed">Повторить неудачные</string>
+    <string name="status_pause">Приостановить</string>
+    <string name="status_resume">Возобновить</string>
+    <string name="status_recent_runs">Последние действия</string>
+    <string name="status_progress">%1$s — %2$s из %3$s</string>
+
+    <!-- Разрешения -->
+    <string name="perm_none_title">Нет доступа к фото</string>
+    <string name="perm_none_text">Разрешите доступ к фото и видео, чтобы их можно было сохранять.</string>
+    <string name="perm_partial_title">Доступ только к выбранным фото</string>
+    <string name="perm_partial_text">Вы разрешили доступ только к выбранным фото. Сохраняются только они — невыбранные фото и все новые снимки остаются на телефоне и не сохраняются. Для автоматического резервного копирования разрешите доступ ко всем фото.</string>
+    <string name="perm_grant">Разрешить</string>
+    <string name="perm_allow_all">Разрешить все фото</string>
+    <string name="perm_location_title">Координаты фото будут удалены</string>
+    <string name="perm_location_text">Без разрешения «доступ к местоположению в медиафайлах» Android удаляет GPS-данные из фото до того, как приложение их прочитает.</string>
+    <string name="perm_notifications_title">Уведомления выключены</string>
+    <string name="perm_notifications_text">Прогресс загрузки и важные предупреждения (например, об удалении устройства) не будут показаны.</string>
+
+    <!-- Режимы -->
+    <string name="mode_standard_title">Оптимизация батареи</string>
+    <string name="mode_standard_text">Android может откладывать или останавливать фоновое копирование. Отключите для приложения оптимизацию батареи, чтобы загрузка могла запускаться как фоновая служба при появлении новых фото.</string>
+    <string name="mode_standard_exempt">Отключить</string>
+    <string name="mode_standard_ok">Оптимизация батареи отключена: фоновая загрузка разрешена.</string>
+    <string name="mode_system_ok">Системная установка: работает как постоянное привилегированное приложение.</string>
+    <string name="mode_system_bad">Это системная сборка, но она установлена не как привилегированное системное приложение и работает как обычное. Установите её модулем Magisk (или в прошивку) либо используйте обычную сборку.</string>
+
+    <!-- История -->
+    <string name="history_all">Все</string>
+    <string name="history_problems">Проблемы</string>
+    <string name="history_empty">Пока ничего нет.</string>
+    <string name="state_discovered">Найдено</string>
+    <string name="state_hashed">Хеш посчитан</string>
+    <string name="state_ready">В очереди</string>
+    <string name="state_uploading">Загружается</string>
+    <string name="state_done">Сохранено</string>
+    <string name="state_ignored">Удалено на сервере</string>
+    <string name="state_failed">Ошибка</string>
+    <string name="state_excluded">Исключено</string>
+    <string name="state_deleted">Удалено на телефоне</string>
+
+    <!-- Папки -->
+    <string name="folders_intro">Выберите папки для резервного копирования. Имя папки передаётся как название альбома.</string>
+    <string name="folders_new_default">Автоматически сохранять новые папки</string>
+    <string name="folders_empty">Папки пока не найдены. Разрешите доступ к фото и дождитесь первого сканирования.</string>
+    <string name="folders_partial_note">При доступе к выбранным фото показаны только папки с выбранными файлами.</string>
+
+    <!-- Настройки -->
+    <string name="settings_network">Сеть</string>
+    <string name="settings_network_unmetered">Только безлимитные сети (обычный Wi-Fi)</string>
+    <string name="settings_network_wifi">Любой Wi-Fi, включая лимитные точки доступа</string>
+    <string name="settings_network_any">Любая сеть, включая мобильную</string>
+    <string name="settings_ssids">Разрешённые сети Wi-Fi (по одной в строке; пусто — любые)</string>
+    <string name="settings_ssids_permission">Чтобы узнать имя сети Wi-Fi, нужно разрешение на местоположение, в том числе «разрешить всегда» для фоновой загрузки. Без него загрузка ждёт.</string>
+    <string name="settings_ssids_grant">Разрешить доступ к местоположению</string>
+    <string name="settings_save">Сохранить</string>
+    <string name="settings_charging">Только во время зарядки</string>
+    <string name="settings_battery">Минимальный заряд без зарядки: %1$d%%</string>
+    <string name="settings_battery_off">Без ограничения по заряду</string>
+    <string name="settings_videos">Сохранять видео</string>
+    <string name="settings_deletions">Переносить удалённые фото в корзину сервера</string>
+    <string name="settings_deletions_server_on">Сервер это разрешает: фото, удалённые на телефоне, переносятся в корзину сервера (но не стираются).</string>
+    <string name="settings_deletions_server_off">Сервер это не разрешает, поэтому удаление на телефоне никогда не затрагивает сервер.</string>
+    <string name="settings_rules_unknown">Правила сервера ещё не получены.</string>
+    <string name="settings_unpair">Отключить устройство</string>
+    <string name="settings_unpair_title">Отключить?</string>
+    <string name="settings_unpair_text">Сначала приложение попросит сервер отозвать это устройство, затем удалит ключ устройства и всё локальное состояние с телефона. Уже загруженные фото останутся на сервере.</string>
+    <string name="settings_unpair_confirm">Отключить</string>
+    <string name="settings_unpair_busy">Отключение…</string>
+    <string name="unpair_done">Устройство отключено и отозвано на сервере.</string>
+    <string name="unpair_already_revoked">Устройство отключено. Сервер уже отозвал его раньше.</string>
+    <string name="unpair_unreachable">Устройство отключено на телефоне, но сообщить серверу не удалось (%1$s). Удалите устройство в веб-интерфейсе («Аккаунт → Устройства»): до этого сервер продолжает его показывать.</string>
+    <string name="unpair_no_key">Устройство отключено на телефоне. Его ключа уже нет, поэтому сообщить серверу нельзя: удалите устройство в веб-интерфейсе («Аккаунт → Устройства»).</string>
+
+    <!-- Причины ожидания -->
+    <string name="wait_paused">приостановлено</string>
+    <string name="wait_no_network">нет сети</string>
+    <string name="wait_metered">сеть лимитная</string>
+    <string name="wait_wifi">нет подключения к Wi-Fi</string>
+    <string name="wait_ssid">сеть Wi-Fi «%1$s» не разрешена</string>
+    <string name="wait_ssid_unknown">не удаётся узнать имя Wi-Fi (местоположение выключено?)</string>
+    <string name="wait_ssid_permission">нужно разрешение на местоположение для проверки имени Wi-Fi</string>
+    <string name="wait_charging">нет зарядки</string>
+    <string name="wait_battery">заряд ниже %1$d%%</string>
+    <string name="wait_server">сервер попросил подождать до %1$s</string>
+
+    <!-- Фоновая работа / уведомления -->
+    <string name="channel_progress">Прогресс загрузки</string>
+    <string name="channel_alerts">Предупреждения</string>
+    <string name="notif_uploading">Сохранение фото</string>
+    <string name="phase_scanning">Поиск новых фото</string>
+    <string name="phase_uploading">Загрузка</string>
+    <string name="revoked_title">Устройство удалено</string>
+    <string name="revoked_text">Сервер больше не принимает это устройство. Подключите его заново, чтобы продолжить копирование.</string>
+    <string name="log_deletions_held">разом пропало много файлов; удаления не переданы</string>
+    <string name="log_server_busy">сервер занят; повторим позже</string>
+    <string name="log_delta_rejected">сервер не принял изменения %1$s (%2$s); повторим позже</string>
+    <plurals name="pair_err_rate">
+        <item quantity="one">Слишком много попыток. Повторите через %1$d секунду.</item>
+        <item quantity="few">Слишком много попыток. Повторите через %1$d секунды.</item>
+        <item quantity="many">Слишком много попыток. Повторите через %1$d секунд.</item>
+        <item quantity="other">Слишком много попыток. Повторите через %1$d секунды.</item>
+    </plurals>
+    <plurals name="log_found">
+        <item quantity="one">%1$d новый файл</item>
+        <item quantity="few">%1$d новых файла</item>
+        <item quantity="many">%1$d новых файлов</item>
+        <item quantity="other">%1$d новых файла</item>
+    </plurals>
+    <plurals name="log_uploaded">
+        <item quantity="one">%1$d загружен</item>
+        <item quantity="few">%1$d загружено</item>
+        <item quantity="many">%1$d загружено</item>
+        <item quantity="other">%1$d загружено</item>
+    </plurals>
+    <plurals name="log_known">
+        <item quantity="one">%1$d файл уже на сервере</item>
+        <item quantity="few">%1$d файла уже на сервере</item>
+        <item quantity="many">%1$d файлов уже на сервере</item>
+        <item quantity="other">%1$d файла уже на сервере</item>
+    </plurals>
+    <plurals name="log_failed">
+        <item quantity="one">%1$d ошибка</item>
+        <item quantity="few">%1$d ошибки</item>
+        <item quantity="many">%1$d ошибок</item>
+        <item quantity="other">%1$d ошибки</item>
+    </plurals>
+    <plurals name="log_deltas">
+        <item quantity="one">%1$d изменение синхронизировано</item>
+        <item quantity="few">%1$d изменения синхронизировано</item>
+        <item quantity="many">%1$d изменений синхронизировано</item>
+        <item quantity="other">%1$d изменения синхронизировано</item>
+    </plurals>
+    <plurals name="log_deltas_deferred">
+        <item quantity="one">%1$d удаление сверх лимита сервера на вызов, отправим в следующий раз</item>
+        <item quantity="few">%1$d удаления сверх лимита сервера на вызов, отправим в следующий раз</item>
+        <item quantity="many">%1$d удалений сверх лимита сервера на вызов, отправим в следующий раз</item>
+        <item quantity="other">%1$d удаления сверх лимита сервера на вызов, отправим в следующий раз</item>
+    </plurals>
+    <plurals name="log_delta_rejected_more">
+        <item quantity="one">… и ещё %1$d файл не принят</item>
+        <item quantity="few">… и ещё %1$d файла не принято</item>
+        <item quantity="many">… и ещё %1$d файлов не принято</item>
+        <item quantity="other">… и ещё %1$d файла не принято</item>
+    </plurals>
+</resources>

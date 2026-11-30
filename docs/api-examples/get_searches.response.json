@@ -1,0 +1,27 @@
+{
+  "items": [
+    {
+      "id": 4,
+      "name": "Лучшее с дачи",
+      "query": {
+        "op": "all",
+        "of": [
+          {
+            "op": "rating",
+            "cmp": "gte",
+            "value": 3
+          },
+          {
+            "op": "text",
+            "field": "tag",
+            "mode": "contains",
+            "value": "дача"
+          }
+        ]
+      },
+      "created_at": "2024-05-16T09:30:00Z",
+      "updated_at": "2024-05-17T08:30:00Z"
+    }
+  ],
+  "next": "eyJrIjoxNzE1OTM4MjAwMDAwLCJpZCI6MTIzNH0"
+}

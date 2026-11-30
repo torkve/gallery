@@ -1,0 +1,13 @@
+{
+  "job": {
+    "id": 3,
+    "kind": "reconcile",
+    "key": "tree",
+    "state": "queued",
+    "priority": 0,
+    "attempts": 0,
+    "run_after": "2024-05-17T09:30:00Z",
+    "error": null,
+    "updated_at": "2024-05-17T09:30:00Z"
+  }
+}

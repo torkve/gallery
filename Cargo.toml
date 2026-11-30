@@ -1,0 +1,88 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[workspace.dependencies]
+# Internal crates (dependency direction: DESIGN.md §3.1).
+gallery-types = { path = "crates/gallery-types" }
+gallery-db = { path = "crates/gallery-db" }
+gallery-media = { path = "crates/gallery-media" }
+gallery-auth = { path = "crates/gallery-auth" }
+gallery-library = { path = "crates/gallery-library" }
+gallery-faces = { path = "crates/gallery-faces" }
+shotwell-import = { path = "crates/shotwell-import" }
+
+# Third-party crates. Versions confirmed against crates.io on 2026-11-28.
+# `rusqlite` is shared by every crate that links SQLite (including shotwell-import):
+# libsqlite3-sys may appear only once in the dependency graph.
+anyhow = "1.0.105"
+axum = { version = "0.8.9", features = ["macros"] }
+base64 = "0.23.1"
+bytes = "1.12.2"
+cap-std = "4.0.3"
+clap ={ version = "4.6.10", features = ["derive", "env"] }
+crc32fast = "1.5.6"
+crossbeam-channel = "0.5.17"
+futures-util = "0.3.34"
+http = "1.5.0"
+http-body-util = "0.1.5"
+jiff = "1.0.3"
+proptest = "1.12.0"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+schemars = { version = "1.2.3", features = ["preserve_order"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.2"
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+time = { version = "0.3.55", features = ["formatting", "parsing", "macros"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util"] }
+tokio-util = { version = "0.7.20", features = ["io"] }
+toml = "1.2.3"
+tower = { version = "0.5.3", features = ["util"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+unicode-normalization = "0.1.26"
+url = { version = "2.5.9", features = ["serde"] }
+zip = { version = "9.9.0", default-features = false }
+# Embedded web client (phase 8a); read from disk in debug builds.
+rust-embed = { version = "8.14.0", features = ["include-exclude"] }
+# Authentication and TLS (phase 2). webauthn-rs 0.6 is pure RustCrypto (no OpenSSL).
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"] }
+data-encoding = "2.11.1"
+getrandom = "0.4.3"
+hmac = "0.13.0"
+p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "std"] }
+qrcode = { version = "0.15.0", default-features = false, features = ["std", "svg"] }
+rcgen = "0.14.10"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+subtle = "2.6.1"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
+sha1 = "0.11.0"
+webauthn-rs = { version = "0.6.2", features = ["conditional-ui"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "allow"
+
+[workspace.lints.clippy]
+# CI runs `cargo clippy --workspace --all-targets -- -D warnings`.
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+print_stderr = "allow"
+
+[profile.dev]
+# Keep target/ small: the build machine is short on disk.
+debug = 0
+incremental = false
+
+[profile.dev.package."*"]
+debug = false

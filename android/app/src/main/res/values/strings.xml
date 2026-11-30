@@ -1,0 +1,179 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Gallery Backup</string>
+
+    <!-- Pairing -->
+    <string name="pair_title">Connect to your gallery</string>
+    <string name="pair_intro">In the gallery web interface open Account → Devices → Pair a device, then scan the QR code shown there.</string>
+    <string name="pair_scan">Scan QR code</string>
+    <string name="pair_scan_hint">Point the camera at the pairing QR code</string>
+    <string name="pair_paste_label">Or paste the pairing string</string>
+    <string name="pair_paste_hint">gallery-pair:v1?server=…&amp;code=…</string>
+    <string name="pair_continue">Continue</string>
+    <string name="pair_cancel">Cancel</string>
+    <string name="pair_confirm_title">Connect to this server?</string>
+    <string name="pair_confirm_text">This phone will be registered with %1$s. Only continue if this is your server.</string>
+    <string name="pair_device_name">Device name</string>
+    <string name="pair_connect">Connect</string>
+    <string name="pair_busy">Registering this device…</string>
+    <string name="pair_camera_denied">Camera permission is needed to scan the code. You can paste the pairing string instead.</string>
+    <string name="pair_err_format">Not a valid pairing code: %1$s</string>
+    <string name="pair_err_code">The pairing code is unknown, used or expired. Create a new QR code in the web interface.</string>
+    <string name="pair_err_exists">This device key is already registered. Create a new QR code and try again; a new key will be generated.</string>
+    <string name="pair_err_proof">The server rejected this device\'s signature. Check that the phone\'s date and time are correct.</string>
+    <string name="pair_err_server">The server refused the pairing (%1$s, HTTP %2$d).</string>
+    <string name="pair_err_network">Cannot reach the server: %1$s</string>
+    <string name="pair_err_forbidden">The server refused to pair this device (%1$s): the account that created the QR code may not grant the permissions it asked for, or no longer has the role to back up photos. Ask an administrator, or create a new code with the default permissions.</string>
+    <string name="notice_dismiss">OK</string>
+    <string name="pair_err_key">Cannot create the device key: %1$s</string>
+
+    <!-- Tabs -->
+    <string name="tab_status">Status</string>
+    <string name="tab_history">History</string>
+    <string name="tab_folders">Folders</string>
+    <string name="tab_settings">Settings</string>
+
+    <!-- Status -->
+    <string name="status_server">Server</string>
+    <string name="status_account">Account: %1$s (device #%2$d)</string>
+    <string name="status_key_strongbox">Device key: StrongBox (hardware security chip)</string>
+    <string name="status_key_tee">Device key: hardware-backed (TEE)</string>
+    <string name="status_key_software">Device key: software only (this phone has no secure hardware)</string>
+    <string name="status_key_unknown">Device key: protection level unknown</string>
+    <string name="status_uploaded">Backed up</string>
+    <string name="status_pending">Waiting</string>
+    <string name="status_failed">Failed</string>
+    <string name="status_excluded">Excluded</string>
+    <string name="status_ignored">Removed on server</string>
+    <string name="status_idle">Idle</string>
+    <string name="status_waiting">Waiting: %1$s</string>
+    <string name="status_sync_now">Back up now</string>
+    <string name="status_retry_failed">Retry failed items</string>
+    <string name="status_pause">Pause backup</string>
+    <string name="status_resume">Resume backup</string>
+    <string name="status_recent_runs">Recent activity</string>
+    <string name="status_progress">%1$s — %2$s of %3$s</string>
+
+    <!-- Permissions -->
+    <string name="perm_none_title">No access to photos</string>
+    <string name="perm_none_text">Allow access to photos and videos so they can be backed up.</string>
+    <string name="perm_partial_title">Only selected photos</string>
+    <string name="perm_partial_text">You allowed access to selected photos only. Only those items are backed up — photos you did not select, and every new photo you take, stay on the phone and are not backed up. Allow access to all photos for automatic backup.</string>
+    <string name="perm_grant">Allow</string>
+    <string name="perm_allow_all">Allow all photos</string>
+    <string name="perm_location_title">Photo locations will be removed</string>
+    <string name="perm_location_text">Without the “media location” permission Android strips GPS data from photos before the app can read them.</string>
+    <string name="perm_notifications_title">Notifications are off</string>
+    <string name="perm_notifications_text">Upload progress and important alerts (for example a removed device) cannot be shown.</string>
+
+    <!-- Modes -->
+    <string name="mode_standard_title">Battery optimisation</string>
+    <string name="mode_standard_text">Android may delay or stop background backups. Exempt the app from battery optimisation so uploads can run as a foreground service when new photos appear.</string>
+    <string name="mode_standard_exempt">Exempt</string>
+    <string name="mode_standard_ok">Exempt from battery optimisation: background uploads are allowed.</string>
+    <string name="mode_system_ok">System install: runs as a persistent privileged app.</string>
+    <string name="mode_system_bad">This is the system build, but it is not installed as a privileged system app, so it behaves like a normal app. Install it with the Magisk module (or in the ROM), or use the standard build.</string>
+
+    <!-- History -->
+    <string name="history_all">All</string>
+    <string name="history_problems">Problems</string>
+    <string name="history_empty">Nothing here yet.</string>
+    <string name="state_discovered">Found</string>
+    <string name="state_hashed">Hashed</string>
+    <string name="state_ready">Queued</string>
+    <string name="state_uploading">Uploading</string>
+    <string name="state_done">Backed up</string>
+    <string name="state_ignored">Removed on server</string>
+    <string name="state_failed">Failed</string>
+    <string name="state_excluded">Excluded</string>
+    <string name="state_deleted">Deleted on phone</string>
+
+    <!-- Folders -->
+    <string name="folders_intro">Choose which folders are backed up. The folder name is sent as the album name.</string>
+    <string name="folders_new_default">Back up new folders automatically</string>
+    <string name="folders_empty">No folders found yet. Grant photo access and wait for the first scan.</string>
+    <string name="folders_partial_note">With “selected photos” access only folders containing selected items are listed.</string>
+
+    <!-- Settings -->
+    <string name="settings_network">Network</string>
+    <string name="settings_network_unmetered">Only unmetered networks (normal Wi-Fi)</string>
+    <string name="settings_network_wifi">Any Wi-Fi, including metered hotspots</string>
+    <string name="settings_network_any">Any network, including mobile data</string>
+    <string name="settings_ssids">Allowed Wi-Fi networks (one per line; empty = any)</string>
+    <string name="settings_ssids_permission">Reading the Wi-Fi name needs location permission, including “allow all the time” for background uploads. Without it uploads wait.</string>
+    <string name="settings_ssids_grant">Grant location permission</string>
+    <string name="settings_save">Save</string>
+    <string name="settings_charging">Only while charging</string>
+    <string name="settings_battery">Minimum battery level when not charging: %1$d%%</string>
+    <string name="settings_battery_off">No battery minimum</string>
+    <string name="settings_videos">Back up videos</string>
+    <string name="settings_deletions">Mirror deletions to the server trash</string>
+    <string name="settings_deletions_server_on">The server allows it: photos you delete on the phone are moved to the server trash (never purged).</string>
+    <string name="settings_deletions_server_off">The server does not allow it, so phone deletions never affect the server.</string>
+    <string name="settings_rules_unknown">The server rules have not been fetched yet.</string>
+    <string name="settings_unpair">Unpair this device</string>
+    <string name="settings_unpair_title">Unpair?</string>
+    <string name="settings_unpair_text">The app first tells the server to revoke this device, then deletes the device key and all local backup state from this phone. Photos already uploaded stay on the server.</string>
+    <string name="settings_unpair_confirm">Unpair</string>
+    <string name="settings_unpair_busy">Unpairing…</string>
+    <string name="unpair_done">This device was unpaired and revoked on the server.</string>
+    <string name="unpair_already_revoked">This device was unpaired. The server had already revoked it.</string>
+    <string name="unpair_unreachable">This device was unpaired on the phone, but the server could not be told (%1$s). Remove the device in the web interface (Account → Devices); until then the server still lists it.</string>
+    <string name="unpair_no_key">This device was unpaired on the phone. Its key was already gone, so the server could not be told: remove the device in the web interface (Account → Devices).</string>
+
+    <!-- Wait reasons -->
+    <string name="wait_paused">paused</string>
+    <string name="wait_no_network">no network</string>
+    <string name="wait_metered">network is metered</string>
+    <string name="wait_wifi">not on Wi-Fi</string>
+    <string name="wait_ssid">Wi-Fi “%1$s” is not allowed</string>
+    <string name="wait_ssid_unknown">cannot read the Wi-Fi name (location off?)</string>
+    <string name="wait_ssid_permission">location permission needed to check the Wi-Fi name</string>
+    <string name="wait_charging">not charging</string>
+    <string name="wait_battery">battery below %1$d%%</string>
+    <string name="wait_server">the server asked to wait until %1$s</string>
+
+    <!-- Worker / notifications -->
+    <string name="channel_progress">Upload progress</string>
+    <string name="channel_alerts">Alerts</string>
+    <string name="notif_uploading">Backing up photos</string>
+    <string name="phase_scanning">Looking for new photos</string>
+    <string name="phase_uploading">Uploading</string>
+    <string name="revoked_title">Device removed</string>
+    <string name="revoked_text">The server no longer accepts this device. Pair it again to continue backing up.</string>
+    <string name="log_deletions_held">many items vanished at once; deletions held back</string>
+    <string name="log_server_busy">server busy; trying again later</string>
+    <string name="log_delta_rejected">the server refused changes of %1$s (%2$s); retrying later</string>
+    <plurals name="pair_err_rate">
+        <item quantity="one">Too many attempts. Try again in %1$d second.</item>
+        <item quantity="other">Too many attempts. Try again in %1$d seconds.</item>
+    </plurals>
+    <plurals name="log_found">
+        <item quantity="one">%1$d new item</item>
+        <item quantity="other">%1$d new items</item>
+    </plurals>
+    <plurals name="log_uploaded">
+        <item quantity="one">%1$d uploaded</item>
+        <item quantity="other">%1$d uploaded</item>
+    </plurals>
+    <plurals name="log_known">
+        <item quantity="one">%1$d item already on the server</item>
+        <item quantity="other">%1$d items already on the server</item>
+    </plurals>
+    <plurals name="log_failed">
+        <item quantity="one">%1$d failed</item>
+        <item quantity="other">%1$d failed</item>
+    </plurals>
+    <plurals name="log_deltas">
+        <item quantity="one">%1$d change synced</item>
+        <item quantity="other">%1$d changes synced</item>
+    </plurals>
+    <plurals name="log_deltas_deferred">
+        <item quantity="one">%1$d deletion over the server\'s per-call limit, sent next time</item>
+        <item quantity="other">%1$d deletions over the server\'s per-call limit, sent next time</item>
+    </plurals>
+    <plurals name="log_delta_rejected_more">
+        <item quantity="one">… and %1$d more item refused</item>
+        <item quantity="other">… and %1$d more items refused</item>
+    </plurals>
+</resources>

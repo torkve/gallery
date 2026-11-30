@@ -1,0 +1,25 @@
+{
+  "summary": [
+    {
+      "kind": "derivatives",
+      "queued": 1520,
+      "running": 4,
+      "failed": 2,
+      "done": 21000
+    }
+  ],
+  "items": [
+    {
+      "id": 77,
+      "kind": "transcode",
+      "key": "media:1201",
+      "state": "failed",
+      "priority": 0,
+      "attempts": 5,
+      "run_after": "2024-05-17T09:20:00Z",
+      "error": "ffmpeg exited with status 1",
+      "updated_at": "2024-05-17T09:20:10Z"
+    }
+  ],
+  "next": null
+}

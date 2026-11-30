@@ -1,0 +1,773 @@
+#!/usr/bin/env python3
+"""Smoke tests of the media grid, timeline, selection and viewer (package 8b).
+
+Reuses the harness of tests/web/smoke.py (headless Firefox over Marionette +
+WebDriver BiDi; every step fails on console errors, CSP violations and missing
+i18n keys).
+
+Suites:
+  mock  — tests/web/devserver.py + ?mock=1 (the generated library in web/mock/library.js),
+          including 50 000 items for the virtualisation checks
+  real  — `gallery serve` (debug build, dev stub auth) with JPEGs and a video imported
+          through `gallery import`; derivative routes may answer 503
+          (derivative_unavailable) until the media worker produces them — the UI
+          must show placeholders, and nothing else is tolerated
+
+    python3 tests/web/media_smoke.py [--suite mock|real|all] [--port N] [--workdir DIR]
+                                     [--gallery target/debug/gallery] [--keep]
+
+Ports are free ports chosen at run time unless --port is given (devserver only);
+the Firefox profile lives in a fresh temporary directory (or under --workdir).
+"""
+
+import argparse
+import contextlib
+import datetime
+import json
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import devserver  # noqa: E402
+import smoke  # noqa: E402
+from smoke import Browser, Failure, GalleryServer, Suite, check  # noqa: E402
+
+GRID = "const G = () => $('[data-testid=media-grid]') && $('[data-testid=media-grid]')._grid;"
+GX = "$('[data-testid=media-grid]')._grid"  # the grid, usable inside b.wait() expressions
+
+
+def grid_ready(b, timeout=20):
+    b.wait("$('[data-testid=media-grid]') && $('[data-testid=media-grid]').dataset.ready === 'true'", timeout, "media grid ready")
+
+
+def first_visible(b):
+    return b.js(GRID + """
+      const top = document.querySelector('.topbar').getBoundingClientRect().bottom;
+      const tiles = $$('.media-tile').filter((t) => { const r = t.getBoundingClientRect(); return r.bottom > top + 2 && r.top < innerHeight; });
+      tiles.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top || a.getBoundingClientRect().left - b.getBoundingClientRect().left);
+      return tiles.length ? { id: Number(tiles[0].dataset.id), top: tiles[0].getBoundingClientRect().top } : null;""")
+
+
+def click_tile(b, expr, **mods):
+    """A synthetic click with modifiers (BiDi has no modifier+pointer chord helper)."""
+    b.js("const el = (%s); el.scrollIntoView({ block: 'center' }); el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: %s, shiftKey: %s })); return true;"
+         % (expr, "true" if mods.get("ctrl") else "false", "true" if mods.get("shift") else "false"))
+
+
+def key_chord(b, *keys):
+    """Presses keys together (modifiers first), e.g. key_chord(b, CTRL, 'a')."""
+    down = [{"type": "keyDown", "value": k} for k in keys]
+    up = [{"type": "keyUp", "value": k} for k in reversed(keys)]
+    b.bidi.send("input.performActions", {"context": b.ctx, "actions": [{"type": "key", "id": "kbd2", "actions": down + up}]})
+
+
+CTRL = "\ue009"
+SHIFT = "\ue008"
+ESC = "\ue00c"
+RIGHT = "\ue014"
+LEFT = "\ue012"
+DOWN = "\ue015"
+DELETE = "\ue017"
+SPACE = " "
+
+
+# ----------------------------------------------------------------------------- mock suite
+
+def mock_suite(s: Suite):
+    b = s.b
+    st = {}
+
+    def timeline_renders():
+        b.goto(s.url("/?mock=1"))
+        b.wait_route("/")
+        grid_ready(b)
+        info = b.js(GRID + "return { tiles: $$('.media-tile').length, days: $$('.media-day').length, marks: $$('.scrubber-year').length, count: norm($('[data-testid=library-count]').textContent), total: G().source.total, segs: G().source.segments.length };")
+        check(info["tiles"] > 10 and info["days"] > 0, f"grid {info}")
+        check(info["marks"] > 0, "no scrubber year marks")
+        check(info["total"] > 2000, f"total {info['total']}")
+        st["total"] = info["total"]
+        # Segments load their local days (local_from/local_to) — exactly the bucket counts.
+        seg = b.js(GRID + """
+          const segs = G().source.segments.filter((x) => !x.undated); const s = segs[Math.floor(segs.length / 2)];
+          await G().loadSegment(s);
+          const days = s.items.map((it) => it.taken_at.local.slice(0, 10));
+          return { count: s.count, n: s.items.length, lo: s.dayLo, hi: s.dayHi, out: days.filter((d) => (s.dayLo && d < s.dayLo) || (s.dayHi && d >= s.dayHi)).length };""")
+        check(seg["n"] == seg["count"] and seg["out"] == 0, f"segment {seg}")
+        # The "No date" section: /media?undated=true.
+        nd = b.js(GRID + """
+          const s = G().source.segments.find((x) => x.undated); if (!s) return null;
+          await G().loadSegment(s);
+          return { count: s.count, n: s.items.length, dated: s.items.filter((it) => it.taken_at).length };""")
+        check(nd and nd["n"] == nd["count"] and nd["n"] > 0 and nd["dated"] == 0, f"No date section {nd}")
+        b.js(GRID + "const s = G().source.segments.find((x) => x.undated); G().scrollToId(s.items[0].id, { align: 'center' }); return true;")
+        b.wait("$$('.media-day-label').some((x) => norm(x.textContent) === 'No date')", 15, "No date header")
+        return f"{info['tiles']} tiles, {info['days']} day headers, {info['segs']} segments, '{info['count']}'; segment {seg['lo']}…{seg['hi']} = {seg['n']}; No date = {nd['n']}"
+
+    def virtualisation_50k():
+        b.goto(s.url("/?mock=1&mock_items=50000"))
+        b.wait_route("/")
+        grid_ready(b, 40)
+        total = b.js(GRID + "return G().source.total;")
+        check(total > 45000, f"total {total}")
+        res = b.js(GRID + """
+          const H = () => document.documentElement.scrollHeight;
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+          let maxNodes = 0, maxTiles = 0, maxInFlight = 0;
+          const sample = () => {
+            maxNodes = Math.max(maxNodes, document.getElementsByTagName('*').length);
+            maxTiles = Math.max(maxTiles, document.querySelectorAll('.media-tile').length);
+            maxInFlight = Math.max(maxInFlight, $('[data-testid=media-grid]')._loader.stats().inFlight);
+          };
+          // Fast random jumps, then a continuous fling.
+          for (let k = 0; k < 40; k++) { window.scrollTo(0, (k * 0.6180339 % 1) * H()); await sleep(60); sample(); }
+          for (let k = 0; k < 60; k++) { window.scrollBy(0, 1500); await sleep(16); sample(); }
+          await sleep(1500); sample();
+          return { maxNodes, maxTiles, maxInFlight, loaded: G().source.loadedCount(), stats: $('[data-testid=media-grid]')._loader.stats(), height: H() };""", timeout=120)
+        check(res["maxNodes"] < 3000, f"DOM grew to {res['maxNodes']} nodes")
+        check(res["maxTiles"] < 500, f"{res['maxTiles']} tiles rendered")
+        check(res["loaded"] <= 8000, f"{res['loaded']} items held in memory")
+        check(res["maxInFlight"] <= 12, f"{res['maxInFlight']} thumbnails in flight")
+        st["big"] = True
+        return f"{total} items, scroll height {res['height']} px, max {res['maxNodes']} DOM nodes / {res['maxTiles']} tiles, {res['loaded']} items in memory, thumbs {res['stats']}"
+
+    def scrubber_jump():
+        # Pointer drag on the scrubber to 70 %, then keyboard End / Home.
+        sid = b.element("$('[data-testid=scrubber]')")
+        b.bidi.send("input.performActions", {"context": b.ctx, "actions": [{
+            "type": "pointer", "id": "mouse", "parameters": {"pointerType": "mouse"},
+            "actions": [
+                {"type": "pointerMove", "x": 0, "y": 0, "origin": {"type": "element", "element": {"sharedId": sid}}},
+                {"type": "pointerDown", "button": 0},
+                {"type": "pointerMove", "x": 0, "y": 150, "origin": {"type": "element", "element": {"sharedId": sid}}, "duration": 100},
+                {"type": "pointerUp", "button": 0},
+            ]}]})
+        b.wait("$('.scrubber').getAttribute('aria-valuetext')", what="scrubber value")
+        b.wait("$$('.media-tile').length > 0 && $$('.media-ph').every((p) => { const r = p.getBoundingClientRect(); return r.bottom < 60 || r.top > innerHeight; })", 20, "segment at the jump target loaded")
+        label = b.js("return $('.scrubber').getAttribute('aria-valuetext');")
+        y = b.js("return window.scrollY;")
+        b.js("$('[data-testid=scrubber]').focus(); return true;")
+        b.key("\ue010")  # End
+        b.wait("window.scrollY > %d" % y, 10, "End jumped to the oldest month")
+        b.wait("$$('.media-tile').length > 0 && $$('.media-ph').every((p) => { const r = p.getBoundingClientRect(); return r.bottom < 60 || r.top > innerHeight; })", 30, "oldest segment loaded")
+        last = b.js("return $('.scrubber').getAttribute('aria-valuetext');")
+        b.key("\ue011")  # Home
+        b.wait("window.scrollY < 2000", 10, "Home jumped to the newest month")
+        return f"drag → {label}; End → {last}; Home → top"
+
+    def back_restores_position():
+        b.goto(s.url("/?mock=1"))
+        b.wait_route("/")
+        grid_ready(b)
+        b.js("window.scrollTo(0, document.documentElement.scrollHeight * 0.4); return true;")
+        time.sleep(1.5)
+        before = first_visible(b)
+        check(before, "no visible tile")
+        b.js("$('a[href=\"/settings\"]').click(); return true;")
+        b.wait_route("/settings")
+        b.js("history.back(); return true;")
+        b.wait_route("/")
+        grid_ready(b)
+        b.wait(f"(() => {{ const t = $('[data-id=\"{before['id']}\"]'); if (!t) return false; const r = t.getBoundingClientRect(); return Math.abs(r.top - {before['top']}) < 30; }})()", 15, f"tile {before['id']} back at y={before['top']:.0f}")
+        return f"tile {before['id']} restored at y≈{before['top']:.0f}"
+
+    def url_filters():
+        out = []
+        b.goto(s.url("/?kind=video"))
+        b.wait_route("/")
+        grid_ready(b)
+        n = b.js("return $$('.media-tile').length;")
+        check(n > 0 and b.js("return $$('.media-tile').every((t) => t.classList.contains('is-video'));"), "kind=video shows non-videos")
+        check(b.js("return $('[data-testid=filter-kind]').value;") == "video", "kind select not in sync")
+        out.append(f"kind=video {n}")
+        b.js("fill($('[data-testid=filter-rating]'), '4'); return true;")
+        b.wait("location.search.includes('rating=4') && document.documentElement.dataset.routeState === 'ready'", what="rating in URL")
+        grid_ready(b)
+        ok = b.js("return $$('.media-tile').length === 0 || $$('.media-tile').every((t) => (t.querySelector('.media-stars')?.textContent.length ?? 0) >= 4);")
+        check(ok, "rating ≥ 4 shows lower ratings")
+        out.append("rating=4")
+        b.goto(s.url("/?sort=title&order=asc"))
+        b.wait_route("/")
+        grid_ready(b)
+        check(b.js("return $$('.media-day').length === 0 && !$('[data-testid=scrubber]');"), "title sort is grouped")
+        b.click("$('[data-testid=filter-order]')")
+        b.wait("location.search.includes('order=desc') && document.documentElement.dataset.routeState === 'ready'", what="order toggled")
+        out.append("sort=title asc→desc")
+        b.goto(s.url("/?flagged=true"))
+        b.wait_route("/")
+        grid_ready(b)
+        check(b.js("return $$('.media-tile').length > 0 && $$('.media-tile').every((t) => !!t.querySelector('.media-flag'));"), "flagged=true shows unflagged")
+        out.append("flagged=true")
+        return ", ".join(out)
+
+    def mouse_selection():
+        b.goto(s.url("/?mock=1"))
+        b.wait_route("/")
+        grid_ready(b)
+        click_tile(b, "$$('.media-tile')[1]", ctrl=True)
+        click_tile(b, "$$('.media-tile')[4]", shift=True)
+        b.wait("$$('.media-tile.selected').length === 4", what="ctrl + shift range of 4")
+        check(b.js("return !$('[data-testid=bulk-bar]').hidden && norm($('.bulk-count').textContent);") == "4 selected", "bulk bar count")
+        click_tile(b, "$$('.media-tile')[2]", ctrl=True)
+        b.wait("$$('.media-tile.selected').length === 3", what="ctrl toggles off")
+        # Select a whole day from its header.
+        b.js("$$('.media-day-check')[1].click(); return true;")
+        n_day = b.js("return $$('.media-day')[1]._ids.length;")
+        b.wait(f"{GX}.selection.size >= {n_day}", what="day selected")
+        b.key(ESC)
+        b.wait("$$('.media-tile.selected').length === 0 && $('[data-testid=bulk-bar]').hidden", what="Escape clears")
+        return f"range 4, toggle, day of {n_day}, Escape"
+
+    def keyboard_navigation():
+        b.js(GRID + "G().selection.clear(); return true;")
+        b.js("const t = $$('.media-tile')[0]; t.focus(); return true;")
+        first = b.js("return Number(document.activeElement.dataset.id);")
+        b.key(RIGHT)
+        b.wait(f"Number(document.activeElement.dataset.id) !== {first}", what="ArrowRight moved focus")
+        second = b.js("return Number(document.activeElement.dataset.id);")
+        b.key(DOWN)
+        b.wait(f"Number(document.activeElement.dataset.id) !== {second}", what="ArrowDown moved focus")
+        b.key(SPACE)
+        b.wait("$$('.media-tile.selected').length === 1", what="Space selects")
+        key_chord(b, SHIFT, RIGHT)
+        b.wait("$$('.media-tile.selected').length === 2", what="Shift+Right extends")
+        key_chord(b, CTRL, "a")
+        b.wait("$('[data-testid=media-grid]')._grid.selection.size === $('[data-testid=media-grid]')._grid.source.total", 20, "Ctrl+A selects the whole listing")
+        n = b.js(GRID + "return G().selection.size;")
+        b.key(ESC)
+        b.wait("$('[data-testid=media-grid]')._grid.selection.size === 0", what="cleared")
+        return f"arrows, Space, Shift+Right, Ctrl+A = {n}"
+
+    def rating_flag_trash_keys():
+        b.js(GRID + "G().selection.clear(); return true;")
+        b.js("const t = $$('.media-tile')[3]; t.focus(); return true;")
+        tid = b.js("return Number(document.activeElement.dataset.id);")
+        b.key("3")
+        b.wait(f"$('[data-id=\"{tid}\"] .media-stars') && $('[data-id=\"{tid}\"] .media-stars').textContent === '★★★'", what="key 3 rates")
+        flagged = b.js(f"return !!$('[data-id=\"{tid}\"] .media-flag');")
+        key_chord(b, CTRL, "g")
+        b.wait(f"!!$('[data-id=\"{tid}\"] .media-flag') === {str(not flagged).lower()}", what="Ctrl+G toggles the flag")
+        # Bulk menu: rate 5 for a selection.
+        click_tile(b, "$$('.media-tile')[0]", ctrl=True)
+        click_tile(b, "$$('.media-tile')[1]", ctrl=True)
+        b.click("$('[data-action=\"media.rate\"]')")
+        b.wait("$('.menu [role=menuitem]')", what="rating menu")
+        b.click("$$('.menu [role=menuitem]')[0]")
+        b.wait("$$('.media-tile.selected .media-stars').filter((x) => x.textContent === '★★★★★').length === 2", what="bulk 5 stars")
+        b.key(ESC)
+        # Delete moves the focused item to the trash; Undo brings it back.
+        b.js(f"$('[data-id=\"{tid}\"]').focus(); return true;")
+        b.key(DELETE)
+        b.wait(f"!$('[data-id=\"{tid}\"]')", what="Delete trashed the item")
+        b.click("byText('.toast button', 'Undo')")
+        b.wait(f"!!$('[data-id=\"{tid}\"]')", 15, "Undo restored the item")
+        return f"item {tid}: 3★, flag, trash + undo; bulk 5★"
+
+    def viewer_navigation():
+        b.goto(s.url("/?mock=1"))
+        b.wait_route("/")
+        grid_ready(b)
+        hist = b.js("return history.length;")
+        b.click("$$('.media-tile:not(.is-video)')[0]")
+        b.wait("$('[data-testid=viewer]') && !$('[data-testid=viewer]').hidden && /[?&]view=\\d+/.test(location.search)", what="viewer open with ?view=")
+        first = b.js("return Number(new URLSearchParams(location.search).get('view'));")
+        b.wait(f"$('[data-testid=viewer]').dataset.id === '{first}' && $('[data-testid=viewer-info] dl')", what="info panel")
+        b.key(RIGHT)
+        b.wait(f"Number(new URLSearchParams(location.search).get('view')) !== {first}", what="ArrowRight → next item")
+        b.key(LEFT)
+        b.wait(f"Number(new URLSearchParams(location.search).get('view')) === {first}", what="ArrowLeft → back")
+        check(b.js("return history.length;") == hist + 1, "moving in the viewer must replace the history entry")
+        # Wheel zoom and double-click toggle.
+        b.wait("!$('.viewer-canvas').hidden", what="image canvas")
+        z0 = b.js("return $('[data-testid=viewer]') && $('.viewer-canvas').style.getPropertyValue('--s');")
+        b.bidi.send("input.performActions", {"context": b.ctx, "actions": [{
+            "type": "wheel", "id": "wheel", "actions": [
+                {"type": "scroll", "x": 300, "y": 300, "deltaX": 0, "deltaY": -600, "origin": "viewport"}]}]})
+        b.wait(f"Number($('.viewer-canvas').style.getPropertyValue('--s')) > {float(z0 or 0)} * 1.5", what="wheel zoomed in")
+        b.wait("$('[data-testid=viewer-stage]').classList.contains('zoomed')", what="zoomed state")
+        key_chord(b, CTRL, "0")
+        b.wait("!$('[data-testid=viewer-stage]').classList.contains('zoomed')", what="Ctrl+0 fits")
+        # Escape closes and returns to the grid entry (Back semantics).
+        b.key(ESC)
+        b.wait("(!$('[data-testid=viewer]') || $('[data-testid=viewer]').hidden) && !location.search.includes('view=')", what="Escape closes")
+        check(b.js("return document.activeElement.classList.contains('media-tile');"), "focus not back on the grid")
+        # Browser Back closes it too.
+        b.click("$$('.media-tile:not(.is-video)')[1]")
+        b.wait("$('[data-testid=viewer]') && !$('[data-testid=viewer]').hidden", what="viewer reopened")
+        b.js("history.back(); return true;")
+        b.wait("(!$('[data-testid=viewer]') || $('[data-testid=viewer]').hidden) && !location.search.includes('view=')", what="Back closes")
+        # Escape (a Back traversal) and a click into another tile at once: the viewer
+        # must end up open on the clicked item, not be closed by the late traversal.
+        b.click("$$('.media-tile:not(.is-video)')[0]")
+        b.wait("$('[data-testid=viewer]') && !$('[data-testid=viewer]').hidden && /[?&]view=\\d+/.test(location.search)", what="viewer open")
+        target = b.js("return Number($$('.media-tile:not(.is-video)')[2].dataset.id);")
+        b.key(ESC)
+        b.js("$$('.media-tile:not(.is-video)')[2].click(); return true;")
+        b.wait(f"new URLSearchParams(location.search).get('view') === '{target}' && $('[data-testid=viewer]') && !$('[data-testid=viewer]').hidden && $('[data-testid=viewer]').dataset.id === '{target}'", what="re-opened on the clicked item")
+        time.sleep(1.2)
+        check(b.js(f"return new URLSearchParams(location.search).get('view') === '{target}' && !$('[data-testid=viewer]').hidden;"), "the viewer was closed again by the earlier Back")
+        b.key(ESC)
+        b.wait("!location.search.includes('view=')", what="closed")
+        return f"open {first}, →/←, wheel zoom, Ctrl+0, Esc, Back; Esc + immediate click → {target}"
+
+    def viewer_deep_link_and_edit():
+        # An item far down the timeline, linked directly.
+        b.goto(s.url("/?mock=1"))
+        b.wait_route("/")
+        grid_ready(b)
+        target = b.js(GRID + "const segs = G().source.segments; return segs[Math.floor(segs.length / 2)].firstDay;")
+        some = b.js(GRID + """
+          const segs = G().source.segments; const s = segs[Math.floor(segs.length / 2)];
+          await G().loadSegment(s); return s.items[Math.min(3, s.items.length - 1)].id;""")
+        b.goto(s.url(f"/?view={some}"))
+        b.wait_route("/")
+        b.wait(f"$('[data-testid=viewer]') && $('[data-testid=viewer]').dataset.id === '{some}' && $('[data-testid=viewer-info] dl')", 20, "deep-linked viewer")
+        b.wait("!$('.viewer-next').disabled", 15, "neighbours known after a deep link")
+        # Title edit (PATCH) and rating star.
+        b.js("const i = $('[data-field=title]'); fill(i, 'Smoke title'); i.dispatchEvent(new Event('change')); return true;")
+        b.wait("norm($('.viewer-title').textContent) === 'Smoke title'", what="title saved")
+        b.click("$$('.viewer-info .star')[1]")
+        b.wait("$$('.viewer-info .star.on').length === 2", what="2 stars")
+        # Date edit dialog: shift by one day.
+        b.click("$('[data-action=edit-date]')")
+        b.wait("topDialog() && topDialog().querySelector('input[name=mode][value=shift]')", what="date dialog")
+        b.js("const d = topDialog(); d.querySelector('input[value=shift]').click(); fill(d.querySelector('input[name=days]'), '1'); return true;")
+        b.click("byText('dialog[open] button.primary', 'Save')")
+        b.wait("!topDialog()", what="date dialog closed")
+        b.key(ESC)
+        b.wait("!location.search.includes('view=')", what="closed")
+        return f"deep link {some} (segment {target}); title, rating, date shift"
+
+    def video_and_live():
+        # Right after a deep-linked viewer closed (previous step): a fresh navigation
+        # must land where it was sent.
+        b.goto(s.url("/?mock=1"))
+        b.wait("location.search === '?mock=1' && document.documentElement.dataset.routeState === 'ready'", what="fresh timeline")
+        grid_ready(b)
+        time.sleep(0.5)
+        check(b.js("return location.search;") == "?mock=1", "the fresh navigation was replaced")
+        vid = b.js(GRID + "for (const s of G().source.segments) { await G().loadSegment(s); const v = (s.items || []).find((x) => x.kind === 'video'); if (v) return v.id; } return null;")
+        check(vid, "no video in the mock library")
+        b.goto(s.url(f"/?view={vid}"))
+        b.wait("$('[data-testid=viewer]') && $('.viewer-video')", 15, "video element")
+        src = b.js("return $('.viewer-video').getAttribute('src');")
+        # The mock serves an SVG: the stream fails, the original is tried, then a notice.
+        b.wait("!$('.viewer-notice').hidden || $('.viewer-video').readyState > 0", 15, "fallback handled")
+        b.key(ESC)
+        live = b.js(GRID + "for (const s of G().source.segments) { await G().loadSegment(s); const v = (s.items || []).find((x) => x.live); if (v) return v.id; } return null;")
+        check(live, "no Live Photo in the mock library")
+        b.goto(s.url(f"/?view={live}"))
+        b.wait("$('.viewer-live') && !$('.viewer-live').hidden && $('[data-testid=viewer-info] dl')", 15, "Live Photo button")
+        b.click("$('.viewer-live')")
+        # GET /stream answers 503 + Retry-After while the movie is prepared: progress, retry.
+        b.wait("!$('[data-testid=live-status]').hidden && norm($('[data-testid=live-status]').textContent).startsWith('Preparing the Live Photo movie')", 10, "preparing progress")
+        # (The mock serves an SVG: the stream, then the movie file fail to play → offer the file.)
+        b.wait("!$('.viewer-notice').hidden && $('[data-action=live-download]')", 20, "movie offered for download")
+        href = b.js("return $('[data-action=live-download]').getAttribute('href');")
+        b.click("$('[data-action=live-dismiss]')")
+        b.wait("$('.viewer-notice').hidden", what="notice dismissed")
+        b.key(ESC)
+        return f"video {vid} src {src}; live photo {live}: 503 → retry → stream → file fallback → download {href}"
+
+    def version_switcher():
+        raw = b.js(GRID + "for (const s of G().source.segments) { await G().loadSegment(s); const v = (s.items || []).find((x) => x.format === 'raw'); if (v) return v.id; } return null;")
+        check(raw, "no RAW item in the mock library")
+        b.goto(s.url(f"/?view={raw}"))
+        b.wait("$('[data-testid=viewer]') && $('.viewer-files [data-action=show-version]')", 15, "version buttons")
+        b.click("$('.viewer-files [data-action=show-version][data-file-id=master]')")
+        b.wait("$$('.viewer-file').some((li) => norm(li.textContent).startsWith('Master') && norm(li.textContent).includes('shown'))", 15, "master shown")
+        b.wait("$('.viewer-files [data-action=show-version]:not([data-file-id=master])')", what="the development can be chosen again")
+        b.key(ESC)
+        return f"RAW {raw}: PATCH current_file → master shown"
+
+    def trash_restore_purge():
+        b.goto(s.url("/trash?mock=1&mock_reauth=1"))
+        b.wait_route("/trash")
+        grid_ready(b)
+        n = b.js(GRID + "return G().source.total;")
+        check(n > 0, "trash empty")
+        click_tile(b, "$$('.media-tile')[0]", ctrl=True)
+        b.click("$('[data-action=\"media.restore\"]')")
+        b.wait(f"$('[data-testid=media-grid]')._grid.source.total === {n - 1} || $$('.media-tile').length < {n}", what="restored item left the trash")
+        b.wait(f"{GX}.selection.size === 0")
+        click_tile(b, "$$('.media-tile')[0]", ctrl=True)
+        b.wait("!$('[data-testid=bulk-bar]').hidden && $('[data-action=\"media.purge\"]')", what="purge action")
+        b.click("$('[data-action=\"media.purge\"]')")
+        b.click("byText('dialog[open] button.primary', 'Delete permanently')")
+        b.wait("byText('dialog[open] h2', 'Confirm it is you')", what="re-auth for purge")
+        b.js("const f = topDialog().querySelector('form[data-form=password-login]'); fill(f.password, 'pw'); f.requestSubmit(); return true;")
+        b.wait("topDialog() && topDialog().querySelector('input[name=code]')", what="second factor")
+        b.js("const f = topDialog().querySelector('form'); fill(f.code, '123456'); f.requestSubmit(); return true;")
+        b.wait("byText('.toast', 'deleted')", 15, "purged after re-auth")
+        return f"{n} in trash; restore 1; purge 1 after re-auth"
+
+    def last_import_and_hidden():
+        b.goto(s.url("/last-import"))
+        b.wait_route("/last-import")
+        grid_ready(b)
+        opts = b.js("return $$('select[name=roll] option').map((o) => o.value);")
+        check(len(opts) > 1, f"rolls {opts}")
+        b.js(f"fill($('select[name=roll]'), '{opts[1]}'); return true;")
+        b.wait(f"location.search === '?roll={opts[1]}' && document.documentElement.dataset.routeState === 'ready'", what="roll in URL")
+        grid_ready(b)
+        b.goto(s.url("/hidden"))
+        b.wait_route("/hidden")
+        grid_ready(b)
+        b.wait("$$('.media-tile').length > 0", 20, "hidden items")
+        h = b.js(GRID + "return { f: G().source.filters.hidden, all: $$('.media-tile').every((t) => t.classList.contains('is-hidden')), complete: G().source.complete, count: norm($('[data-testid=library-count]').textContent) };")
+        check(h["f"] == "only" and h["all"] and h["complete"] and h["count"], f"hidden=only view {h}")
+        hid = b.js("return Number($$('.media-tile')[0].dataset.id);")
+        click_tile(b, "$$('.media-tile')[0]", ctrl=True)
+        b.click("$('[data-action=\"media.unhide\"]')")
+        b.wait(f"!$('[data-id=\"{hid}\"]')", what="unhidden item left the view")
+        return f"{len(opts)} rolls; unhide {hid}"
+
+    def live_refresh():
+        b.goto(s.url("/?mock=1"))
+        b.wait_route("/")
+        grid_ready(b)
+        tid = b.js("return Number($$('.media-tile')[0].dataset.id);")
+        # Let the follower finish its initial catch-up first.
+        b.js("const c = await import('/js/media/changes.js'); await c.pollChangesNow(); await c.pollChangesNow(); return true;")
+        # A change from "elsewhere": straight through the transport, no bus event.
+        b.js(f"const m = await import('/js/core/api.js'); await m.api.patch('/media/{tid}', {{ rating: 1, flagged: true }}); return true;")
+        b.js("const c = await import('/js/media/changes.js'); await c.pollChangesNow(); return true;")
+        b.wait(f"$('[data-id=\"{tid}\"] .media-stars') && $('[data-id=\"{tid}\"] .media-stars').textContent === '★' && !!$('[data-id=\"{tid}\"] .media-flag')", 15, "tile updated from /changes")
+        return f"item {tid} refreshed from /changes"
+
+    def russian():
+        b.goto(s.url("/settings"))
+        b.wait_route("/settings")
+        b.js("fill($('select[name=lang]'), 'ru'); return true;")
+        b.wait("document.documentElement.lang === 'ru'")
+        b.goto(s.url("/"))
+        b.wait_route("/")
+        grid_ready(b)
+        click_tile(b, "$$('.media-tile')[0]", ctrl=True)
+        label = b.js("return norm($('.bulk-count').textContent);")
+        b.click("$$('.media-tile')[1]")  # selection mode: toggles
+        b.key(ESC)
+        b.click("$$('.media-tile')[0]")
+        b.wait("$('[data-testid=viewer]') && $('[data-testid=viewer-info] dl')", what="viewer in Russian")
+        b.key(ESC)
+        b.goto(s.url("/settings"))
+        b.wait_route("/settings")
+        b.js("fill($('select[name=lang]'), 'auto'); return true;")
+        b.wait("document.documentElement.lang === 'en'")
+        return f"bulk bar '{label}'"
+
+    def phone_touch():
+        b.viewport(390, 844)
+        try:
+            b.goto(s.url("/"))
+            b.wait_route("/")
+            grid_ready(b)
+            check(b.js("return document.documentElement.scrollWidth <= innerWidth + 1;"), "horizontal overflow")
+            sid = b.element("$$('.media-tile')[2]")
+            b.bidi.send("input.performActions", {"context": b.ctx, "actions": [{
+                "type": "pointer", "id": "finger", "parameters": {"pointerType": "touch"},
+                "actions": [
+                    {"type": "pointerMove", "x": 0, "y": 0, "origin": {"type": "element", "element": {"sharedId": sid}}},
+                    {"type": "pointerDown", "button": 0},
+                    {"type": "pause", "duration": 700},
+                    {"type": "pointerUp", "button": 0},
+                ]}]})
+            b.wait("$$('.media-tile.selected').length === 1", what="long press selects")
+            b.click("$$('.media-tile')[3]")
+            b.wait("$$('.media-tile.selected').length === 2", what="tap toggles in selection mode")
+            b.key(ESC)
+            return "long press + tap"
+        finally:
+            b.viewport(1280, 900)
+
+    s.step("timeline renders (mock)", timeline_renders)
+    s.step("URL filters: kind, rating, sort/order, flagged", url_filters)
+    s.step("mouse selection: ctrl, shift range, day, Escape", mouse_selection)
+    s.step("keyboard navigation and selection", keyboard_navigation)
+    s.step("rating/flag/trash keys, bulk rating, undo", rating_flag_trash_keys)
+    s.step("viewer: open, navigate, zoom, close, Back", viewer_navigation)
+    s.step("viewer: deep link, edit title/rating/date", viewer_deep_link_and_edit)
+    s.step("viewer: video fallback, Live Photo (503 → retry → fallback)", video_and_live)
+    s.step("viewer: version switcher (current_file)", version_switcher)
+    s.step("trash: restore, purge with re-auth", trash_restore_purge, allow=("ApiError",))
+    s.step("last import picker, hidden + unhide", last_import_and_hidden)
+    s.step("live refresh from /changes", live_refresh)
+    s.step("Back restores the timeline position", back_restores_position)
+    s.step("Russian UI", russian)
+    s.step("phone: long press selection", phone_touch)
+    s.step("virtualisation: 50 000 items", virtualisation_50k)
+    s.step("scrubber: drag, End, Home", scrubber_jump)
+
+
+# ----------------------------------------------------------------------------- real server
+
+def make_library(src: pathlib.Path):
+    """JPEGs over several months (EXIF dates), one without a date, one video."""
+    from PIL import Image  # python3-pil
+    src.mkdir(parents=True, exist_ok=True)
+    shapes = [(640, 480), (480, 640), (800, 400), (600, 600)]
+    n = 0
+    for month in range(1, 7):
+        for day in (3, 17):
+            for k in range(3):
+                w, h = shapes[(month + day + k) % len(shapes)]
+                im = Image.new("RGB", (w, h), ((month * 40) % 256, (day * 9) % 256, (k * 70) % 256))
+                ex = Image.Exif()
+                ex[0x8769] = {0x9003: datetime.datetime(2023, month, day, 10 + k, 0, 0).strftime("%Y:%m:%d %H:%M:%S")}
+                im.save(src / f"img_{month:02d}_{day:02d}_{k}.jpg", exif=ex, quality=80)
+                n += 1
+    Image.new("RGB", (500, 375), (90, 90, 90)).save(src / "nodate.jpg", quality=80)
+    n += 1
+    if shutil.which("ffmpeg"):
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=10", "-t", "2",
+                        "-pix_fmt", "yuv420p", str(src / "clip.mp4")], check=True)
+        n += 1
+    return n
+
+
+def real_suite(s: Suite, server: GalleryServer, binary: str):
+    b = s.b
+    st = {}
+
+    def import_and_render():
+        src = server.dir / "src"
+        n = make_library(src)
+        r = subprocess.run([binary, "--config", str(server.dir / "gallery.toml"), "import", str(src)],
+                           capture_output=True, text=True, timeout=300)
+        check(r.returncode == 0, "gallery import failed:\n" + (r.stdout + r.stderr)[-2000:])
+        b.goto(s.url("/"))
+        b.wait_route("/")
+        grid_ready(b, 30)
+        info = b.js(GRID + "return { total: G().source.total, tiles: $$('.media-tile').length, days: $$('.media-day').length, undated: G().source.segments.some((x) => x.undated) };")
+        check(info["total"] == n, f"timeline total {info['total']} != imported {n}")
+        st["n"] = n
+        # Day segments load /media?local_from=&local_to= (exactly their bucket counts);
+        # the "No date" section loads /media?undated=true.
+        segs = b.js(GRID + """
+          const out = [];
+          for (const s of G().source.segments) {
+            await G().loadSegment(s);
+            out.push({ key: s.key, undated: !!s.undated, count: s.count, n: s.items.length, dated: s.items.filter((it) => it.taken_at).length });
+          }
+          return out;""")
+        check(all(x["n"] == x["count"] for x in segs), f"segment counts {segs}")
+        nd = [x for x in segs if x["undated"]]
+        # (nodate.jpg, and the generated clip when ffmpeg wrote no creation time.)
+        check(len(nd) == 1 and nd[0]["n"] >= 1 and nd[0]["dated"] == 0, f"No date section {nd}")
+        return f"imported {n}; {info}; {len(segs)} segments match their buckets, No date = {nd[0]['n']}"
+
+    def thumbnails_settle():
+        # Every tile either shows its thumbnail or the placeholder after a 503.
+        b.js("window.scrollTo(0, document.documentElement.scrollHeight); return true;")
+        b.wait("$$('.media-tile').length > 0", 10)
+        b.js("window.scrollTo(0, 0); return true;")
+        # (Tiles in the overscan beyond the loader's margin are not requested at all.)
+        b.wait("$$('.media-tile').filter((t) => { const r = t.getBoundingClientRect(); return r.bottom > 0 && r.top < innerHeight; }).every((t) => t.querySelector('img.loaded') || t.classList.contains('thumb-error')) && $$('.media-tile img.loaded, .media-tile.thumb-error').length > 0", 60, "visible thumbnails settled")
+        res = b.js("return { ok: $$('.media-tile img.loaded').length, failed: $$('.media-tile.thumb-error').length };")
+        probe = b.js("const r = await fetch($('.media-tile') ? '/api/v1/media/' + $('.media-tile').dataset.id + '/thumb/256' : '/'); let code = null; try { code = (await r.json()).error.code; } catch {} return { status: r.status, code };")
+        check(probe["status"] == 200 or (probe["status"] == 503 and probe["code"] == "derivative_unavailable"), f"thumb route {probe}")
+        return f"{res['ok']} loaded, {res['failed']} placeholders (thumb route {probe['status']} {probe['code'] or ''})"
+
+    def viewer_and_edits():
+        b.click("$$('.media-tile:not(.is-video)')[0]")
+        b.wait("$('[data-testid=viewer]') && $('[data-testid=viewer-info] dl') && $('.viewer-files')", 20, "viewer with info")
+        vid = b.js("return Number($('[data-testid=viewer]').dataset.id);")
+        path = b.js("return norm($('.viewer-path').textContent);")
+        b.wait("$('.viewer-img').classList.contains('loaded') || !$('.viewer-notice').hidden", 30, "preview or 'not available yet' notice")
+        b.js("const i = $('[data-field=title]'); fill(i, 'Real title'); i.dispatchEvent(new Event('change')); i.blur(); $('[data-testid=viewer]').focus(); return true;")
+        b.wait("norm($('.viewer-title').textContent) === 'Real title'", what="title saved")
+        b.key("5")
+        b.wait("$$('.viewer-info .star.on').length === 5", what="5 stars")
+        key_chord(b, CTRL, "g")
+        b.wait("$('[data-field=flagged]').checked", what="flagged")
+        d = b.js(f"const r = await fetch('/api/v1/media/{vid}'); return await r.json();")
+        check(d["title"] == "Real title" and d["rating"] == 5 and d["flagged"] is True, f"server state {d.get('title')} {d.get('rating')} {d.get('flagged')}")
+        b.key(RIGHT)
+        b.wait(f"$('[data-testid=viewer]').dataset.id !== '{vid}'", what="next")
+        b.key(ESC)
+        b.wait("!location.search.includes('view=')")
+        st["edited"] = vid
+        return f"media {vid} ({path}): title, 5★, flag persisted"
+
+    def video_viewer():
+        vid = b.js(GRID + "for (const s of G().source.segments) { await G().loadSegment(s); const v = (s.items || []).find((x) => x.kind === 'video'); if (v) return v.id; } return null;")
+        if not vid:
+            return "no video imported (ffmpeg missing?)"
+        b.goto(s.url(f"/?view={vid}"))
+        b.wait("$('.viewer-video')", 20, "video element")
+        b.wait("$('.viewer-video').readyState > 0 || !$('.viewer-notice').hidden || $('.viewer-video').getAttribute('src').includes('/original')", 30, "stream plays or falls back")
+        src = b.js("return $('.viewer-video').getAttribute('src');")
+        b.key(ESC)
+        return f"video {vid}: {src}"
+
+    def flagged_hidden_trash_views():
+        b.goto(s.url("/flagged"))
+        b.wait_route("/flagged")
+        grid_ready(b)
+        check(b.js(f"return !!$('[data-id=\"{st['edited']}\"]');"), "flagged item not in /flagged")
+        b.goto(s.url("/"))
+        b.wait_route("/")
+        grid_ready(b)
+        tid = b.js("return Number($$('.media-tile')[1].dataset.id);")
+        b.js(f"$('[data-id=\"{tid}\"]').focus(); return true;")
+        key_chord(b, CTRL, "h")
+        b.wait(f"!$('[data-id=\"{tid}\"]')", what="hidden item left the timeline")
+        b.goto(s.url("/hidden"))
+        b.wait_route("/hidden")
+        grid_ready(b)
+        b.wait(f"!!$('[data-id=\"{tid}\"]')", 15, "item in /hidden")
+        h = b.js(GRID + "return { f: G().source.filters.hidden, total: G().source.total, complete: G().source.complete, tiles: $$('.media-tile').length };")
+        check(h["f"] == "only" and h["complete"] and h["total"] == 1 and h["tiles"] == 1, f"/hidden (hidden=only) {h}")
+        click_tile(b, f"$('[data-id=\"{tid}\"]')", ctrl=True)
+        b.click("$('[data-action=\"media.unhide\"]')")
+        b.wait(f"!$('[data-id=\"{tid}\"]')", what="unhidden")
+        b.goto(s.url("/"))
+        b.wait_route("/")
+        grid_ready(b)
+        b.js(f"$('[data-id=\"{tid}\"]').focus(); return true;")
+        b.key(DELETE)
+        b.wait(f"!$('[data-id=\"{tid}\"]')", what="trashed")
+        b.goto(s.url("/trash"))
+        b.wait_route("/trash")
+        grid_ready(b)
+        b.wait(f"!!$('[data-id=\"{tid}\"]')", 15, "item in /trash")
+        click_tile(b, f"$('[data-id=\"{tid}\"]')", ctrl=True)
+        b.click("$('[data-action=\"media.restore\"]')")
+        b.wait(f"!$('[data-id=\"{tid}\"]')", what="restored")
+        return f"flagged {st['edited']}; hide/unhide/trash/restore {tid}"
+
+    def bulk_date_shift():
+        b.goto(s.url("/"))
+        b.wait_route("/")
+        grid_ready(b)
+        tid = b.js("return Number($$('.media-tile:not(.is-video)')[0].dataset.id);")
+        before = b.js(f"return (await (await fetch('/api/v1/media/{tid}')).json()).taken_at;")
+        click_tile(b, f"$('[data-id=\"{tid}\"]')", ctrl=True)
+        b.click("$('[data-action=\"media.date\"]')")
+        b.wait("topDialog() && topDialog().querySelector('input[value=shift]')", what="date dialog")
+        b.js("const d = topDialog(); d.querySelector('input[value=shift]').click(); fill(d.querySelector('input[name=hours]'), '-2'); return true;")
+        b.click("byText('dialog[open] button.primary', 'Save')")
+        b.wait("!topDialog()")
+        b.wait(f"(async () => (await (await fetch('/api/v1/media/{tid}')).json()).taken_at.utc !== {json.dumps(before['utc'] if before else None)})()", 10, "time shifted on the server")
+        after = b.js(f"return (await (await fetch('/api/v1/media/{tid}')).json()).taken_at;")
+        b.key(ESC)
+        return f"{before and before['local']} → {after['local']}"
+
+    def last_import():
+        b.goto(s.url("/last-import"))
+        b.wait_route("/last-import")
+        grid_ready(b)
+        n = b.js(GRID + "return G().source.total;")
+        info = b.js("return $('[data-testid=roll-info]') ? norm($('[data-testid=roll-info]').textContent) : null;")
+        check(n >= st["n"] - 2, f"last import has {n} items")
+        return f"{n} items; {info}"
+
+    def live_refresh():
+        b.goto(s.url("/"))
+        b.wait_route("/")
+        grid_ready(b)
+        b.js("const c = await import('/js/media/changes.js'); await c.pollChangesNow(); return true;")
+        tid = b.js("return Number($$('.media-tile')[0].dataset.id);")
+        b.js(f"await fetch('/api/v1/media/{tid}', {{ method: 'PATCH', headers: {{ 'Content-Type': 'application/json', 'X-Requested-With': 'gallery' }}, body: JSON.stringify({{ rating: 2 }}) }}); return true;")
+        b.js("const c = await import('/js/media/changes.js'); await c.pollChangesNow(); return true;")
+        b.wait(f"$('[data-id=\"{tid}\"] .media-stars') && $('[data-id=\"{tid}\"] .media-stars').textContent === '★★'", 15, "tile refreshed from /changes")
+        return f"item {tid} refreshed"
+
+    s.step("import + timeline (real server)", import_and_render)
+    s.step("thumbnails load or degrade (503 tolerated)", thumbnails_settle)
+    s.step("viewer: info, title/rating/flag persisted", viewer_and_edits)
+    s.step("viewer: video stream / fallback", video_viewer)
+    s.step("flagged, hide/unhide, trash/restore", flagged_hidden_trash_views)
+    s.step("bulk date shift", bulk_date_shift)
+    s.step("last import", last_import)
+    s.step("live refresh from /changes", live_refresh)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--suite", choices=["mock", "real", "all"], default="all")
+    ap.add_argument("--gallery", default=str(smoke.ROOT / "target" / "debug" / "gallery"))
+    ap.add_argument("--port", type=int, default=0, help="devserver port (default: a free port)")
+    ap.add_argument("--workdir", default=None, help="parent of the temporary directory (Firefox profile, server data)")
+    ap.add_argument("--keep", action="store_true")
+    args = ap.parse_args()
+
+    tool = smoke.missing_tool(args.suite)
+    if tool:
+        print(f"SKIP: {tool} not found")
+        return 2
+    work = pathlib.Path(tempfile.mkdtemp(prefix="gallery-media-smoke-", dir=args.workdir))
+    suites, aborted = [], []
+
+    def guarded(name, fn):
+        try:
+            fn()
+        except Exception:
+            aborted.append(name)
+            print(f"  ABORTED {name}:\n{traceback.format_exc()}", flush=True)
+
+    def run_mock():
+        with contextlib.ExitStack() as stack:
+            srv = devserver.make_server(args.port)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            stack.callback(srv.server_close)
+            stack.callback(srv.shutdown)
+            b = Browser(work)
+            stack.callback(b.close)
+            b.viewport(1280, 900)
+            s = Suite("mock", b, f"http://localhost:{srv.server_address[1]}")
+            mock_suite(s)
+            suites.append(s)
+
+    def run_real():
+        with contextlib.ExitStack() as stack:
+            server = GalleryServer(args.gallery, work, stub=True)
+            stack.callback(server.stop)
+            b = Browser(work, ca_pem=server.ca)
+            stack.callback(b.close)
+            b.viewport(1280, 900)
+            s = Suite("real", b, server.origin)
+            real_suite(s, server, args.gallery)
+            suites.append(s)
+        panics = [ln for ln in server.out if "panicked" in ln]
+        if panics:
+            suites[-1].results.append(("server did not panic", False, panics[0], 0))
+
+    try:
+        if args.suite in ("mock", "all"):
+            print("media mock suite (devserver, ?mock=1)", flush=True)
+            guarded("mock", run_mock)
+        if args.suite in ("real", "all"):
+            if not pathlib.Path(args.gallery).exists():
+                print(f"SKIP real suite: {args.gallery} missing (cargo build -p gallery-server)")
+            else:
+                print("media real suite (gallery serve, dev stub auth, gallery import)", flush=True)
+                guarded("real", run_real)
+    finally:
+        if not args.keep:
+            shutil.rmtree(work, ignore_errors=True)
+        else:
+            print(f"kept {work}")
+
+    total = sum(len(s.results) for s in suites)
+    failed = [(s.name, r) for s in suites for r in s.failed]
+    print(f"\n{total - len(failed)}/{total} steps passed")
+    for name, (label, _, detail, _) in failed:
+        print(f"  FAILED [{name}] {label}: {detail.splitlines()[0] if detail else ''}")
+    for name in aborted:
+        print(f"  ABORTED [{name}] (see the traceback above)")
+    if not suites and not aborted:
+        # The requested suite could not run (a missing gallery binary): not a pass.
+        print("nothing ran")
+        return 2
+    return 1 if failed or aborted else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,66 @@
+name: ios-bootstrap-signing
+
+# Run ONCE (manually) after the one-time Portal setup (ios/SETUP.md) to register your
+# device(s) and create the signing certificates and provisioning profiles into the
+# match git repo.
+on:
+  workflow_dispatch:
+    inputs:
+      nuke_first:
+        description: "Revoke all existing dev/distribution certs first (fixes 'reached the maximum number of certificates')"
+        default: false
+        type: boolean
+
+jobs:
+  bootstrap:
+    runs-on: ${{ vars.IOS_RUNNER || 'macos-26' }}
+    env:
+      IOS_BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID }}
+      IOS_SERVER_ORIGIN: ${{ vars.IOS_SERVER_ORIGIN }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+      MATCH_GIT_URL: ${{ secrets.MATCH_GIT_URL }}
+      MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+      MATCH_GIT_BASIC_AUTHORIZATION: ${{ secrets.MATCH_GIT_BASIC_AUTHORIZATION }}
+      # Job-level so it is usable in the step `if:` (the secrets context is not).
+      DEVICE_UDIDS: ${{ secrets.DEVICE_UDIDS }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: ${{ vars.IOS_XCODE || 'latest-stable' }}
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+          bundler-cache: true
+          working-directory: ios
+
+      # devices.txt is never committed (a UDID is a persistent device fingerprint); build
+      # it from the secret. Secret format: one "UDID Name" per line.
+      - name: Materialize devices.txt from secret
+        if: ${{ env.DEVICE_UDIDS != '' }}
+        working-directory: ios
+        run: |
+          {
+            printf 'Device ID\tDevice Name\n'
+            while IFS= read -r line; do
+              [ -z "${line// }" ] && continue
+              case "$line" in \#*) continue ;; esac
+              udid=${line%%[[:space:]]*}
+              name=${line#"$udid"}
+              name=${name# }
+              [ -z "$name" ] && name="device"
+              printf '%s\t%s\n' "$udid" "$name"
+            done <<< "$DEVICE_UDIDS"
+          } > fastlane/devices.txt
+
+      - name: Revoke orphaned certs (optional)
+        if: ${{ inputs.nuke_first }}
+        working-directory: ios
+        run: bundle exec fastlane nuke
+
+      - name: Register devices + create certs & profiles
+        working-directory: ios
+        run: bundle exec fastlane bootstrap

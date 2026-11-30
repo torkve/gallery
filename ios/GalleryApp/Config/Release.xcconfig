@@ -1,0 +1,7 @@
+// Release build settings. Signing and identity values come from Signing.xcconfig, which
+// CI writes from repository variables and secrets.
+#include "Base.xcconfig"
+#include? "Signing.xcconfig"
+
+SWIFT_COMPILATION_MODE = wholemodule
+VALIDATE_PRODUCT = YES

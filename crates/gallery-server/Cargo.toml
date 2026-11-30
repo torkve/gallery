@@ -1,0 +1,68 @@
+[package]
+name = "gallery-server"
+description = "Gallery HTTP server and the `gallery` CLI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "gallery"
+path = "src/main.rs"
+
+[features]
+# ONNX Runtime face engine (`faces.engine = "ort"`), loaded dynamically at run time.
+faces-ort = ["gallery-faces/ort"]
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+bytes.workspace = true
+clap.workspace = true
+gallery-auth.workspace = true
+gallery-db.workspace = true
+gallery-faces.workspace = true
+gallery-library.workspace = true
+gallery-types.workspace = true
+# gallery-media: the hidden `media-worker` subcommand (routes join in phase 3b).
+gallery-media.workspace = true
+futures-util.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+rustls.workspace = true
+rust-embed.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs"] }
+tokio-util.workspace = true
+tokio-rustls.workspace = true
+toml.workspace = true
+tower.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+# Ingest wiring (phase 3b): zone offsets for backup scheduling.
+jiff.workspace = true
+time.workspace = true
+# Map tile proxy (phase 5): upstream HTTPS client with the workspace's ring provider and
+# system trust (no aws-lc, no native-tls).
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
+rustls-platform-verifier = "0.7.1"
+httpdate = "1.0.3"
+sha2.workspace = true
+
+[dev-dependencies]
+# Upload tests: synthetic JPEG fixtures.
+gallery-media = { workspace = true, features = ["fixtures"] }
+base64.workspace = true
+getrandom.workspace = true
+p256.workspace = true
+rcgen.workspace = true
+rusqlite.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,6 @@
+source "https://rubygems.org"
+
+# Keep fastlane current: older releases send attributes the App Store Connect API
+# rejects when creating provisioning profiles.
+gem "fastlane", ">= 2.228"
+gem "xcodeproj"

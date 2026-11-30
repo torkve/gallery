@@ -1,0 +1,21 @@
+{
+  "cursor": "ptok:AAAAAQAAAB4AAAAA",
+  "assets": [
+    {
+      "local_id": "9F983DBA-EC35-42B8-8773-B597CF782EDD/L0/001",
+      "favorite": true,
+      "albums": [
+        "Дача"
+      ]
+    },
+    {
+      "local_id": "1B2C3D4E-0000-4F55-9A11-3E2B1C0D9F88/L0/001",
+      "deleted": true
+    },
+    {
+      "local_id": "48213",
+      "replaces_local_id": "1077",
+      "edited": false
+    }
+  ]
+}

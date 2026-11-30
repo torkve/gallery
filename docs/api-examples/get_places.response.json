@@ -1,0 +1,20 @@
+{
+  "items": [
+    {
+      "id": 17,
+      "geoname_id": 498817,
+      "name": "Saint Petersburg",
+      "admin1": "St.-Petersburg",
+      "country": "RU",
+      "lat": 59.93863,
+      "lon": 30.31413,
+      "media_count": 5120,
+      "level": "city",
+      "parent": 16,
+      "names": {
+        "ru": "Санкт-Петербург"
+      }
+    }
+  ],
+  "next": "eyJrIjoxNzE1OTM4MjAwMDAwLCJpZCI6MTIzNH0"
+}

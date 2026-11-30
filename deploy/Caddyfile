@@ -1,0 +1,54 @@
+# Caddy in front of the gallery server: automatic, publicly trusted certificates (ACME,
+# HTTP-01/TLS-ALPN-01 — ports 80 and 443 must be reachable from the internet, and the
+# DNS name must point at this host).
+#
+# Used by deploy/compose.yaml (Caddy shares the gallery container's network namespace,
+# so 127.0.0.1:8080 is the gallery listener). For a host install, run Caddy with this
+# file as-is: the gallery systemd unit listens on 127.0.0.1:8080 by default.
+#
+# gallery.toml must match:
+#   public_url = "https://photos.example.org"     # exactly the site address below
+#   listen     = "127.0.0.1:8080"
+#   [tls] mode = "proxy", trusted_proxies = ["127.0.0.1"]
+{
+	# Contact address for the ACME account (optional but recommended).
+	#email admin@example.org
+}
+
+photos.example.org {
+	# Uploads: phones send 16 MiB PATCH chunks, iOS background uploads send a whole
+	# file in one PATCH, the web UI up to the file size. Keep this at least
+	# uploads.max_file_mb (16384 MiB by default).
+	request_body {
+		max_size 16GiB
+	}
+
+	# No `encode`: media is already compressed and API responses are small.
+
+	reverse_proxy 127.0.0.1:8080 {
+		# Caddy streams request bodies to the backend by default (no buffering), which
+		# the resumable upload protocol relies on. Flush responses immediately
+		# (zip export, video streams).
+		flush_interval -1
+
+		# Caddy sets X-Forwarded-For to the client address (it ignores a client-supplied
+		# X-Forwarded-For unless `trusted_proxies` is configured here) — that is the only
+		# forwarded header the gallery reads, and only from its trusted_proxies.
+		# The gallery checks Origin and DPoP `htu` against its configured public_url,
+		# so do not rewrite paths and do not serve it under a sub-path.
+
+		transport http {
+			dial_timeout 5s
+			# A slow phone on a bad link can take minutes per chunk; finishing a large
+			# upload hashes and imports the file before answering.
+			response_header_timeout 10m
+			read_timeout 10m
+			write_timeout 10m
+		}
+	}
+
+	log {
+		output stdout
+		format console
+	}
+}

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Privileged permissions of the system build. Must list exactly the privileged
+     permissions requested by app/src/system/AndroidManifest.xml (+ libraries): with
+     ro.control_privapp_permissions=enforce an unlisted one prevents the device from
+     booting. Checked at build time by :app:verifySystemReleasePrivappPermissions. -->
+<permissions>
+    <privapp-permissions package="org.gallery.android">
+        <permission name="android.permission.START_FOREGROUND_SERVICES_FROM_BACKGROUND" />
+    </privapp-permissions>
+</permissions>

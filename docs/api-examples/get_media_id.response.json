@@ -1,0 +1,139 @@
+{
+  "id": 1201,
+  "kind": "photo",
+  "format": "jpeg",
+  "taken_at": {
+    "utc": "2024-05-17T09:30:00Z",
+    "offset_min": 180,
+    "local": "2024-05-17T12:30:00"
+  },
+  "width": 4000,
+  "height": 6000,
+  "rating": 4,
+  "flagged": false,
+  "hidden": false,
+  "trashed_at": null,
+  "offline": false,
+  "title": "Белые ночи",
+  "event_id": 77,
+  "duration_ms": null,
+  "edits_rev": 2,
+  "live": false,
+  "file_name": "DSC_4211.NEF",
+  "size": 25811002,
+  "orientation": 1,
+  "comment": "С крыши",
+  "imported_at": "2024-05-17T10:30:00Z",
+  "file_mtime": "2024-05-17T09:31:00Z",
+  "import_roll_id": 5,
+  "exif": {
+    "camera_make": "NIKON CORPORATION",
+    "camera_model": "NIKON D750",
+    "lens": "24.0-120.0 mm f/4.0",
+    "iso": 200,
+    "aperture": 8.0,
+    "shutter_s": 0.004,
+    "focal_mm": 35.0
+  },
+  "location": {
+    "lat": 59.9398,
+    "lon": 30.3146,
+    "alt": 12.0
+  },
+  "place": {
+    "id": 498817,
+    "name": "Saint Petersburg",
+    "country": "RU"
+  },
+  "event": {
+    "id": 77,
+    "name": "Белые ночи"
+  },
+  "tags": [
+    {
+      "id": 12,
+      "name": "Дача",
+      "path": "Albums/Дача"
+    }
+  ],
+  "faces": [
+    {
+      "id": 311,
+      "media_id": 1201,
+      "box": {
+        "x": 0.41999998688697815,
+        "y": 0.18000000715255737,
+        "w": 0.11999999731779099,
+        "h": 0.1599999964237213
+      },
+      "state": "confirmed",
+      "source": "detector",
+      "person_id": 5,
+      "person_name": "Мария",
+      "quality": 0.9200000166893005
+    }
+  ],
+  "files": [
+    {
+      "id": null,
+      "role": "master",
+      "file_name": "DSC_4211.NEF",
+      "rel_path": "2024/05/17/DSC_4211.NEF",
+      "size": 25811002,
+      "format": "raw",
+      "width": 6000,
+      "height": 4000,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "current": false
+    },
+    {
+      "id": 88,
+      "role": "raw_development",
+      "file_name": "DSC_4211.JPG",
+      "rel_path": "2024/05/17/DSC_4211.JPG",
+      "size": 8200113,
+      "format": "jpeg",
+      "width": 6000,
+      "height": 4000,
+      "sha256": null,
+      "developer": "camera",
+      "current": true
+    }
+  ],
+  "edits": {
+    "version": 1,
+    "basis": {
+      "width": 6000,
+      "height": 4000
+    },
+    "redeye": [
+      {
+        "x": 2100,
+        "y": 1300,
+        "radius": 18
+      }
+    ],
+    "straighten_deg": -1.5,
+    "crop": {
+      "left": 120,
+      "top": 80,
+      "right": 5879,
+      "bottom": 3919
+    },
+    "orientation": 6,
+    "adjustments": {
+      "exposure": 1.5,
+      "contrast": 2.0,
+      "saturation": 1.0,
+      "tint": 0.0,
+      "temperature": -1.0,
+      "shadows": 6.0,
+      "highlights": -4.0,
+      "expansion": {
+        "black": 4,
+        "white": 251
+      }
+    }
+  },
+  "developer": "camera"
+}

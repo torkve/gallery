@@ -1,0 +1,6 @@
+{
+  "tile_url": "/api/v1/map/tiles/{z}/{x}/{y}",
+  "max_zoom": 19,
+  "tile_attribution": "© OpenStreetMap contributors",
+  "places_attribution": "Place names: GeoNames (https://www.geonames.org/), licensed under CC BY 4.0"
+}

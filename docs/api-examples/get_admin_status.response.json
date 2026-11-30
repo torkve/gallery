@@ -1,0 +1,43 @@
+{
+  "version": "0.1.0",
+  "uptime_s": 86400,
+  "db_size_bytes": 48000000,
+  "wal_size_bytes": 1200000,
+  "schema": [
+    {
+      "namespace": "core",
+      "version": 1
+    },
+    {
+      "namespace": "library",
+      "version": 1
+    }
+  ],
+  "media_count": 22923,
+  "offline_count": 3,
+  "trash_count": 12,
+  "library_free_bytes": 412000000000,
+  "staging_bytes": 0,
+  "last_backup_at": "2024-05-17T04:30:00Z",
+  "jobs_queued": 1520,
+  "faces": {
+    "engine_loaded": true,
+    "detector": "yunet-2023mar",
+    "recognizer": "sface-2021dec",
+    "photos": 22812,
+    "scanned": 14090,
+    "unreadable": 2,
+    "jobs_pending": 8720,
+    "jobs_failed": 0,
+    "faces": 31544,
+    "embedded": 31502,
+    "people": 41,
+    "suggestions": 312,
+    "clusters": 187,
+    "loaded": {
+      "detector": "yunet-2023mar",
+      "recognizer": "sface-2021dec",
+      "loaded_at": "2024-05-17T09:30:00Z"
+    }
+  }
+}

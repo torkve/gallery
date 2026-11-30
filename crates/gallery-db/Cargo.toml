@@ -1,0 +1,30 @@
+[package]
+name = "gallery-db"
+description = "Gallery database: connections, writer actor, reader pool, migrations, jobs, change log"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+crossbeam-channel.workspace = true
+jiff.workspace = true
+gallery-types = { workspace = true, features = ["sqlite"] }
+rusqlite = { workspace = true, features = ["hooks", "backup"] }
+rustix = { version = "1.1.6", features = ["fs"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

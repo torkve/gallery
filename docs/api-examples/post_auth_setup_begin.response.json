@@ -1,0 +1,10 @@
+{
+  "ceremony_id": "c_5JvJ0r3f2aQx",
+  "passkey": {
+    "challenge": "q8jK3pZ7m9Q0nC4xY1v2bW5tR6sE8uI0oP3aS7dF9gH",
+    "timeout": 300000,
+    "rpId": "photos.example.org",
+    "userVerification": "required",
+    "allowCredentials": []
+  }
+}

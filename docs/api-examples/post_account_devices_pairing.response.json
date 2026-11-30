@@ -1,0 +1,7 @@
+{
+  "code": "M3T7Q2KXW9ZB4RFD8YHN6CPA5E",
+  "qr_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 41 41\">…</svg>",
+  "qr_payload": "gallery-pair:v1?server=https%3A%2F%2Fphotos.example.org&code=M3T7Q2KXW9ZB4RFD8YHN6CPA5E",
+  "expires": "2024-05-17T09:35:00Z",
+  "server_url": "https://photos.example.org"
+}

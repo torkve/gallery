@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Shared with the upload extension: state database and staging directory. -->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.$(GALLERY_BUNDLE_ID)</string>
+	</array>
+	<!-- Shared with the upload extension: the Secure Enclave device key and pairing record. -->
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)$(GALLERY_BUNDLE_ID).shared</string>
+	</array>
+</dict>
+</plist>

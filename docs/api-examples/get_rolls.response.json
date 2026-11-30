@@ -1,0 +1,13 @@
+{
+  "items": [
+    {
+      "id": 5,
+      "started_at": "2024-05-17T10:30:00Z",
+      "source": "device",
+      "user_id": 1,
+      "device_id": 3,
+      "media_count": 42
+    }
+  ],
+  "next": "eyJrIjoxNzE1OTM4MjAwMDAwLCJpZCI6MTIzNH0"
+}

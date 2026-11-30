@@ -1,0 +1,1155 @@
+//! Media detail and mutations. Every mutation runs inside the caller's write
+//! transaction and appends `change_log` rows for what it changed.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use jiff::tz::TimeZone;
+use rusqlite::{Connection, OptionalExtension, Row, params};
+
+use gallery_types::api::faces::FaceInfo;
+use gallery_types::api::media::{
+    BulkOp, EditsResponse, EventRef, ExifInfo, FlipAxis, MediaDetail, MediaFileInfo, PlaceRef,
+    RotateDirection, TakenAtInput, UpdateMediaRequest,
+};
+use gallery_types::{
+    ChangeEntity, ChangeOp, Edits, EventId, FaceBox, FileRole, GeoPoint, Md5Digest, MediaFileId,
+    MediaFormat, MediaId, Orientation, PlaceId, Rating, RawDeveloper, RootId, Sha256Digest,
+    TakenAt, Timestamp,
+};
+
+use crate::error::{Error, Result};
+use crate::events;
+use crate::files::FileLocation;
+use crate::rows::{SUMMARY_COLS, dedup_ids, parse_edits, summary_from_row};
+use crate::settings::{resolve_taken, shift_taken};
+use crate::tags::{self, TagTree, split_existing};
+
+/// Longest accepted title, in characters.
+pub const MAX_TITLE_CHARS: usize = 1000;
+/// Longest accepted comment, in characters.
+pub const MAX_COMMENT_CHARS: usize = 65_536;
+/// Largest accepted capture-time shift (±200 years), in seconds.
+pub const MAX_SHIFT_SECS: i64 = 200 * 366 * 86_400;
+
+/// Outcome of a bulk mutation over one chunk.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BulkOutcome {
+    /// Items actually changed.
+    pub changed: Vec<MediaId>,
+    /// Items that do not exist or to which the operation does not apply.
+    pub skipped: Vec<MediaId>,
+}
+
+impl BulkOutcome {
+    /// Appends another chunk's outcome.
+    pub fn extend(&mut self, other: BulkOutcome) {
+        self.changed.extend(other.changed);
+        self.skipped.extend(other.skipped);
+    }
+}
+
+/// Normalises a title: trimmed, empty = none, no control characters.
+pub fn normalize_title(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(t) = raw.map(str::trim).filter(|t| !t.is_empty()) else {
+        return Ok(None);
+    };
+    if t.chars().count() > MAX_TITLE_CHARS {
+        return Err(Error::invalid("title", "too long"));
+    }
+    if t.chars().any(char::is_control) {
+        return Err(Error::invalid("title", "contains control characters"));
+    }
+    Ok(Some(t.to_owned()))
+}
+
+/// Normalises a comment: trimmed, empty = none; newlines and tabs allowed.
+pub fn normalize_comment(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(c) = raw.map(str::trim).filter(|c| !c.is_empty()) else {
+        return Ok(None);
+    };
+    if c.chars().count() > MAX_COMMENT_CHARS {
+        return Err(Error::invalid("comment", "too long"));
+    }
+    if c.chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+    {
+        return Err(Error::invalid("comment", "contains control characters"));
+    }
+    Ok(Some(c.to_owned()))
+}
+
+const DETAIL_EXTRA: &str = "m.file_name, m.size, m.comment, m.imported_at, m.file_mtime, \
+    m.import_roll_id, m.camera_make, m.camera_model, m.lens, m.iso, m.aperture, m.shutter_s, \
+    m.focal_mm, m.lat, m.lon, m.alt, m.place_id, m.developer, m.root_id, m.rel_path, m.sha256, \
+    m.current_file_id, m.width, m.height";
+
+const B: usize = 20;
+
+struct DetailRow {
+    detail: MediaDetail,
+    place: Option<PlaceId>,
+    master_width: Option<u32>,
+    master_height: Option<u32>,
+    rel_path: String,
+    sha256: Option<Sha256Digest>,
+    current_file: Option<MediaFileId>,
+}
+
+fn opt_u32(v: Option<i64>) -> Option<u32> {
+    v.and_then(|v| u32::try_from(v).ok())
+}
+
+fn detail_row(r: &Row<'_>) -> rusqlite::Result<DetailRow> {
+    let summary = summary_from_row(r, 0)?;
+    let lat: Option<f64> = r.get(B + 13)?;
+    let lon: Option<f64> = r.get(B + 14)?;
+    let alt: Option<f64> = r.get(B + 15)?;
+    let location = lat.zip(lon).map(|(lat, lon)| GeoPoint { lat, lon, alt });
+    let detail = MediaDetail {
+        file_name: r.get(B)?,
+        size: u64::try_from(r.get::<_, i64>(B + 1)?).unwrap_or(0),
+        orientation: r.get::<_, Orientation>(8)?,
+        comment: r.get(B + 2)?,
+        imported_at: r.get(B + 3)?,
+        file_mtime: r.get(B + 4)?,
+        import_roll_id: r.get(B + 5)?,
+        exif: ExifInfo {
+            camera_make: r.get(B + 6)?,
+            camera_model: r.get(B + 7)?,
+            lens: r.get(B + 8)?,
+            iso: opt_u32(r.get(B + 9)?),
+            aperture: r.get(B + 10)?,
+            shutter_s: r.get(B + 11)?,
+            focal_mm: r.get(B + 12)?,
+        },
+        location,
+        place: None,
+        event: None,
+        tags: Vec::new(),
+        faces: Vec::new(),
+        files: Vec::new(),
+        edits: parse_edits(9, r.get(9)?)?,
+        developer: r.get::<_, Option<RawDeveloper>>(B + 17)?,
+        summary,
+    };
+    Ok(DetailRow {
+        detail,
+        place: r.get(B + 16)?,
+        rel_path: r.get(B + 19)?,
+        sha256: r.get(B + 20)?,
+        current_file: r.get(B + 21)?,
+        master_width: opt_u32(r.get(B + 22)?),
+        master_height: opt_u32(r.get(B + 23)?),
+    })
+}
+
+fn file_name_of(rel: &str) -> String {
+    rel.rsplit('/').next().unwrap_or(rel).to_owned()
+}
+
+/// `GET /media/{id}`.
+pub fn detail(conn: &Connection, id: MediaId) -> Result<MediaDetail> {
+    let row = conn
+        .query_row(
+            &format!("SELECT {SUMMARY_COLS}, {DETAIL_EXTRA} FROM media m WHERE m.id = ?1"),
+            [id],
+            detail_row,
+        )
+        .optional()?
+        .ok_or(Error::NotFound("media"))?;
+    let mut d = row.detail;
+    if let Some(place) = row.place {
+        d.place = conn
+            .query_row(
+                "SELECT id, name, country FROM places WHERE id = ?1",
+                [place],
+                |r| {
+                    Ok(PlaceRef {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        country: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?;
+    }
+    if let Some(event) = d.summary.event_id {
+        d.event = conn
+            .query_row("SELECT id, name FROM events WHERE id = ?1", [event], |r| {
+                Ok(EventRef {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                })
+            })
+            .optional()?;
+    }
+    let tree = TagTree::load(conn)?;
+    d.tags = tags::tags_of(conn, &tree, id)?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT f.id, f.media_id, f.box_x, f.box_y, f.box_w, f.box_h, f.state, f.source, \
+                f.person_id, p.name, f.score, f.quality \
+         FROM faces f LEFT JOIN persons p ON p.id = f.person_id WHERE f.media_id = ?1 ORDER BY f.id",
+    )?;
+    d.faces = stmt
+        .query_map([id], |r| {
+            Ok(FaceInfo {
+                id: r.get(0)?,
+                media_id: r.get(1)?,
+                bbox: FaceBox {
+                    x: r.get::<_, f64>(2)? as f32,
+                    y: r.get::<_, f64>(3)? as f32,
+                    w: r.get::<_, f64>(4)? as f32,
+                    h: r.get::<_, f64>(5)? as f32,
+                },
+                state: r.get(6)?,
+                source: r.get(7)?,
+                person_id: r.get(8)?,
+                person_name: r.get(9)?,
+                score: r.get::<_, Option<f64>>(10)?.map(|v| v as f32),
+                quality: r.get::<_, Option<f64>>(11)?.map(|v| v as f32),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    d.files.push(MediaFileInfo {
+        id: None,
+        role: FileRole::Master,
+        file_name: d.file_name.clone(),
+        rel_path: row.rel_path,
+        size: d.size,
+        format: d.summary.format,
+        width: row.master_width,
+        height: row.master_height,
+        sha256: row.sha256,
+        developer: None,
+        current: row.current_file.is_none(),
+    });
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, role, rel_path, size, format, width, height, sha256, developer \
+         FROM media_files WHERE media_id = ?1 ORDER BY id",
+    )?;
+    let others = stmt
+        .query_map([id], |r| {
+            let fid: MediaFileId = r.get(0)?;
+            let rel: String = r.get(2)?;
+            Ok(MediaFileInfo {
+                id: Some(fid),
+                role: r.get(1)?,
+                file_name: file_name_of(&rel),
+                rel_path: rel,
+                size: u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
+                format: r.get(4)?,
+                width: opt_u32(r.get(5)?),
+                height: opt_u32(r.get(6)?),
+                sha256: r.get(7)?,
+                developer: r.get(8)?,
+                current: row.current_file == Some(fid),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    d.files.extend(others);
+    Ok(d)
+}
+
+/// Where a media item's bytes are and what they are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredFile {
+    /// Location beneath its root.
+    pub location: FileLocation,
+    /// File name for `Content-Disposition` / ZIP entries.
+    pub file_name: String,
+    /// Format.
+    pub format: MediaFormat,
+    /// Size in bytes as recorded.
+    pub size: u64,
+    /// Content hash, when known.
+    pub sha256: Option<Sha256Digest>,
+    /// Recorded missing on disk.
+    pub offline: bool,
+}
+
+/// The rendition `GET /media/{id}/download?variant=current` and exports serve.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CurrentFile {
+    /// A stored file is the current rendition (no edits).
+    Stored(StoredFile),
+    /// Edits must be rendered from `source`.
+    Render {
+        /// File the edits apply to.
+        source: StoredFile,
+        /// The edits.
+        edits: Edits,
+        /// Edit revision.
+        edits_rev: u32,
+    },
+}
+
+fn root_path_of(conn: &Connection, root: RootId) -> Result<PathBuf> {
+    crate::roots::root_path(conn, root)
+}
+
+/// The master file of a media item.
+pub fn master_file(conn: &Connection, id: MediaId) -> Result<StoredFile> {
+    type R = (
+        RootId,
+        String,
+        String,
+        MediaFormat,
+        i64,
+        Option<Sha256Digest>,
+        bool,
+    );
+    let (root, rel, name, format, size, sha256, offline): R = conn
+        .query_row(
+            "SELECT root_id, rel_path, file_name, format, size, sha256, offline FROM media WHERE id = ?1",
+            [id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or(Error::NotFound("media"))?;
+    Ok(StoredFile {
+        location: FileLocation {
+            root: root_path_of(conn, root)?,
+            rel_path: rel,
+        },
+        file_name: name,
+        format,
+        size: u64::try_from(size).unwrap_or(0),
+        sha256,
+        offline,
+    })
+}
+
+/// The current rendition: the selected development/edited file or the master, and
+/// whether edits must be rendered on top.
+pub fn current_file(conn: &Connection, id: MediaId) -> Result<CurrentFile> {
+    let (current, edits_json, rev): (Option<MediaFileId>, Option<String>, i64) = conn
+        .query_row(
+            "SELECT current_file_id, edits_json, edits_rev FROM media WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .ok_or(Error::NotFound("media"))?;
+    let source = match current {
+        None => master_file(conn, id)?,
+        Some(fid) => file_row(conn, id, fid)?.ok_or(Error::NotFound("file"))?.1,
+    };
+    match parse_edits(0, edits_json)? {
+        Some(edits) if !edits.is_identity() => Ok(CurrentFile::Render {
+            source,
+            edits,
+            edits_rev: u32::try_from(rev).unwrap_or(u32::MAX),
+        }),
+        _ => Ok(CurrentFile::Stored(source)),
+    }
+}
+
+/// The `media_files` row `fid` of item `id`: its role and location.
+fn file_row(
+    conn: &Connection,
+    id: MediaId,
+    fid: MediaFileId,
+) -> Result<Option<(FileRole, StoredFile)>> {
+    type R = (
+        FileRole,
+        RootId,
+        String,
+        MediaFormat,
+        i64,
+        Option<Sha256Digest>,
+        bool,
+    );
+    let row: Option<R> = conn
+        .query_row(
+            "SELECT role, root_id, rel_path, format, size, sha256, offline FROM media_files \
+             WHERE id = ?1 AND media_id = ?2",
+            params![fid, id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((role, root, rel, format, size, sha256, offline)) = row else {
+        return Ok(None);
+    };
+    Ok(Some((
+        role,
+        StoredFile {
+            file_name: file_name_of(&rel),
+            location: FileLocation {
+                root: root_path_of(conn, root)?,
+                rel_path: rel,
+            },
+            format,
+            size: u64::try_from(size).unwrap_or(0),
+            sha256,
+            offline,
+        },
+    )))
+}
+
+/// An attached file of an item (`GET /media/{id}/files/{file_id}`): its role and
+/// location. `NotFound` when the item has no such file.
+pub fn attached_file(
+    conn: &Connection,
+    id: MediaId,
+    fid: MediaFileId,
+) -> Result<(FileRole, StoredFile)> {
+    if !crate::query::media_exists(conn, id)? {
+        return Err(Error::NotFound("media"));
+    }
+    file_row(conn, id, fid)?.ok_or(Error::NotFound("file"))
+}
+
+/// The Live Photo movie of a photo (the oldest `live_movie` file), if any.
+pub fn live_movie(conn: &Connection, id: MediaId) -> Result<Option<(MediaFileId, StoredFile)>> {
+    let fid: Option<MediaFileId> = conn
+        .query_row(
+            "SELECT id FROM media_files WHERE media_id = ?1 AND role = 'live_movie' \
+             ORDER BY id LIMIT 1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match fid {
+        Some(fid) => Ok(file_row(conn, id, fid)?.map(|(_, f)| (fid, f))),
+        None => Ok(None),
+    }
+}
+
+fn record(conn: &Connection, ids: &[MediaId], now: Timestamp) -> Result<()> {
+    gallery_db::changelog::record_changes(
+        conn,
+        ChangeEntity::Media,
+        ids.iter().map(|m| m.0),
+        ChangeOp::Update,
+        now,
+    )?;
+    Ok(())
+}
+
+fn set_taken(conn: &Connection, id: MediaId, t: Option<TakenAt>) -> Result<bool> {
+    let (utc, off, local) = match t {
+        Some(t) => (
+            Some(t.utc),
+            t.offset_min.map(i64::from),
+            Some(t.local.to_string()),
+        ),
+        None => (None, None, None),
+    };
+    Ok(conn.execute(
+        "UPDATE media SET taken_utc = ?2, taken_offset_min = ?3, taken_local = ?4 WHERE id = ?1 \
+         AND (taken_utc IS NOT ?2 OR taken_offset_min IS NOT ?3 OR taken_local IS NOT ?4)",
+        params![id, utc, off, local],
+    )? > 0)
+}
+
+fn set_location(
+    conn: &Connection,
+    id: MediaId,
+    loc: Option<GeoPoint>,
+    now: Timestamp,
+) -> Result<bool> {
+    if let Some(p) = &loc {
+        p.validate()
+            .map_err(|e| Error::invalid("location", e.reason))?;
+    }
+    let (lat, lon, alt, src) = match loc {
+        Some(p) => (Some(p.lat), Some(p.lon), p.alt, Some("manual")),
+        None => (None, None, None, None),
+    };
+    // A changed location invalidates the reverse-geocoded place.
+    let changed = conn.execute(
+        "UPDATE media SET lat = ?2, lon = ?3, alt = ?4, location_source = ?5, place_id = NULL \
+         WHERE id = ?1 AND (lat IS NOT ?2 OR lon IS NOT ?3 OR alt IS NOT ?4 \
+             OR location_source IS NOT ?5)",
+        params![id, lat, lon, alt, src],
+    )? > 0;
+    // Geo hook: the place of the new position, and "decided" so the backfill does not
+    // refill a cleared location from the file.
+    if changed {
+        crate::geo::job::on_location_set(conn, id, now)?;
+    } else {
+        crate::geo::job::on_location_unchanged(conn, id, loc.as_ref(), now)?;
+    }
+    Ok(changed)
+}
+
+/// Selects the RAW developer. Fails with `Invalid` for non-RAW items or when the
+/// needed development file is missing.
+fn set_developer(conn: &Connection, id: MediaId, dev: RawDeveloper) -> Result<bool> {
+    let format: MediaFormat = conn
+        .query_row("SELECT format FROM media WHERE id = ?1", [id], |r| r.get(0))
+        .optional()?
+        .ok_or(Error::NotFound("media"))?;
+    if format != MediaFormat::Raw {
+        return Err(Error::invalid("developer", "not a RAW photo"));
+    }
+    let file: Option<MediaFileId> = match dev {
+        RawDeveloper::Embedded => None,
+        RawDeveloper::Shotwell | RawDeveloper::Camera => Some(
+            conn.query_row(
+                "SELECT id FROM media_files WHERE media_id = ?1 AND role = 'raw_development' \
+                 AND developer = ?2 ORDER BY id LIMIT 1",
+                params![id, dev],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| Error::invalid("developer", format!("no {dev} development")))?,
+        ),
+    };
+    Ok(conn.execute(
+        "UPDATE media SET developer = ?2, current_file_id = ?3, edits_rev = edits_rev + 1 \
+         WHERE id = ?1 AND (developer IS NOT ?2 OR current_file_id IS NOT ?3)",
+        params![id, dev, file],
+    )? > 0)
+}
+
+/// Chooses the rendered file (`PATCH /media/{id}` `current_file`): an `edited` or
+/// `raw_development` file of the item, or the master (`None`). A RAW development also
+/// selects its developer; the master of a RAW selects `embedded`. Bumps `edits_rev`
+/// (derivatives are keyed by it) when something changed.
+fn set_current_file(conn: &Connection, id: MediaId, file: Option<MediaFileId>) -> Result<bool> {
+    let (format, developer): (MediaFormat, Option<RawDeveloper>) = conn
+        .query_row(
+            "SELECT format, developer FROM media WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .ok_or(Error::NotFound("media"))?;
+    let developer = match file {
+        None => (format == MediaFormat::Raw).then_some(RawDeveloper::Embedded),
+        Some(fid) => {
+            let (role, dev): (FileRole, Option<RawDeveloper>) = conn
+                .query_row(
+                    "SELECT role, developer FROM media_files WHERE id = ?1 AND media_id = ?2",
+                    params![fid, id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    Error::invalid("current_file", format!("media {id} has no file {fid}"))
+                })?;
+            match role {
+                FileRole::Edited => developer,
+                FileRole::RawDevelopment => Some(dev.unwrap_or(RawDeveloper::Camera)),
+                other => {
+                    return Err(Error::invalid(
+                        "current_file",
+                        format!("a {other} file cannot be the rendered file"),
+                    ));
+                }
+            }
+        }
+    };
+    Ok(conn.execute(
+        "UPDATE media SET current_file_id = ?2, developer = ?3, edits_rev = edits_rev + 1 \
+         WHERE id = ?1 AND (current_file_id IS NOT ?2 OR developer IS NOT ?3)",
+        params![id, file, developer],
+    )? > 0)
+}
+
+/// `PATCH /media/{id}`.
+pub fn update(
+    conn: &Connection,
+    id: MediaId,
+    r: &UpdateMediaRequest,
+    tz: &TimeZone,
+    now: Timestamp,
+) -> Result<()> {
+    if r.developer.is_some() && r.current_file.is_some() {
+        return Err(Error::invalid(
+            "current_file",
+            "give either `developer` or `current_file`, not both",
+        ));
+    }
+    if !crate::query::media_exists(conn, id)? {
+        return Err(Error::NotFound("media"));
+    }
+    let mut changed = false;
+    if let Some(title) = &r.title {
+        let t = normalize_title(title.as_deref())?;
+        changed |= conn.execute(
+            "UPDATE media SET title = ?2 WHERE id = ?1 AND title IS NOT ?2",
+            params![id, t],
+        )? > 0;
+    }
+    if let Some(comment) = &r.comment {
+        let c = normalize_comment(comment.as_deref())?;
+        changed |= conn.execute(
+            "UPDATE media SET comment = ?2 WHERE id = ?1 AND comment IS NOT ?2",
+            params![id, c],
+        )? > 0;
+    }
+    if let Some(rating) = r.rating {
+        changed |= conn.execute(
+            "UPDATE media SET rating = ?2 WHERE id = ?1 AND rating IS NOT ?2",
+            params![id, rating],
+        )? > 0;
+    }
+    if let Some(flagged) = r.flagged {
+        changed |= conn.execute(
+            "UPDATE media SET flagged = ?2 WHERE id = ?1 AND flagged IS NOT ?2",
+            params![id, flagged],
+        )? > 0;
+    }
+    if let Some(hidden) = r.hidden {
+        changed |= conn.execute(
+            "UPDATE media SET hidden = ?2 WHERE id = ?1 AND hidden IS NOT ?2",
+            params![id, hidden],
+        )? > 0;
+    }
+    if let Some(t) = &r.taken_at {
+        let t = t.as_ref().map(|t| resolve_taken(t, tz)).transpose()?;
+        changed |= set_taken(conn, id, t)?;
+    }
+    if let Some(loc) = r.location {
+        changed |= set_location(conn, id, loc, now)?;
+    }
+    if let Some(dev) = r.developer {
+        changed |= set_developer(conn, id, dev)?;
+    }
+    if let Some(file) = r.current_file {
+        changed |= set_current_file(conn, id, file)?;
+    }
+    if changed {
+        record(conn, &[id], now)?;
+    }
+    Ok(())
+}
+
+fn load_edits(conn: &Connection, id: MediaId) -> Result<(Orientation, Option<Edits>, u32)> {
+    let (o, json, rev): (Orientation, Option<String>, i64) = conn
+        .query_row(
+            "SELECT orientation, edits_json, edits_rev FROM media WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .ok_or(Error::NotFound("media"))?;
+    Ok((
+        o,
+        parse_edits(0, json)?,
+        u32::try_from(rev).unwrap_or(u32::MAX),
+    ))
+}
+
+/// Stores `edits` (identity = NULL) and bumps `edits_rev` when the document changed.
+/// Returns the new state.
+fn store_edits(
+    conn: &Connection,
+    id: MediaId,
+    edits: Option<Edits>,
+) -> Result<(Option<Edits>, u32, bool)> {
+    let (_, current, rev) = load_edits(conn, id)?;
+    let new = edits.filter(|e| !e.is_identity());
+    if new == current {
+        return Ok((current, rev, false));
+    }
+    let json = new.as_ref().map(serde_json::to_string).transpose()?;
+    conn.execute(
+        "UPDATE media SET edits_json = ?2, edits_rev = edits_rev + 1 WHERE id = ?1",
+        params![id, json],
+    )?;
+    Ok((new, rev.saturating_add(1), true))
+}
+
+/// `PUT /media/{id}/edits`.
+pub fn put_edits(
+    conn: &Connection,
+    id: MediaId,
+    edits: &Edits,
+    expected_rev: Option<u32>,
+    now: Timestamp,
+) -> Result<EditsResponse> {
+    edits
+        .validate()
+        .map_err(|e| Error::invalid("edits", e.to_string()))?;
+    let (_, _, rev) = load_edits(conn, id)?;
+    if let Some(expected) = expected_rev
+        && expected != rev
+    {
+        return Err(Error::EditConflict {
+            current: rev,
+            expected,
+        });
+    }
+    let (edits, edits_rev, changed) = store_edits(conn, id, Some(edits.clone()))?;
+    if changed {
+        record(conn, &[id], now)?;
+    }
+    Ok(EditsResponse { edits, edits_rev })
+}
+
+/// `DELETE /media/{id}/edits`.
+pub fn revert_edits(conn: &Connection, id: MediaId, now: Timestamp) -> Result<EditsResponse> {
+    let (edits, edits_rev, changed) = store_edits(conn, id, None)?;
+    if changed {
+        record(conn, &[id], now)?;
+    }
+    Ok(EditsResponse { edits, edits_rev })
+}
+
+fn reorient(
+    conn: &Connection,
+    id: MediaId,
+    f: impl Fn(Orientation) -> Orientation,
+) -> Result<bool> {
+    let (file_o, edits, _) = load_edits(conn, id)?;
+    let mut e = edits.unwrap_or_default();
+    let new = f(e.orientation.unwrap_or(file_o));
+    e.orientation = (new != file_o).then_some(new);
+    let (_, _, changed) = store_edits(conn, id, Some(e))?;
+    Ok(changed)
+}
+
+/// Applies a bulk operation to one chunk of ids. Tag and event operations fail as a
+/// whole when a referenced tag/event does not exist.
+pub fn bulk(
+    conn: &Connection,
+    ids: &[MediaId],
+    op: &BulkOp,
+    tz: &TimeZone,
+    now: Timestamp,
+) -> Result<BulkOutcome> {
+    match op {
+        BulkOp::AddTags { tags } | BulkOp::RemoveTags { tags } => {
+            let attach = matches!(op, BulkOp::AddTags { .. });
+            let (changed, skipped) = tags::set_attached(conn, tags, ids, attach, now)?;
+            return Ok(BulkOutcome { changed, skipped });
+        }
+        BulkOp::SetEvent { event } => {
+            let (changed, skipped) = events::move_media(conn, ids, *event, now)?;
+            return Ok(BulkOutcome { changed, skipped });
+        }
+        _ => {}
+    }
+    // Values computed once for the whole selection.
+    let taken = match op {
+        BulkOp::SetTakenAt { taken_at } => Some(resolve_taken(taken_at, tz)?),
+        _ => None,
+    };
+    let text = match op {
+        BulkOp::SetTitle { title } => normalize_title(title.as_deref())?,
+        BulkOp::SetComment { comment } => normalize_comment(comment.as_deref())?,
+        _ => None,
+    };
+    if let BulkOp::ShiftTakenAt { seconds } = op
+        && seconds.unsigned_abs() > MAX_SHIFT_SECS.unsigned_abs()
+    {
+        return Err(Error::invalid("seconds", "shift is too large"));
+    }
+    if let BulkOp::SetLocation { location: Some(p) } = op {
+        p.validate()
+            .map_err(|e| Error::invalid("location", e.reason))?;
+    }
+    let (present, mut skipped) = split_existing(conn, ids)?;
+    let mut changed = Vec::new();
+    for id in present {
+        let applied: Option<bool> = match op {
+            BulkOp::SetRating { rating } => Some(set_rating(conn, id, *rating)?),
+            BulkOp::SetFlagged { flagged } => Some(
+                conn.execute(
+                    "UPDATE media SET flagged = ?2 WHERE id = ?1 AND flagged IS NOT ?2",
+                    params![id, flagged],
+                )? > 0,
+            ),
+            BulkOp::SetHidden { hidden } => Some(
+                conn.execute(
+                    "UPDATE media SET hidden = ?2 WHERE id = ?1 AND hidden IS NOT ?2",
+                    params![id, hidden],
+                )? > 0,
+            ),
+            BulkOp::SetTitle { .. } => Some(
+                conn.execute(
+                    "UPDATE media SET title = ?2 WHERE id = ?1 AND title IS NOT ?2",
+                    params![id, text],
+                )? > 0,
+            ),
+            BulkOp::SetComment { .. } => Some(
+                conn.execute(
+                    "UPDATE media SET comment = ?2 WHERE id = ?1 AND comment IS NOT ?2",
+                    params![id, text],
+                )? > 0,
+            ),
+            BulkOp::SetTakenAt { .. } => Some(set_taken(conn, id, taken)?),
+            BulkOp::ShiftTakenAt { seconds } => match current_taken(conn, id)? {
+                Some(t) => Some(set_taken(conn, id, Some(shift_taken(t, *seconds)?))?),
+                None => None,
+            },
+            BulkOp::SetLocation { location } => Some(set_location(conn, id, *location, now)?),
+            BulkOp::SetDeveloper { developer } => match set_developer(conn, id, *developer) {
+                Ok(c) => Some(c),
+                Err(Error::Invalid { .. }) => None,
+                Err(e) => return Err(e),
+            },
+            BulkOp::Rotate { direction } => Some(reorient(conn, id, |o| match direction {
+                RotateDirection::Cw => o.rotate_cw(),
+                RotateDirection::Ccw => o.rotate_ccw(),
+            })?),
+            BulkOp::Flip { axis } => Some(reorient(conn, id, |o| match axis {
+                FlipAxis::Horizontal => o.flip_horizontal(),
+                FlipAxis::Vertical => o.flip_vertical(),
+            })?),
+            BulkOp::RevertEdits => Some(store_edits(conn, id, None)?.2),
+            BulkOp::AddTags { .. } | BulkOp::RemoveTags { .. } | BulkOp::SetEvent { .. } => {
+                Some(false)
+            }
+        };
+        match applied {
+            Some(true) => changed.push(id),
+            Some(false) => {}
+            None => skipped.push(id),
+        }
+    }
+    record(conn, &changed, now)?;
+    skipped.sort_unstable();
+    Ok(BulkOutcome { changed, skipped })
+}
+
+fn set_rating(conn: &Connection, id: MediaId, rating: Rating) -> Result<bool> {
+    Ok(conn.execute(
+        "UPDATE media SET rating = ?2 WHERE id = ?1 AND rating IS NOT ?2",
+        params![id, rating],
+    )? > 0)
+}
+
+fn current_taken(conn: &Connection, id: MediaId) -> Result<Option<TakenAt>> {
+    Ok(conn.query_row(
+        "SELECT taken_utc, taken_offset_min, taken_local FROM media WHERE id = ?1",
+        [id],
+        |r| crate::rows::taken_from_row(r, 0),
+    )?)
+}
+
+/// Resolves a capture-time input (exposed for the sync package).
+pub fn resolve_taken_input(input: &TakenAtInput, tz: &TimeZone) -> Result<TakenAt> {
+    resolve_taken(input, tz)
+}
+
+/// Moves items to the trash (`trashed_at = now`). Already trashed items are unchanged.
+pub fn trash(conn: &Connection, ids: &[MediaId], now: Timestamp) -> Result<BulkOutcome> {
+    set_trashed(conn, ids, Some(now), now)
+}
+
+/// Restores items from the trash.
+pub fn restore(conn: &Connection, ids: &[MediaId], now: Timestamp) -> Result<BulkOutcome> {
+    set_trashed(conn, ids, None, now)
+}
+
+fn set_trashed(
+    conn: &Connection,
+    ids: &[MediaId],
+    at: Option<Timestamp>,
+    now: Timestamp,
+) -> Result<BulkOutcome> {
+    let (present, skipped) = split_existing(conn, ids)?;
+    let mut changed = Vec::new();
+    let mut stmt = conn.prepare_cached(
+        "UPDATE media SET trashed_at = ?2 WHERE id = ?1 AND (trashed_at IS NULL) <> (?2 IS NULL)",
+    )?;
+    for id in present {
+        if stmt.execute(params![id, at])? > 0 {
+            changed.push(id);
+        }
+    }
+    record(conn, &changed, now)?;
+    // Event counts and covers change with membership of visible items.
+    let mut evs = BTreeSet::new();
+    let mut ev_stmt = conn.prepare_cached("SELECT event_id FROM media WHERE id = ?1")?;
+    for id in &changed {
+        if let Some(e) = ev_stmt.query_row([id], |r| r.get::<_, Option<EventId>>(0))? {
+            evs.insert(e);
+        }
+    }
+    gallery_db::changelog::record_changes(
+        conn,
+        ChangeEntity::Event,
+        evs.iter().map(|e| e.0),
+        ChangeOp::Update,
+        now,
+    )?;
+    Ok(BulkOutcome { changed, skipped })
+}
+
+/// Media rows deleted by [`delete_rows`] and the files they referenced.
+#[derive(Debug, Clone, Default)]
+pub struct Deleted {
+    /// Deleted media.
+    pub removed: Vec<MediaId>,
+    /// Ids that do not exist or were not eligible.
+    pub skipped: Vec<MediaId>,
+    /// Every file of the deleted items (master first per item).
+    pub files: Vec<FileLocation>,
+}
+
+fn remember_ignored(
+    conn: &Connection,
+    sha256: Option<Sha256Digest>,
+    md5: Option<Md5Digest>,
+    path: &str,
+    now: Timestamp,
+) -> Result<()> {
+    if sha256.is_none() && md5.is_none() {
+        return Ok(());
+    }
+    let known = conn
+        .query_row(
+            "SELECT 1 FROM ignored_hashes WHERE (?1 IS NOT NULL AND sha256 = ?1) \
+             OR (?1 IS NULL AND md5 = ?2)",
+            params![sha256, md5],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if !known {
+        conn.execute(
+            "INSERT INTO ignored_hashes (sha256, md5, path, reason, created_at) \
+             VALUES (?1, ?2, ?3, 'removed', ?4)",
+            params![sha256, md5, path, now],
+        )?;
+    }
+    Ok(())
+}
+
+/// Media items a removal (or purge, `only_trashed`) would delete.
+#[derive(Debug, Clone, Default)]
+pub struct RemovalPlan {
+    /// Eligible items with every file they reference (master first).
+    pub items: Vec<(MediaId, Vec<FileLocation>)>,
+    /// Ids that do not exist or are not eligible.
+    pub skipped: Vec<MediaId>,
+}
+
+/// Reads what [`delete_rows`] would delete. Callers that dispose of files do so before
+/// deleting the rows, and delete only the items whose files were disposed of, so a
+/// failed move or unlink leaves the item in the library to be retried.
+pub fn removal_plan(conn: &Connection, ids: &[MediaId], only_trashed: bool) -> Result<RemovalPlan> {
+    let mut plan = RemovalPlan::default();
+    let mut master = conn.prepare_cached(
+        "SELECT root_id, rel_path, trashed_at IS NOT NULL FROM media WHERE id = ?1",
+    )?;
+    let mut others = conn.prepare_cached(
+        "SELECT root_id, rel_path FROM media_files WHERE media_id = ?1 ORDER BY id",
+    )?;
+    for id in dedup_ids(ids) {
+        let row: Option<(RootId, String, bool)> = master
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        let Some((root, rel, trashed)) = row else {
+            plan.skipped.push(id);
+            continue;
+        };
+        if only_trashed && !trashed {
+            plan.skipped.push(id);
+            continue;
+        }
+        let mut files = vec![FileLocation {
+            root: root_path_of(conn, root)?,
+            rel_path: rel,
+        }];
+        let rows = others
+            .query_map([id], |r| {
+                Ok((r.get::<_, RootId>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (root, rel_path) in rows {
+            files.push(FileLocation {
+                root: root_path_of(conn, root)?,
+                rel_path,
+            });
+        }
+        plan.items.push((id, files));
+    }
+    Ok(plan)
+}
+
+/// Deletes media rows (removal from the library, or purge when `only_trashed`),
+/// recording their hashes in `ignored_hashes` so the content is not re-imported, and
+/// deleting events left empty. File operations are the caller's business after the
+/// transaction commits; the returned locations name every file of the deleted items.
+pub fn delete_rows(
+    conn: &Connection,
+    ids: &[MediaId],
+    only_trashed: bool,
+    now: Timestamp,
+) -> Result<Deleted> {
+    let mut out = Deleted::default();
+    let mut events_touched = BTreeSet::new();
+    for id in dedup_ids(ids) {
+        type R = (
+            RootId,
+            String,
+            Option<Sha256Digest>,
+            Option<Md5Digest>,
+            Option<EventId>,
+            bool,
+        );
+        let row: Option<R> = conn
+            .query_row(
+                "SELECT root_id, rel_path, sha256, md5, event_id, trashed_at IS NOT NULL \
+                 FROM media WHERE id = ?1",
+                [id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((root, rel, sha, md5, event, trashed)) = row else {
+            out.skipped.push(id);
+            continue;
+        };
+        if only_trashed && !trashed {
+            out.skipped.push(id);
+            continue;
+        }
+        let root_path = root_path_of(conn, root)?;
+        remember_ignored(conn, sha, md5, &root_path.join(&rel).to_string_lossy(), now)?;
+        out.files.push(FileLocation {
+            root: root_path,
+            rel_path: rel,
+        });
+        let mut stmt = conn.prepare_cached(
+            "SELECT root_id, rel_path, sha256, md5 FROM media_files WHERE media_id = ?1 ORDER BY id",
+        )?;
+        let others = stmt
+            .query_map([id], |r| {
+                Ok((
+                    r.get::<_, RootId>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<Sha256Digest>>(2)?,
+                    r.get::<_, Option<Md5Digest>>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (froot, frel, fsha, fmd5) in others {
+            let fpath = root_path_of(conn, froot)?;
+            remember_ignored(conn, fsha, fmd5, &fpath.join(&frel).to_string_lossy(), now)?;
+            out.files.push(FileLocation {
+                root: fpath,
+                rel_path: frel,
+            });
+        }
+        conn.execute("DELETE FROM media WHERE id = ?1", [id])?;
+        gallery_db::changelog::record_change(
+            conn,
+            ChangeEntity::Media,
+            id.0,
+            ChangeOp::Delete,
+            now,
+        )?;
+        if let Some(e) = event {
+            events_touched.insert(e);
+        }
+        out.removed.push(id);
+    }
+    let deleted = events::delete_if_empty(conn, events_touched.iter().copied(), now)?;
+    gallery_db::changelog::record_changes(
+        conn,
+        ChangeEntity::Event,
+        events_touched
+            .iter()
+            .filter(|e| !deleted.contains(e))
+            .map(|e| e.0),
+        ChangeOp::Update,
+        now,
+    )?;
+    Ok(out)
+}
+
+/// Whether a media or media_files row refers to `loc` with content `sha256` (or a
+/// hash not computed yet): a row that adopted a copy of that content. A row of other
+/// content at the same path (an offline item whose file is gone) does not count.
+pub fn location_adopted(
+    conn: &Connection,
+    loc: &FileLocation,
+    sha256: Option<&Sha256Digest>,
+) -> Result<bool> {
+    let root = loc.root.to_string_lossy();
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM media m JOIN roots r ON r.id = m.root_id \
+                 WHERE r.path = ?1 AND m.rel_path = ?2 AND (m.sha256 IS NULL OR m.sha256 IS ?3)) \
+             OR EXISTS (SELECT 1 FROM media_files f JOIN roots r ON r.id = f.root_id \
+                 WHERE r.path = ?1 AND f.rel_path = ?2 AND (f.sha256 IS NULL OR f.sha256 IS ?3))",
+        params![root, loc.rel_path, sha256],
+        |r| r.get(0),
+    )?)
+}
+
+/// Inserts a copy of media `src` whose master is the already copied file `rel_path`
+/// (same root): metadata, tags, event and edits are copied; the new item has no extra
+/// files, so a RAW copy falls back to the embedded preview.
+pub fn insert_duplicate(
+    conn: &Connection,
+    src: MediaId,
+    rel_path: &str,
+    now: Timestamp,
+) -> Result<MediaId> {
+    let file_name = file_name_of(rel_path);
+    let n = conn.execute(
+        "INSERT INTO media (kind, root_id, rel_path, file_name, size, md5, sha256, format, width, \
+             height, orientation, duration_ms, taken_utc, taken_offset_min, taken_local, file_mtime, \
+             imported_at, import_roll_id, event_id, title, comment, rating, flagged, hidden, \
+             trashed_at, offline, edits_json, edits_rev, developer, current_file_id, camera_make, \
+             camera_model, lens, iso, aperture, shutter_s, focal_mm, lat, lon, alt, \
+             location_source, place_id, burst_id) \
+         SELECT kind, root_id, ?2, ?3, size, md5, sha256, format, width, height, orientation, \
+             duration_ms, taken_utc, taken_offset_min, taken_local, file_mtime, ?4, NULL, \
+             event_id, title, comment, rating, flagged, hidden, NULL, 0, edits_json, 0, \
+             CASE WHEN developer IS NULL THEN NULL ELSE 'embedded' END, NULL, camera_make, \
+             camera_model, lens, iso, aperture, shutter_s, focal_mm, lat, lon, alt, \
+             location_source, place_id, NULL \
+         FROM media WHERE id = ?1",
+        params![src, rel_path, file_name, now],
+    )?;
+    if n == 0 {
+        return Err(Error::NotFound("media"));
+    }
+    let id = MediaId(conn.last_insert_rowid());
+    conn.execute(
+        "INSERT INTO media_tags (media_id, tag_id) SELECT ?2, tag_id FROM media_tags WHERE media_id = ?1",
+        params![src, id],
+    )?;
+    gallery_db::changelog::record_change(conn, ChangeEntity::Media, id.0, ChangeOp::Insert, now)?;
+    let event: Option<EventId> =
+        conn.query_row("SELECT event_id FROM media WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })?;
+    if let Some(e) = event {
+        gallery_db::changelog::record_change(
+            conn,
+            ChangeEntity::Event,
+            e.0,
+            ChangeOp::Update,
+            now,
+        )?;
+    }
+    Ok(id)
+}

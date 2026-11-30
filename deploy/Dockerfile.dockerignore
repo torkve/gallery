@@ -1,0 +1,14 @@
+# Build context filter for deploy/Dockerfile (BuildKit picks up <Dockerfile>.dockerignore).
+# Only the Rust workspace, web/ and docs/api-examples/ are needed for the build.
+**/.git
+target/
+android/
+ios/
+models/
+third_party/
+tests/fixtures/**/*.db
+**/*.db
+**/*.db-wal
+**/*.db-shm
+deploy/secrets/
+deploy/gallery.toml

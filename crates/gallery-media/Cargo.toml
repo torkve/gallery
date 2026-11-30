@@ -1,0 +1,50 @@
+[package]
+name = "gallery-media"
+description = "Gallery media pipeline: metadata, decoding, rendering, derivatives, media worker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = ["heif"]
+# HEIC/AVIF decoding through libheif (vendored libheif source, built with cmake).
+heif = ["dep:libheif-rs"]
+# Synthetic fixture generators (`gallery_media::fixtures`) for tests of this and
+# downstream crates.
+fixtures = []
+
+[[bin]]
+name = "gallery-media-worker"
+path = "src/bin/gallery-media-worker.rs"
+test = false
+doc = false
+
+[dependencies]
+fast_image_resize = "6.2.0"
+gallery-types.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
+kamadak-exif = "0.6.2"
+landlock = "0.4.8"
+libc = "0.2.191"
+libheif-rs = { version = "3.0.0", optional = true, features = ["embedded-libheif"] }
+memchr = "2.8.3"
+# Same version as `image` uses internally.
+moxcms = "0.8.1"
+quick-xml = "0.42.0"
+rustix = { version = "1.1.6", features = ["process", "thread", "time"] }
+seccompiler = "0.5.0"
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["process"] }
+tracing.workspace = true
+
+[dev-dependencies]
+gallery-media = { path = ".", features = ["fixtures"] }
+tokio = { workspace = true, features = ["process", "rt-multi-thread", "macros", "test-util"] }
+
+[lints]
+workspace = true

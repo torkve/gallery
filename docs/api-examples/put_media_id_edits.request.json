@@ -1,0 +1,38 @@
+{
+  "edits": {
+    "version": 1,
+    "basis": {
+      "width": 6000,
+      "height": 4000
+    },
+    "redeye": [
+      {
+        "x": 2100,
+        "y": 1300,
+        "radius": 18
+      }
+    ],
+    "straighten_deg": -1.5,
+    "crop": {
+      "left": 120,
+      "top": 80,
+      "right": 5879,
+      "bottom": 3919
+    },
+    "orientation": 6,
+    "adjustments": {
+      "exposure": 1.5,
+      "contrast": 2.0,
+      "saturation": 1.0,
+      "tint": 0.0,
+      "temperature": -1.0,
+      "shadows": 6.0,
+      "highlights": -4.0,
+      "expansion": {
+        "black": 4,
+        "white": 251
+      }
+    }
+  },
+  "expected_rev": 2
+}

@@ -1,0 +1,7 @@
+{
+  "sort": "taken",
+  "order": "desc",
+  "limit": 200,
+  "tag": 12,
+  "rating_min": 3
+}

@@ -1,0 +1,12 @@
+{
+  "person": {
+    "id": 5,
+    "name": "Мария",
+    "hidden": false,
+    "cover_face_id": 311,
+    "face_count": 412,
+    "suggestion_count": 17
+  },
+  "assigned": 56,
+  "skipped_rejected": 1
+}

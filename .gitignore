@@ -1,0 +1,29 @@
+/target/
+/models/
+/.gradle/
+**/build/
+*.db-journal
+.DS_Store
+third_party/shotwell-src/
+android/.toolchain/
+android/local.properties
+ios/.toolchain/
+
+# iOS: generated project, CI-written signing config, build and fastlane artefacts
+ios/GalleryApp/*.xcodeproj/
+ios/GalleryApp/Config/Signing.xcconfig
+ios/build/
+ios/**/DerivedData/
+ios/**/.build/
+ios/**/.swiftpm/
+*.ipa
+*.xcarchive
+ios/fastlane/report.xml
+ios/fastlane/Preview.html
+ios/fastlane/test_output/
+ios/fastlane/README.md
+# Generated on CI from the DEVICE_UDIDS secret — never commit a device UDID.
+ios/fastlane/devices.txt
+
+# Internal working notes for coding agents (local paths); not part of the project
+docs/AGENT-RULES.md

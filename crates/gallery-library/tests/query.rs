@@ -1,0 +1,638 @@
+//! The query builder: filters, the search AST, sorting, keyset pagination, buckets.
+
+mod common;
+
+use common::*;
+use gallery_db::rusqlite::{Connection, params};
+use gallery_library::Error;
+use gallery_library::query::{self, MediaFilter};
+use gallery_library::searches;
+use gallery_library::testing::{MediaFixture, insert_roll};
+use gallery_types::api::common::Cursor;
+use gallery_types::api::media::{BucketBy, BucketsQuery, MediaListQuery, MediaSort, SortOrder};
+use gallery_types::api::searches::CreateSearchRequest;
+use gallery_types::search::{Cmp, DateCmp, KindFilter, TextField, TextMode};
+use gallery_types::{BBox, EventId, MediaFormat, MediaId, MediaKind, Rating, SearchQuery, TagId};
+
+fn list(conn: &Connection, q: MediaListQuery) -> Vec<i64> {
+    ids(&query::list_media(conn, &q).unwrap().items)
+}
+
+fn search(conn: &Connection, q: SearchQuery) -> Vec<i64> {
+    let mut v = ids(&query::list(
+        conn,
+        &MediaFilter::search(q),
+        MediaSort::Taken,
+        SortOrder::Asc,
+        500,
+        None,
+    )
+    .unwrap()
+    .items);
+    v.sort_unstable();
+    v
+}
+
+fn text(field: TextField, mode: TextMode, value: &str) -> SearchQuery {
+    SearchQuery::Text {
+        field,
+        mode,
+        value: value.into(),
+    }
+}
+
+/// Walks every page and returns the ids in order.
+fn walk(conn: &Connection, mut q: MediaListQuery, limit: u32) -> Vec<i64> {
+    q.limit = Some(limit);
+    let mut out = Vec::new();
+    loop {
+        let page = query::list_media(conn, &q).unwrap();
+        assert!(page.items.len() <= limit as usize);
+        out.extend(ids(&page.items));
+        match page.next {
+            Some(c) => q.cursor = Some(c),
+            None => break,
+        }
+    }
+    out
+}
+
+#[test]
+fn default_listing_hides_trash_and_hidden_and_puts_undated_last() {
+    let (conn, root) = conn();
+    let a = photo(&conn, root, "a.jpg", Some("2024-01-01T10:00:00"));
+    let b = photo(&conn, root, "b.jpg", Some("2024-03-01T10:00:00"));
+    let undated = photo(&conn, root, "c.jpg", None);
+    let mut t = MediaFixture::new(root, "t.jpg").taken("2024-02-01T00:00:00");
+    t.trashed_at = Some(NOW);
+    let trashed = t.insert(&conn, NOW).unwrap();
+    let mut h = MediaFixture::new(root, "h.jpg").taken("2024-02-02T00:00:00");
+    h.hidden = true;
+    let hidden = h.insert(&conn, NOW).unwrap();
+
+    assert_eq!(
+        list(&conn, MediaListQuery::default()),
+        vec![b.0, a.0, undated.0]
+    );
+    let asc = MediaListQuery {
+        order: Some(SortOrder::Asc),
+        ..Default::default()
+    };
+    assert_eq!(list(&conn, asc), vec![a.0, b.0, undated.0]);
+    let trash = MediaListQuery {
+        trash: Some(true),
+        ..Default::default()
+    };
+    assert_eq!(list(&conn, trash), vec![trashed.0]);
+    let with_hidden = MediaListQuery {
+        hidden: Some(gallery_types::api::media::HiddenFilter::Include),
+        ..Default::default()
+    };
+    assert_eq!(
+        list(&conn, with_hidden),
+        vec![b.0, hidden.0, a.0, undated.0]
+    );
+}
+
+#[test]
+fn keyset_pages_cover_everything_once_in_every_sort() {
+    let (conn, root) = conn();
+    let mut all = Vec::new();
+    for i in 0..23 {
+        let mut f = MediaFixture::new(root, format!("d/IMG_{:02}.JPG", i % 7 + i / 7 * 10));
+        if i % 4 != 0 {
+            // Repeated timestamps exercise the id tie-breaker.
+            f = f.taken(&format!("2024-01-{:02}T12:00:00", 1 + i % 5));
+        }
+        f.rating = (i % 6) as i8 - 1;
+        f.title = (i % 3 == 0).then(|| format!("Название {}", i % 2));
+        f.imported_at = gallery_types::Timestamp::from_unix_secs(1_700_000_000 + (i % 4) as i64);
+        all.push(f.insert(&conn, NOW).unwrap().0);
+    }
+    for sort in MediaSort::ALL {
+        for order in [SortOrder::Asc, SortOrder::Desc] {
+            let q = MediaListQuery {
+                sort: Some(*sort),
+                order: Some(order),
+                ..Default::default()
+            };
+            let reference = walk(&conn, q.clone(), 500);
+            assert_eq!(reference.len(), all.len(), "{sort} {order}");
+            for limit in [1, 2, 3, 7] {
+                assert_eq!(
+                    walk(&conn, q.clone(), limit),
+                    reference,
+                    "{sort} {order} {limit}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn foreign_or_garbage_cursors_are_rejected() {
+    let (conn, root) = conn();
+    for i in 0..3 {
+        photo(
+            &conn,
+            root,
+            &format!("{i}.jpg"),
+            Some("2024-01-01T00:00:00"),
+        );
+    }
+    let page = query::list_media(
+        &conn,
+        &MediaListQuery {
+            limit: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cursor = page.next.unwrap();
+    let other_sort = MediaListQuery {
+        sort: Some(MediaSort::Rating),
+        cursor: Some(cursor),
+        ..Default::default()
+    };
+    assert!(matches!(
+        query::list_media(&conn, &other_sort),
+        Err(Error::InvalidCursor)
+    ));
+    let garbage = MediaListQuery {
+        cursor: Some(Cursor("not-a-cursor".into())),
+        ..Default::default()
+    };
+    assert!(matches!(
+        query::list_media(&conn, &garbage),
+        Err(Error::InvalidCursor)
+    ));
+}
+
+fn tag(conn: &Connection, parent: Option<i64>, name: &str) -> TagId {
+    conn.execute(
+        "INSERT INTO tags (parent_id, name, name_key, created_at) VALUES (?1, ?2, ?3, 0)",
+        params![parent, name, gallery_types::tags::name_key(name)],
+    )
+    .unwrap();
+    TagId(conn.last_insert_rowid())
+}
+
+fn attach(conn: &Connection, m: MediaId, t: TagId) {
+    conn.execute(
+        "INSERT INTO media_tags (media_id, tag_id) VALUES (?1, ?2)",
+        params![m, t],
+    )
+    .unwrap();
+}
+
+fn run(conn: &Connection, f: impl FnOnce(&mut MediaListQuery)) -> Vec<i64> {
+    let mut q = MediaListQuery::default();
+    f(&mut q);
+    let mut v = list(conn, q);
+    v.sort_unstable();
+    v
+}
+
+fn event(conn: &Connection, name: &str) -> EventId {
+    conn.execute(
+        "INSERT INTO events (name, created_at, updated_at) VALUES (?1, 0, 0)",
+        [name],
+    )
+    .unwrap();
+    EventId(conn.last_insert_rowid())
+}
+
+#[test]
+fn request_filters() {
+    let (conn, root) = conn();
+    let albums = tag(&conn, None, "Albums");
+    let dacha = tag(&conn, Some(albums.0), "Дача");
+    let other = tag(&conn, None, "Other");
+    let ev = event(&conn, "Белые ночи");
+    let roll = insert_roll(&conn, NOW, "web").unwrap();
+
+    let mut f = MediaFixture::new(root, "a.NEF").taken("2024-05-17T12:00:00");
+    f.format = MediaFormat::Raw;
+    f.rating = 4;
+    f.flagged = true;
+    f.event = Some(ev);
+    f.location = Some((59.94, 30.31));
+    f.roll = Some(roll);
+    let a = f.insert(&conn, NOW).unwrap();
+    let mut f = MediaFixture::new(root, "b.mp4").taken("2024-05-18T12:00:00");
+    f.kind = MediaKind::Video;
+    f.format = MediaFormat::Mp4;
+    f.rating = 2;
+    f.location = Some((-33.9, 151.2));
+    let b = f.insert(&conn, NOW).unwrap();
+    let c = photo(&conn, root, "c.jpg", Some("2023-01-01T00:00:00"));
+    attach(&conn, a, dacha);
+    attach(&conn, c, other);
+    conn.execute(
+        "INSERT INTO places (geoname_id, name, country, lat, lon) VALUES (1, 'Saint Petersburg', 'RU', 59.9, 30.3)",
+        [],
+    )
+    .unwrap();
+    conn.execute("UPDATE media SET place_id = 1 WHERE id = ?1", [a])
+        .unwrap();
+    conn.execute(
+        "INSERT INTO persons (name, name_key, created_at, updated_at) VALUES ('Мария', 'мария', 0, 0)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO faces (media_id, box_x, box_y, box_w, box_h, person_id, state, source, created_at, updated_at) \
+         VALUES (?1, 0.1, 0.1, 0.2, 0.2, 1, 'confirmed', 'manual', 0, 0)",
+        [b],
+    )
+    .unwrap();
+
+    assert_eq!(
+        run(&conn, |q| q.tag = Some(TagId(1))),
+        vec![a.0],
+        "descendants of Albums"
+    );
+    assert_eq!(run(&conn, |q| q.tag = Some(TagId(3))), vec![c.0]);
+    assert_eq!(run(&conn, |q| q.event = Some(EventId(1))), vec![a.0]);
+    assert_eq!(
+        run(&conn, |q| q.person = Some(gallery_types::PersonId(1))),
+        vec![b.0]
+    );
+    assert_eq!(
+        run(&conn, |q| q.rating_min = Some(Rating::new(2).unwrap())),
+        vec![a.0, b.0]
+    );
+    assert_eq!(run(&conn, |q| q.flagged = Some(true)), vec![a.0]);
+    assert_eq!(run(&conn, |q| q.flagged = Some(false)), vec![b.0, c.0]);
+    assert_eq!(run(&conn, |q| q.kind = Some(KindFilter::Raw)), vec![a.0]);
+    assert_eq!(run(&conn, |q| q.kind = Some(KindFilter::Video)), vec![b.0]);
+    assert_eq!(
+        run(&conn, |q| q.kind = Some(KindFilter::Photo)),
+        vec![a.0, c.0]
+    );
+    assert_eq!(
+        run(&conn, |q| {
+            q.from = Some("2024-01-01T00:00:00Z".parse().unwrap());
+            q.to = Some("2024-05-18T00:00:00Z".parse().unwrap());
+        }),
+        vec![a.0]
+    );
+    assert_eq!(
+        run(&conn, |q| q.bbox =
+            Some("29,59,31,60".parse::<BBox>().unwrap())),
+        vec![a.0]
+    );
+    // A point exactly on the edge is inside (the R*Tree only pre-selects; its 32-bit
+    // coordinates are rounded outward).
+    assert_eq!(
+        run(&conn, |q| q.bbox =
+            Some("30.31,59.94,30.5,60".parse::<BBox>().unwrap())),
+        vec![a.0]
+    );
+    assert_eq!(
+        run(&conn, |q| q.bbox =
+            Some("30.3101,59.94,30.5,60".parse::<BBox>().unwrap())),
+        Vec::<i64>::new()
+    );
+    // A box crossing the antimeridian (east of 150°E or west of 31°E).
+    assert_eq!(
+        run(&conn, |q| q.bbox =
+            Some("150,-40,31,61".parse::<BBox>().unwrap())),
+        vec![a.0, b.0]
+    );
+    assert_eq!(
+        run(&conn, |q| q.place = Some(gallery_types::PlaceId(1))),
+        vec![a.0]
+    );
+    assert_eq!(run(&conn, |q| q.roll = Some(roll)), vec![a.0]);
+    // Free text: tag of an ancestor, event name, person, place, Cyrillic case folding.
+    assert_eq!(run(&conn, |q| q.q = Some("albums".into())), vec![a.0]);
+    assert_eq!(run(&conn, |q| q.q = Some("ДАЧА".into())), vec![a.0]);
+    assert_eq!(run(&conn, |q| q.q = Some("белые НОЧИ".into())), vec![a.0]);
+    assert_eq!(run(&conn, |q| q.q = Some("мари".into())), vec![b.0]);
+    assert_eq!(run(&conn, |q| q.q = Some("petersburg".into())), vec![a.0]);
+    assert_eq!(run(&conn, |q| q.q = Some("c.jpg".into())), vec![c.0]);
+    assert_eq!(
+        run(&conn, |q| q.q = Some("дача other".into())),
+        Vec::<i64>::new()
+    );
+    assert!(matches!(
+        query::list_media(
+            &conn,
+            &MediaListQuery {
+                q: Some("x".repeat(1000)),
+                ..Default::default()
+            }
+        ),
+        Err(Error::Invalid { field: "q", .. })
+    ));
+}
+
+#[test]
+fn unicode_text_criteria() {
+    let (conn, root) = conn();
+    let mut f = MediaFixture::new(root, "x/ЁЛКА.jpg");
+    f.title = Some("Белые ночи".into());
+    f.comment = Some("Café crème".into());
+    let a = f.insert(&conn, NOW).unwrap();
+    let mut f = MediaFixture::new(root, "x/other.jpg");
+    f.title = Some("Ночной город".into());
+    let b = f.insert(&conn, NOW).unwrap();
+    let c = MediaFixture::new(root, "x/plain.jpg")
+        .insert(&conn, NOW)
+        .unwrap();
+    use TextField::*;
+    use TextMode::*;
+    assert_eq!(search(&conn, text(Title, Contains, "НОЧ")), vec![a.0, b.0]);
+    assert_eq!(search(&conn, text(Title, StartsWith, "белые")), vec![a.0]);
+    assert_eq!(search(&conn, text(Title, EndsWith, "ГОРОД")), vec![b.0]);
+    assert_eq!(
+        search(&conn, text(Title, IsExactly, "белые НОЧИ")),
+        vec![a.0]
+    );
+    assert_eq!(
+        search(&conn, text(Title, DoesNotContain, "ночи")),
+        vec![b.0, c.0]
+    );
+    assert_eq!(search(&conn, text(Title, IsSet, "")), vec![a.0, b.0]);
+    assert_eq!(search(&conn, text(Title, IsNotSet, "")), vec![c.0]);
+    // NFD input matches NFC storage.
+    assert_eq!(
+        search(&conn, text(Comment, Contains, "cafe\u{301}")),
+        vec![a.0]
+    );
+    assert_eq!(search(&conn, text(FileName, StartsWith, "ёлка")), vec![a.0]);
+    assert_eq!(search(&conn, text(Any, Contains, "crème")), vec![a.0]);
+    assert_eq!(search(&conn, text(Any, DoesNotContain, "ноч")), vec![c.0]);
+}
+
+#[test]
+fn ast_operators_and_shotwell_criteria() {
+    let (conn, root) = conn();
+    let ev = event(&conn, "Лето");
+    let mut f = MediaFixture::new(root, "a.jpg").taken("2024-05-17T23:59:59");
+    f.rating = 5;
+    f.event = Some(ev);
+    f.location = Some((1.0, 2.0));
+    let a = f.insert(&conn, NOW).unwrap();
+    let mut f = MediaFixture::new(root, "b.jpg").taken("2024-05-18T00:00:00");
+    f.rating = -1;
+    let b = f.insert(&conn, NOW).unwrap();
+    let c = photo(&conn, root, "c.png", None);
+    conn.execute("UPDATE media SET format = 'png' WHERE id = ?1", [c])
+        .unwrap();
+    let t = tag(&conn, None, "T");
+    attach(&conn, b, t);
+    conn.execute(
+        "UPDATE media SET edits_json = '{\"version\":1,\"orientation\":6}' WHERE id = ?1",
+        [a],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO media_files (media_id, role, root_id, rel_path, size, format, created_at) \
+         VALUES (?1, 'edited', ?2, 'c_modified.png', 1, 'png', 0)",
+        params![c, root],
+    )
+    .unwrap();
+
+    let d = |s: &str| Some(s.parse().unwrap());
+    let rating = |cmp, v| SearchQuery::Rating {
+        cmp,
+        value: Rating::new(v).unwrap(),
+    };
+    assert_eq!(search(&conn, rating(Cmp::Gte, 1)), vec![a.0]);
+    assert_eq!(search(&conn, rating(Cmp::Lte, 0)), vec![b.0, c.0]);
+    assert_eq!(search(&conn, rating(Cmp::Eq, -1)), vec![b.0]);
+    assert_eq!(
+        search(&conn, SearchQuery::Modified { value: true }),
+        vec![a.0, c.0]
+    );
+    assert_eq!(
+        search(&conn, SearchQuery::Modified { value: false }),
+        vec![b.0]
+    );
+    let taken = |cmp, date, until| SearchQuery::Taken { cmp, date, until };
+    assert_eq!(
+        search(&conn, taken(DateCmp::On, d("2024-05-17"), None)),
+        vec![a.0]
+    );
+    assert_eq!(
+        search(&conn, taken(DateCmp::After, d("2024-05-17"), None)),
+        vec![b.0]
+    );
+    assert_eq!(
+        search(&conn, taken(DateCmp::Before, d("2024-05-18"), None)),
+        vec![a.0]
+    );
+    assert_eq!(
+        search(
+            &conn,
+            taken(DateCmp::Between, d("2024-05-17"), d("2024-05-18"))
+        ),
+        vec![a.0, b.0]
+    );
+    assert_eq!(search(&conn, taken(DateCmp::Unset, None, None)), vec![c.0]);
+    assert_eq!(search(&conn, SearchQuery::Untagged), vec![a.0, c.0]);
+    assert_eq!(search(&conn, SearchQuery::NoEvent), vec![b.0, c.0]);
+    assert_eq!(
+        search(&conn, SearchQuery::HasLocation { value: true }),
+        vec![a.0]
+    );
+    assert_eq!(
+        search(
+            &conn,
+            SearchQuery::Format {
+                format: MediaFormat::Png
+            }
+        ),
+        vec![c.0]
+    );
+    assert_eq!(search(&conn, SearchQuery::Event { event: ev }), vec![a.0]);
+    // ANY / ALL / NONE, including NOT over criteria that are NULL for some rows.
+    let any = SearchQuery::Any {
+        of: vec![rating(Cmp::Eq, 5), SearchQuery::Untagged],
+    };
+    assert_eq!(search(&conn, any.clone()), vec![a.0, c.0]);
+    let none = SearchQuery::Not { of: Box::new(any) };
+    assert_eq!(search(&conn, none), vec![b.0]);
+    let not_event = SearchQuery::Not {
+        of: Box::new(SearchQuery::Event { event: ev }),
+    };
+    assert_eq!(search(&conn, not_event), vec![b.0, c.0]);
+    let not_title = SearchQuery::Not {
+        of: Box::new(text(TextField::EventName, TextMode::Contains, "лет")),
+    };
+    assert_eq!(search(&conn, not_title), vec![b.0, c.0]);
+    assert_eq!(
+        search(&conn, SearchQuery::Any { of: vec![] }),
+        Vec::<i64>::new()
+    );
+    assert_eq!(
+        search(&conn, SearchQuery::All { of: vec![] }),
+        vec![a.0, b.0, c.0]
+    );
+}
+
+#[test]
+fn saved_search_parameter_uses_the_same_builder() {
+    let (conn, root) = conn();
+    let mut f = MediaFixture::new(root, "a.jpg");
+    f.rating = 5;
+    let a = f.insert(&conn, NOW).unwrap();
+    photo(&conn, root, "b.jpg", None);
+    let ast = SearchQuery::Rating {
+        cmp: Cmp::Gte,
+        value: Rating::new(4).unwrap(),
+    };
+    let s = searches::create(
+        &conn,
+        &CreateSearchRequest {
+            name: "Лучшее".into(),
+            query: ast.clone(),
+        },
+        NOW,
+    )
+    .unwrap();
+    let via_param = list(
+        &conn,
+        MediaListQuery {
+            search: Some(s.id),
+            ..Default::default()
+        },
+    );
+    assert_eq!(via_param, vec![a.0]);
+    assert_eq!(search(&conn, ast.clone()), vec![a.0]);
+    // A saved search at the depth limit still evaluates when wrapped with other filters.
+    let mut deep = ast;
+    for _ in 1..gallery_types::search::MAX_DEPTH {
+        deep = SearchQuery::All { of: vec![deep] };
+    }
+    let s = searches::create(
+        &conn,
+        &CreateSearchRequest {
+            name: "Глубокий".into(),
+            query: deep,
+        },
+        NOW,
+    )
+    .unwrap();
+    let wrapped = list(
+        &conn,
+        MediaListQuery {
+            search: Some(s.id),
+            q: Some("a.jpg".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(wrapped, vec![a.0]);
+    let missing = MediaListQuery {
+        search: Some(gallery_types::SavedSearchId(99)),
+        ..Default::default()
+    };
+    assert!(matches!(
+        query::list_media(&conn, &missing),
+        Err(Error::NotFound(_))
+    ));
+}
+
+#[test]
+fn buckets_by_month_and_day() {
+    let (conn, root) = conn();
+    for (i, t) in [
+        "2024-05-17T10:00:00",
+        "2024-05-17T11:00:00",
+        "2024-05-02T00:00:00",
+        "2023-12-31T23:00:00",
+    ]
+    .iter()
+    .enumerate()
+    {
+        photo(&conn, root, &format!("{i}.jpg"), Some(t));
+    }
+    photo(&conn, root, "x.jpg", None);
+    let months = query::buckets(&conn, &BucketsQuery::default()).unwrap();
+    assert_eq!(months.by, BucketBy::Month);
+    let pairs: Vec<(Option<String>, u64)> = months
+        .buckets
+        .into_iter()
+        .map(|b| (b.key, b.count))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            (Some("2024-05".into()), 3),
+            (Some("2023-12".into()), 1),
+            (None, 1)
+        ]
+    );
+    let days = query::buckets(
+        &conn,
+        &BucketsQuery {
+            by: Some(BucketBy::Day),
+            rating_min: Some(Rating::UNRATED),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(days.buckets[0].key.as_deref(), Some("2024-05-17"));
+    assert_eq!(days.buckets[0].count, 2);
+    assert_eq!(days.buckets.len(), 4);
+}
+
+#[test]
+fn duplicate_groups_never_overlap() {
+    use gallery_library::duplicates;
+    use gallery_types::Sha256Digest;
+    let (conn, root) = conn();
+    let sha = |b: u8| Some(Sha256Digest::from_slice(&[b; 32]).unwrap());
+    // (name, sha256, md5): a and b are the same content and hashed; c is a not yet
+    // hashed copy of them (same MD5), listed with them only once it is hashed; d and e
+    // are a pair known by MD5 only; f is a hashed item whose not yet hashed copy is g;
+    // h and i share an MD5 but have different SHA-256 (never paired by MD5 alone).
+    let rows: [(&str, Option<Sha256Digest>, [u8; 16]); 9] = [
+        ("a.jpg", sha(1), [1; 16]),
+        ("b.jpg", sha(1), [1; 16]),
+        ("c.jpg", None, [1; 16]),
+        ("d.jpg", None, [2; 16]),
+        ("e.jpg", None, [2; 16]),
+        ("f.jpg", sha(3), [3; 16]),
+        ("g.jpg", None, [3; 16]),
+        ("h.jpg", sha(4), [4; 16]),
+        ("i.jpg", sha(5), [4; 16]),
+    ];
+    let mut id = std::collections::BTreeMap::new();
+    for (name, sha256, md5) in rows {
+        let mut f = MediaFixture::new(root, format!("dup/{name}"));
+        f.sha256 = sha256;
+        f.md5 = Some(md5);
+        id.insert(name, f.insert(&conn, NOW).unwrap().get());
+    }
+    let mut groups = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = duplicates::list(&conn, 1, cursor.as_ref()).unwrap();
+        groups.extend(page.items.into_iter().map(|g| {
+            let mut m: Vec<i64> = g.media.iter().map(|s| s.id.get()).collect();
+            m.sort_unstable();
+            m
+        }));
+        match page.next {
+            Some(c) => cursor = Some(c),
+            None => break,
+        }
+    }
+    let ids = |names: &[&str]| names.iter().map(|n| id[n]).collect::<Vec<_>>();
+    assert_eq!(
+        groups,
+        vec![
+            ids(&["a.jpg", "b.jpg"]),
+            ids(&["d.jpg", "e.jpg"]),
+            ids(&["f.jpg", "g.jpg"])
+        ]
+    );
+    let mut all: Vec<i64> = groups.concat();
+    let n = all.len();
+    all.sort_unstable();
+    all.dedup();
+    assert_eq!(all.len(), n, "an item is in at most one group");
+}

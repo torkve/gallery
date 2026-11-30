@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Doze / App Standby and Data Saver exemptions for the system install. -->
+<config>
+    <allow-in-power-save package="org.gallery.android" />
+    <allow-in-data-usage-save package="org.gallery.android" />
+</config>

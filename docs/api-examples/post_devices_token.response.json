@@ -1,0 +1,9 @@
+{
+  "access_token": "gat_Zq0yX2m4K8uQ1vW7sR3tB6nP9cL5dF0hJ",
+  "token_type": "DPoP",
+  "expires_in": 600,
+  "scopes": [
+    "upload",
+    "sync"
+  ]
+}

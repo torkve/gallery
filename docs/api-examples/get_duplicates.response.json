@@ -1,0 +1,54 @@
+{
+  "items": [
+    {
+      "hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "media": [
+        {
+          "id": 1201,
+          "kind": "photo",
+          "format": "jpeg",
+          "taken_at": {
+            "utc": "2024-05-17T09:30:00Z",
+            "offset_min": 180,
+            "local": "2024-05-17T12:30:00"
+          },
+          "width": 4000,
+          "height": 6000,
+          "rating": 4,
+          "flagged": false,
+          "hidden": false,
+          "trashed_at": null,
+          "offline": false,
+          "title": "Белые ночи",
+          "event_id": 77,
+          "duration_ms": null,
+          "edits_rev": 2,
+          "live": false
+        },
+        {
+          "id": 1305,
+          "kind": "photo",
+          "format": "jpeg",
+          "taken_at": {
+            "utc": "2024-05-17T09:30:00Z",
+            "offset_min": 180,
+            "local": "2024-05-17T12:30:00"
+          },
+          "width": 4000,
+          "height": 6000,
+          "rating": 4,
+          "flagged": false,
+          "hidden": false,
+          "trashed_at": null,
+          "offline": false,
+          "title": "Белые ночи",
+          "event_id": 77,
+          "duration_ms": null,
+          "edits_rev": 2,
+          "live": false
+        }
+      ]
+    }
+  ],
+  "next": "eyJrIjoxNzE1OTM4MjAwMDAwLCJpZCI6MTIzNH0"
+}

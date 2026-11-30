@@ -1,0 +1,136 @@
+# Gallery behind Caddy with automatic certificates.
+#
+#   cd deploy
+#   cp gallery.example.toml gallery.toml        # edit public_url, roots, timezone, …
+#   (umask 077; mkdir -p secrets       # key material, see docs/INSTALL.md §5
+#    printf '1:%s\n' "$(head -c 32 /dev/urandom | base64)" > secrets/gallery-pepper
+#    head -c 32 /dev/urandom | base64 > secrets/gallery-totp-key)
+#   sudo chown -R root:10001 secrets && sudo chmod 0750 secrets && sudo chmod 0640 secrets/*
+#   # edit the Caddyfile site name, and the library bind mount below
+#   docker compose build
+#   # Shotwell import BEFORE the first `up` (docs/INSTALL.md §13):
+#   docker compose run --rm --no-deps gallery import-shotwell --dry-run
+#   docker compose up -d
+#   docker compose exec gallery cat /var/lib/gallery/setup-token   # one-time setup token
+#
+# Run once on 2026-11-29 with the built image, temp volumes, localhost-only ports and
+# an http:// site address instead of a public name (no certificate issuance); see
+# docs/INSTALL.md "Docker".
+#
+# Networking: gallery.toml uses tls.mode = "proxy", which only accepts a loopback or
+# unix-socket listener. Caddy therefore joins the gallery container's network namespace
+# (network_mode: service:gallery) and reaches it at 127.0.0.1:8080; the public ports
+# are published on the gallery service. Nothing else can reach the plain-HTTP port.
+
+name: gallery
+
+x-library: &library
+  # Host directory with the photos, mounted at the path gallery.toml uses as library
+  # root. Must be writable by uid/gid 10001 (new uploads, trash, staging live in it).
+  type: bind
+  source: /srv/photos
+  target: /srv/photos
+
+services:
+  gallery:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: gallery:local
+    restart: unless-stopped
+    user: "10001:10001"
+    environment:
+      GALLERY_LOG: info
+      # The server reads systemd-style credentials from this directory:
+      # gallery-pepper and gallery-totp-key (compose mounts secrets at /run/secrets).
+      CREDENTIALS_DIRECTORY: /run/secrets
+    secrets:
+      - gallery-pepper
+      - gallery-totp-key
+    volumes:
+      - ./gallery.toml:/etc/gallery/gallery.toml:ro
+      - gallery-data:/var/lib/gallery
+      - gallery-models:/var/lib/gallery/models
+      - gallery-cache:/var/cache/gallery
+      - *library
+      # Shotwell import: a directory holding the photo.db COPY, read-only; set
+      # import.shotwell_db = "/srv/import/photo.db" in gallery.toml.
+      #- ./import:/srv/import:ro
+      # backup.dir on another disk (set backup.dir = "/backups" in gallery.toml):
+      #- /mnt/backupdisk/gallery:/backups
+    ports:
+      # Published here because Caddy shares this container's network namespace.
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    # Container hardening. The media worker additionally applies its own Landlock,
+    # seccomp and rlimits inside the container (it needs landlock_* and seccomp(),
+    # which Docker's default seccomp profile allows on current Docker releases;
+    # "media worker sandbox degraded" in the log means it could not).
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 60s   # the job engine gets 30 s, the server waits up to 45 s
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8080/api/v1/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+
+  caddy:
+    # caddy:2.11.9, multi-arch index digest resolved on 2026-11-29.
+    image: docker.io/library/caddy:2.11.9@sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b
+    restart: unless-stopped
+    network_mode: "service:gallery"
+    depends_on:
+      gallery:
+        condition: service_started
+        # Re-create Caddy when Compose re-creates gallery: it lives in gallery's
+        # namespace. If Docker itself restarts a crashed gallery container (restart
+        # policy), Caddy keeps the dead namespace: `docker compose restart caddy`.
+        restart: true
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data        # certificates and ACME account: keep it
+      - caddy-config:/config
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+
+  # nginx alternative (certificates from certbot on the host): disable the caddy service
+  # and start this one with `docker compose --profile nginx up -d nginx`.
+  nginx:
+    profiles: ["nginx"]
+    # nginx:1.28 (1.28.3), multi-arch index digest resolved on 2026-11-29.
+    image: docker.io/library/nginx:1.28@sha256:146adea4768b83c607d0bdfa4188464e3da6e0a3ad4475db1d1d8f64f27c29cc
+    restart: unless-stopped
+    network_mode: "service:gallery"
+    depends_on:
+      gallery:
+        condition: service_started
+        restart: true
+    volumes:
+      - ./nginx-gallery.conf:/etc/nginx/conf.d/default.conf:ro
+      - /etc/letsencrypt:/etc/letsencrypt:ro
+      - /var/www/acme:/var/www/acme:ro
+
+secrets:
+  gallery-pepper:
+    file: ./secrets/gallery-pepper
+  gallery-totp-key:
+    file: ./secrets/gallery-totp-key
+
+volumes:
+  gallery-data:
+  gallery-models:
+  gallery-cache:
+  caddy-data:
+  caddy-config:

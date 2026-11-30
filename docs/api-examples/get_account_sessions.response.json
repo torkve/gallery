@@ -1,0 +1,13 @@
+{
+  "items": [
+    {
+      "id": 41,
+      "created_at": "2024-05-17T07:30:00Z",
+      "last_seen_at": "2024-05-17T09:29:55Z",
+      "user_agent": "Mozilla/5.0 (X11; Linux x86_64) Firefox/140.0",
+      "ip": "192.0.2.10",
+      "current": true
+    }
+  ],
+  "next": "eyJrIjoxNzE1OTM4MjAwMDAwLCJpZCI6MTIzNH0"
+}

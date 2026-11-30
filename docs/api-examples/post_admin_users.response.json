@@ -1,0 +1,19 @@
+{
+  "user": {
+    "user": {
+      "id": 2,
+      "username": "ivan",
+      "display_name": "Иван",
+      "role": "viewer"
+    },
+    "disabled": false,
+    "enrolled": false,
+    "has_password": false,
+    "totp_enabled": false,
+    "passkey_count": 0,
+    "device_count": 0,
+    "created_at": "2024-04-17T09:30:00Z"
+  },
+  "invitation_token": "INV-8KQ2-ZP4M-77RX",
+  "expires": "2024-05-24T09:30:00Z"
+}

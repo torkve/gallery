@@ -1,0 +1,17 @@
+{
+  "items": [
+    {
+      "id": 3,
+      "name": "Anna's iPhone",
+      "platform": "ios",
+      "scopes": [
+        "upload",
+        "sync"
+      ],
+      "created_at": "2024-05-07T09:30:00Z",
+      "last_seen_at": "2024-05-17T09:29:00Z",
+      "attested": false
+    }
+  ],
+  "next": "eyJrIjoxNzE1OTM4MjAwMDAwLCJpZCI6MTIzNH0"
+}

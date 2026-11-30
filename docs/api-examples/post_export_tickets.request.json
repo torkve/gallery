@@ -1,0 +1,13 @@
+{
+  "media": [
+    1201,
+    1202,
+    1203
+  ],
+  "options": {
+    "variant": "current",
+    "max_dimension": 2048,
+    "quality": 90,
+    "include_metadata": true
+  }
+}

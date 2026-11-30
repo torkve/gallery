@@ -1,0 +1,223 @@
+name: ios
+
+# The iOS app is built on a GitHub macOS runner; no Mac is needed locally (ios/SETUP.md).
+#
+#   push / pull request touching ios/  -> compile + tests, unsigned (no secrets needed)
+#   push to main touching ios/         -> also TestFlight (internal), once signing is set up
+#   tag ios-v*                         -> TestFlight + ad-hoc OTA release
+#   manual dispatch                    -> pick: check only, beta, adhoc, both
+on:
+  push:
+    branches: [main]
+    tags: ["ios-v*"]
+    paths: ["ios/**", ".github/workflows/ios.yml"]
+  pull_request:
+    paths: ["ios/**", ".github/workflows/ios.yml"]
+  workflow_dispatch:
+    inputs:
+      lane:
+        description: "What to build"
+        default: check
+        type: choice
+        options: [check, beta, adhoc, both]
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # The upload extension uses PhotoKit symbols from recent SDKs; set the repository
+  # variables IOS_RUNNER / IOS_XCODE if a newer image or Xcode is needed.
+  XCODE_VERSION: ${{ vars.IOS_XCODE || 'latest-stable' }}
+
+jobs:
+  # ---------------------------------------------------------------- unsigned check
+  check:
+    runs-on: ${{ vars.IOS_RUNNER || 'macos-26' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: ${{ env.XCODE_VERSION }}
+
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+          xcodebuild -showsdks | grep -i ios || true
+
+      - name: GalleryCore unit tests (macOS)
+        working-directory: ios/GalleryCore
+        run: swift test
+
+      - name: Generate the Xcode project
+        working-directory: ios/GalleryApp
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Build app + upload extension (simulator, unsigned)
+        working-directory: ios/GalleryApp
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project GalleryBackup.xcodeproj \
+            -scheme GalleryBackup \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            | tee "$RUNNER_TEMP/xcodebuild-sim.log" | tail -n 200
+
+      - name: Build for device (unsigned, catches device-only API use)
+        working-directory: ios/GalleryApp
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project GalleryBackup.xcodeproj \
+            -scheme GalleryBackup \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            | tee "$RUNNER_TEMP/xcodebuild-device.log" | tail -n 200
+
+      - name: Keep build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-logs
+          path: ${{ runner.temp }}/xcodebuild-*.log
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------- signed delivery
+  release:
+    needs: check
+    # Skipped until signing is configured (repository variable IOS_BUNDLE_ID) and never
+    # on pull requests or a manual "check".
+    if: >-
+      vars.IOS_BUNDLE_ID != '' &&
+      github.event_name != 'pull_request' &&
+      !(github.event_name == 'workflow_dispatch' && inputs.lane == 'check')
+    runs-on: ${{ vars.IOS_RUNNER || 'macos-26' }}
+    permissions:
+      contents: write        # to create the OTA release
+    env:
+      IOS_BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID }}
+      IOS_SERVER_ORIGIN: ${{ vars.IOS_SERVER_ORIGIN }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+      MATCH_GIT_URL: ${{ secrets.MATCH_GIT_URL }}
+      MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+      MATCH_GIT_BASIC_AUTHORIZATION: ${{ secrets.MATCH_GIT_BASIC_AUTHORIZATION }}
+      BUILD_NUMBER: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Decide lanes
+        id: lanes
+        run: |
+          beta=false; adhoc=false
+          case "${{ github.event_name }}" in
+            workflow_dispatch)
+              case "${{ inputs.lane }}" in
+                beta) beta=true ;;
+                adhoc) adhoc=true ;;
+                both) beta=true; adhoc=true ;;
+              esac ;;
+            push)
+              if [[ "${{ github.ref_type }}" == "tag" ]]; then beta=true; adhoc=true;
+              else beta=true; fi ;;
+          esac
+          echo "beta=$beta"  >> "$GITHUB_OUTPUT"
+          echo "adhoc=$adhoc" >> "$GITHUB_OUTPUT"
+
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: ${{ env.XCODE_VERSION }}
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+          bundler-cache: true
+          working-directory: ios
+
+      - name: Install tools
+        run: brew install xcodegen
+
+      - name: TestFlight (internal)
+        if: steps.lanes.outputs.beta == 'true'
+        working-directory: ios
+        run: bundle exec fastlane beta
+
+      - name: Ad-hoc IPA
+        if: steps.lanes.outputs.adhoc == 'true'
+        working-directory: ios
+        run: bundle exec fastlane adhoc
+
+      - name: Package OTA (manifest + install page)
+        if: steps.lanes.outputs.adhoc == 'true'
+        id: ota
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="ios-adhoc-${{ github.run_number }}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          BASE="https://github.com/${{ github.repository }}/releases/download/$TAG"
+          IPA_URL="$BASE/gallery-backup.ipa"
+          ICON_URL="$BASE/icon.png"
+          MANIFEST_URL="$BASE/manifest.plist"
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' GalleryApp/App/Info.plist)
+
+          sips -s format png -z 512 512 GalleryApp/App/Assets.xcassets/AppIcon.appiconset/icon-1024.png --out build/icon.png >/dev/null
+
+          cat > build/manifest.plist <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict><key>items</key><array><dict>
+            <key>assets</key><array>
+              <dict><key>kind</key><string>software-package</string><key>url</key><string>$IPA_URL</string></dict>
+              <dict><key>kind</key><string>display-image</string><key>url</key><string>$ICON_URL</string></dict>
+              <dict><key>kind</key><string>full-size-image</string><key>url</key><string>$ICON_URL</string></dict>
+            </array>
+            <key>metadata</key><dict>
+              <key>bundle-identifier</key><string>$IOS_BUNDLE_ID</string>
+              <key>bundle-version</key><string>$VERSION</string>
+              <key>kind</key><string>software</string>
+              <key>title</key><string>Gallery Backup</string>
+            </dict>
+          </dict></array></dict></plist>
+          PLIST
+
+          ENCODED=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "$MANIFEST_URL")
+          INSTALL="itms-services://?action=download-manifest&url=$ENCODED"
+          {
+            echo "## Install on device (ad-hoc OTA)"
+            echo ""
+            echo "Open this link **on the iPhone** whose UDID is registered:"
+            echo ""
+            echo "[Install Gallery Backup]($INSTALL)"
+            echo ""
+            echo "The device must trust the developer certificate (Settings ▸ General ▸ VPN & Device Management) on first launch."
+          } > build/release-notes.md
+
+      - name: Publish OTA release
+        if: steps.lanes.outputs.adhoc == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ota.outputs.tag }}
+          name: Gallery Backup (iOS) ${{ steps.ota.outputs.tag }}
+          body_path: ios/build/release-notes.md
+          files: |
+            ios/build/gallery-backup.ipa
+            ios/build/manifest.plist
+            ios/build/icon.png

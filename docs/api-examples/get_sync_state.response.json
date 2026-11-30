@@ -1,0 +1,15 @@
+{
+  "device_id": 3,
+  "cursor": "ptok:AAAAAQAAAB4AAAAA",
+  "rules": {
+    "album_tag_root": "Albums",
+    "album_mapping": "tag",
+    "favorite": "rating5",
+    "upload_hidden": false,
+    "screenshots": "include",
+    "bursts": "all",
+    "propagate_deletions": false,
+    "max_deletions_per_call": 50
+  },
+  "server_time": "2024-05-17T09:30:00Z"
+}

@@ -1,0 +1,11 @@
+{
+  "code": "M3T7Q2KXW9ZB4RFD8YHN6CPA5E",
+  "name": "Anna's iPhone",
+  "platform": "ios",
+  "public_key_jwk": {
+    "kty": "EC",
+    "crv": "P-256",
+    "x": "l8tFrhx-34tV3hRICRDY9zCkDlpBhF42UQUfWVAWBFs",
+    "y": "9VE4jf_Ok_o64zbTTlcuNJajHmt6v9TDVrU0CdvGRDA"
+  }
+}
