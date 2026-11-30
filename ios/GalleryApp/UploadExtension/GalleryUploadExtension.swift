@@ -1,5 +1,5 @@
-// UNVERIFIED (needs Xcode 27 and a physical device on iOS 26.1+; the extension does not run in
-// the simulator). PhotoKit background resource upload extension, written against
+// Compiles against the iOS 26.5 SDK (Xcode 26.6 on the CI runner); UNVERIFIED at run time
+// (needs a physical device on iOS 26.5+; the extension does not run in the simulator). PhotoKit background resource upload extension, written against
 // developer.apple.com "Uploading asset resources in the background" and the symbol pages of
 // PHBackgroundResourceUploadExtension, PHAssetResourceUploadJob(ChangeRequest) (fetched
 // 2026-11-29). DESIGN.md §11.3 mechanism (a).
@@ -13,10 +13,10 @@
 //  3. creates jobs for uploads at offset 0 until `jobLimit`.
 // Resources whose jobs keep failing fall back to background URLSession tasks (app side).
 //
-// The deprecated iOS 26.1 protocol is adopted because it is the only one available on
-// 26.1–26.x; on iOS 27 it still works (deprecated). Migrate to
-// PHBackgroundResourceUploadJobExtension (async processJobs/willTerminate) when the
-// deployment target becomes 27.
+// The iOS 26.1 protocol is adopted because it is the one in the 26.x SDKs. The job APIs
+// used below (response headers and errors: 26.4; the in-flight job query: 26.5) set the
+// extension's deployment target to 26.5. The iOS 27 replacements described in Apple's
+// documentation are not used: the CI toolchain has no iOS 27 SDK to compile them against.
 import ExtensionFoundation
 import Foundation
 import GalleryCore
@@ -127,12 +127,7 @@ final class GalleryUploadExtension: PHBackgroundResourceUploadExtension {
 
     /// The resource of a job, as our key.
     private static func key(for job: PHAssetResourceUploadJob) -> ResourceKey? {
-        let resource: PHAssetResource?
-        if #available(iOS 27.0, *) {
-            resource = PHAssetResource.assetResource(forUploadJob: job)
-        } else {
-            resource = job.resource
-        }
+        let resource: PHAssetResource? = job.resource
         guard let r = resource, let type = ResourceTypes.constant(r.type) else { return nil }
         let role: ResourceRole
         switch type {
@@ -204,20 +199,15 @@ final class GalleryUploadExtension: PHBackgroundResourceUploadExtension {
             guard let claimed = try s.extensionPlanner.claim(plan), let jobId = claimed.jobId else { continue }
             var destination = claimed.request.urlRequest(includeBody: false)
             // Whether the system honours these per-request flags for upload jobs is not
-            // documented (UNVERIFIED); on iOS 27 the app also sets
-            // PHAssetResourceUploadJobOptions.preventsExpensiveNetworkAccess.
+            // documented (UNVERIFIED).
             let cellular = settings.allowCellular && (!plan.isVideo || settings.allowCellularForVideos)
             destination.allowsCellularAccess = cellular
             destination.allowsExpensiveNetworkAccess = cellular
             destination.allowsConstrainedNetworkAccess = false
             do {
                 try PHPhotoLibrary.shared().performChangesAndWait {
-                    if #available(iOS 26.4, *) {
-                        _ = PHAssetResourceUploadJobChangeRequest.creationRequestForJob(destination: destination,
-                                                                                        resource: resource)
-                    } else {
-                        PHAssetResourceUploadJobChangeRequest.createJob(destination: destination, resource: resource)
-                    }
+                    _ = PHAssetResourceUploadJobChangeRequest.creationRequestForJob(destination: destination,
+                                                                                    resource: resource)
                 }
             } catch {
                 try? s.extensionPlanner.jobCreationFailed(plan.key, jobId: jobId)

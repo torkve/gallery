@@ -326,7 +326,7 @@ final class BackupController: NSObject, ObservableObject, PHPhotoLibraryChangeOb
 
     // MARK: (a) PhotoKit upload extension
 
-    /// Enabled only on iOS 26.1+, with full library access, when the user allows it and the
+    /// Enabled only on iOS 26.5+, with full library access, when the user allows it and the
     /// paired server is the origin compiled into `BackgroundUploadURLBase`.
     func updateUploadExtension() {
         let want = settings.backupEnabled && settings.useUploadExtension && photoAccess == .full
@@ -335,21 +335,15 @@ final class BackupController: NSObject, ObservableObject, PHPhotoLibraryChangeOb
     }
 
     private func setUploadExtension(enabled: Bool) {
-        guard #available(iOS 26.1, *) else {
+        // The extension is built for iOS 26.5+: the job APIs it needs (job response
+        // headers and errors, the in-flight job query) appear in 26.4 and 26.5.
+        guard #available(iOS 26.5, *) else {
             uploadExtensionActive = false
             return
         }
         let lib = PHPhotoLibrary.shared()
         do {
-            if #available(iOS 27.0, *) {
-                if enabled {
-                    let o = PHAssetResourceUploadJobOptions()
-                    o.preventsExpensiveNetworkAccess = !settings.allowCellular
-                    try lib.enableUploadJobExtension(with: o)
-                } else if lib.uploadJobExtensionEnabled {
-                    try lib.disableUploadJobExtension()
-                }
-            } else if lib.uploadJobExtensionEnabled != enabled {
+            if lib.uploadJobExtensionEnabled != enabled {
                 try lib.setUploadJobExtensionEnabled(enabled)
             }
             uploadExtensionActive = lib.uploadJobExtensionEnabled

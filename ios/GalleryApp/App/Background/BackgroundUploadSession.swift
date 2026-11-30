@@ -106,7 +106,7 @@ final class BackgroundUploadSession: NSObject, URLSessionDataDelegate, @unchecke
     }
 
     static var uploadExtensionEnabled: Bool {
-        if #available(iOS 26.1, *) { return PHPhotoLibrary.shared().uploadJobExtensionEnabled }
+        if #available(iOS 26.5, *) { return PHPhotoLibrary.shared().uploadJobExtensionEnabled }
         return false
     }
 

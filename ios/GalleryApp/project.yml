@@ -50,10 +50,13 @@ targets:
         SUPPORTS_MACCATALYST: NO
   GalleryUploadExtension:
     # ExtensionKit extension for the PhotoKit background resource upload extension point
-    # (com.apple.photos.background-upload, iOS 26.1+). Embedded in the app's Extensions folder.
+    # (com.apple.photos.background-upload). The extension point exists from iOS 26.1, but the
+    # job APIs this implementation uses appear in 26.4 and 26.5, so it targets 26.5; on
+    # older systems the app backs up through background URLSession transfers instead.
+    # Embedded in the app's Extensions folder.
     type: extensionkit-extension
     platform: iOS
-    deploymentTarget: "26.1"
+    deploymentTarget: "26.5"
     sources:
       - path: UploadExtension
       - path: Shared

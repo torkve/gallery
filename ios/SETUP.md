@@ -22,7 +22,7 @@ Apple account: push the repository to GitHub and look at the `check` job.
 3. The job uploads `xcodebuild-logs`. Fix what it reports and repeat until green.
 
 Runner and Xcode: the upload extension uses PhotoKit symbols introduced in iOS 26.1,
-26.4 and 27, so it needs a recent SDK. Defaults are the `macos-26` image and
+26.4 and 26.5, so it needs the iOS 26.5 SDK or newer (Xcode 26.6 on `macos-26` has it). Defaults are the `macos-26` image and
 `latest-stable` Xcode. If that SDK is too old, set the repository **variables**
 `IOS_RUNNER` (runner label) and/or `IOS_XCODE` (Xcode version) under Settings ▸ Secrets
 and variables ▸ Actions ▸ Variables.
