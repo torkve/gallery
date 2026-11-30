@@ -12,11 +12,13 @@ struct SettingsView: View {
             Section {
                 Toggle("settings.backupEnabled", isOn: binding(\.backupEnabled))
             }
-            Section("settings.network") {
+            Section {
                 Toggle("settings.cellular", isOn: binding(\.allowCellular))
                 Toggle("settings.cellularVideos", isOn: binding(\.allowCellularForVideos))
                     .disabled(!controller.settings.allowCellular)
                 Toggle("settings.icloud", isOn: binding(\.allowICloudDownload))
+            } header: {
+                Text("settings.network")
             } footer: {
                 Text("settings.networkFooter")
             }

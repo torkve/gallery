@@ -35,12 +35,14 @@ struct SourcesView: View {
                     }
                 }
             }
-            Section("sources.kinds") {
+            Section {
                 Toggle("sources.videos", isOn: binding(\.includeVideos))
                 Toggle("sources.screenshots", isOn: binding(\.includeScreenshots))
                     .disabled(rules.screenshots == .exclude)
                 Toggle("sources.hidden", isOn: binding(\.includeHidden))
                     .disabled(!rules.uploadHidden)
+            } header: {
+                Text("sources.kinds")
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
                     if rules.screenshots == .exclude { Text("sources.screenshotsExcludedByServer") }
