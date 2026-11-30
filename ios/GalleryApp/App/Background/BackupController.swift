@@ -3,6 +3,7 @@
 import Foundation
 import GalleryCore
 import Photos
+import PhotosUI
 import UIKit
 
 /// UI-facing state and the four background mechanisms of DESIGN.md §11.3:
