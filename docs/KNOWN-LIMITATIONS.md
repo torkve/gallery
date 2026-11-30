@@ -380,3 +380,14 @@ Open findings from the review of the faces crate, unrelated to the new model:
 | `gallery-faces/src/pipeline.rs` | After a re-scan, a matched unreviewed suggestion keeps its old person and score until the next recognition pass | Real, low: briefly stale suggestion; it is re-evaluated because the face is marked unindexed. |
 | `gallery-faces/src/ops.rs` | Merging people can reset suggestions of the target person without change-log entries for those faces | Real, low: a client relying on the change feed shows them until its next full refresh. |
 | `gallery-faces/src/engine/ort.rs` | A failed ONNX Runtime initialisation is cached for the life of the process | Real, low: only the optional `ort` engine, which has never been run; restart after installing the library. |
+
+## Findings from review re-runs after the first commit (2026-11-30, no code changed)
+
+| Where | Finding | Assessment |
+|---|---|---|
+| `gallery-server/src/phone_people.rs` | The reference-face route buffers the body before checking its own 1 MiB limit, and its extractor error bypasses the API error envelope | Low: the body is still bounded by the global `[limits] max_body_kb` (2 MiB by default); the error shape is inconsistent with other routes. Not verified beyond reading the limits layer. |
+| `gallery-auth/src/service.rs` | Consuming a one-time factor and creating the session are separate transactions | Real, low: a crash between them burns a TOTP step or recovery code without a session. |
+| `gallery-db/src/changelog.rs` | Pruning can leave a stale "reset" boundary for clients | Real, low: a client may do one unnecessary full refresh. |
+| `shotwell-import/src/snapshot.rs` | A read-only backup of a source in WAL mode may need to write its `-shm` file | Real, low: Shotwell uses a rollback journal, not WAL; the plain-copy mode exists for other cases. |
+| `gallery-server/tests/uploads.rs` | A test does not check the response status and `Retry-After` header | Test hygiene. |
+| Already listed above | Negative link handles in the Rust types; `root move` racing a server start; migration history gaps; the Live Photo test accepting 503 | See the earlier sections. |
