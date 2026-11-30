@@ -391,3 +391,16 @@ Open findings from the review of the faces crate, unrelated to the new model:
 | `shotwell-import/src/snapshot.rs` | A read-only backup of a source in WAL mode may need to write its `-shm` file | Real, low: Shotwell uses a rollback journal, not WAL; the plain-copy mode exists for other cases. |
 | `gallery-server/tests/uploads.rs` | A test does not check the response status and `Retry-After` header | Test hygiene. |
 | Already listed above | Negative link handles in the Rust types; `root move` racing a server start; migration history gaps; the Live Photo test accepting 503 | See the earlier sections. |
+
+## Findings from later review re-runs (2026-11-30, no code changed)
+
+Recorded as reported; not individually verified.
+
+| Where | Finding |
+|---|---|
+| `gallery-library/src/service.rs` (export) | Exporting the "current" variant ignores the requested JPEG transformations (size, quality), and the "include metadata" option is silently ignored. |
+| `gallery-library/src/media.rs` | Duplicating an item can claim a file path already reserved by another file. |
+| `gallery-library/src/ingest/mod.rs` | A recovery row whose repair failed stays claimed and is not retried. |
+| `gallery-library/src/ingest/reconcile.rs` | Reconcile can record the hash of a file that is still being copied into the library. |
+| `gallery-library/src/ingest/versions.rs` | A version upload can use reserved free space before the check (listed earlier). |
+| `gallery-library/tests/ingest.rs` | The ingest test database omits the geo schema (listed earlier). |
