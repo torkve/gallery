@@ -421,3 +421,24 @@ Recorded as reported; not individually verified.
 | `gallery-library/src/ingest/reconcile.rs` | Reconcile can record the hash of a file that is still being copied into the library. |
 | `gallery-library/src/ingest/versions.rs` | A version upload can use reserved free space before the check (listed earlier). |
 | `gallery-library/tests/ingest.rs` | The ingest test database omits the geo schema (listed earlier). |
+
+## Shotwell parity audit (2026-12-01)
+
+The server's operations were compared with Shotwell 0.30's action tables. Tags, events,
+saved searches, faces and single-photo editing were already covered. Added after the
+audit: remove from library keeping files, duplicate, flip / revert / title / comment on a
+selection, rating step keys, a Missing files page, a Folders view, events sort order,
+and enhance / paste colour adjustments on a selection. What still differs:
+
+| Area | Difference |
+|---|---|
+| Export | Output is the original file or JPEG only (no PNG / TIFF / BMP) and scaling is by longest edge only. Three defects on this path are open: the "include metadata" option is accepted but not applied; size and quality are ignored for unedited items exported as "current" (an unedited RAW is sent as the RAW); a large export renders everything before streaming, so the cache may evict a rendered file before it is sent and break the download. |
+| Bulk enhance | Runs as one background job per photo. A colour adjustment made by hand between the request and the job is replaced by the job's result. A job gives up after three attempts (for example when the file keeps changing), and the photo then stays as it was although it was counted as queued. |
+| Folders | Library roots are shown as "Library folder N": the API exposes root ids, not paths. `subfolders` without `folder_root` is ignored rather than rejected. |
+| Slideshow | Fixed five-second delay, no transition or delay settings. |
+| Sorting | Sort controls exist on the timeline only, not in event or tag views. |
+| Undo | Only moving to the trash can be undone (the editor has its own history). |
+| Viewers opened from the duplicates, upload and people pages | Remove from library and Duplicate are not offered there. |
+| Not applicable to a server | Printing, "send to", set as desktop background, external editor, import from a camera. |
+
+The new web actions are verified against the in-browser mock server only.

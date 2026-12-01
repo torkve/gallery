@@ -29,7 +29,10 @@ Goals
     server-side structure.
 
 Non-goals (v1): writing changes back into Shotwell's database, multi-library hosting,
-public sharing links, publishing to third-party services, federated/cloud sync.
+public sharing links, publishing to third-party services, federated/cloud sync. Shotwell's
+desktop-only actions have no server equivalent either: printing, "send to", setting the
+desktop background and launching an external editor (an edited version is uploaded
+instead).
 
 ## 2. Ground truth: the library being imported
 
