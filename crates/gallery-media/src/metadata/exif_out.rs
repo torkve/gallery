@@ -305,8 +305,10 @@ fn decode(typ: u16, b: &[u8], le: bool) -> Option<Value> {
     Some(match typ {
         1 => Value::Byte(b.to_vec()),
         2 => {
-            let b = b.strip_suffix(&[0]).unwrap_or(b);
-            // A real ASCII value holds one string, rarely a few.
+            // Cameras pad text to a fixed width with NULs: the whole trailing run is
+            // padding. A real ASCII value then holds one string, rarely a few.
+            let end = b.iter().rposition(|&c| c != 0).map_or(0, |i| i + 1);
+            let b = &b[..end];
             if b.iter().filter(|&&c| c == 0).count() >= MAX_ASCII_PARTS {
                 return None;
             }
@@ -535,7 +537,11 @@ impl SourceExif {
                     reference(if p.lon < 0.0 { "W" } else { "E" }),
                 ));
                 added.push(field(Tag::GPSLongitude, Value::Rational(dms(p.lon))));
-                if let Some(alt) = p.alt.filter(|a| a.is_finite()) {
+                // Written in centimetres as a u32 rational; an altitude that does not
+                // fit is left out rather than capped.
+                let centimetres = |a: f64| (a.abs() * 100.0).round();
+                let fits = |a: &f64| a.is_finite() && centimetres(*a) <= f64::from(u32::MAX);
+                if let Some(alt) = p.alt.filter(fits) {
                     added.push(field(
                         Tag::GPSAltitudeRef,
                         Value::Byte(vec![u8::from(alt < 0.0)]),
@@ -543,7 +549,7 @@ impl SourceExif {
                     added.push(field(
                         Tag::GPSAltitude,
                         Value::Rational(vec![Rational {
-                            num: (alt.abs() * 100.0).round() as u32,
+                            num: centimetres(alt) as u32,
                             denom: 100,
                         }]),
                     ));
@@ -755,6 +761,14 @@ mod tests {
         };
         // Same position, changed altitude: rewritten; cleared altitude: gone.
         assert_eq!(alt_of(&out(with_alt(Some(100.0)))), Some(100.0));
+        // An altitude too large for the EXIF rational is left out, not capped.
+        assert_eq!(alt_of(&out(with_alt(Some(5.0e7)))), None);
+        // The limit is the last centimetre count a u32 holds.
+        assert_eq!(
+            alt_of(&out(with_alt(Some(42_949_672.95)))),
+            Some(42_949_672.95)
+        );
+        assert_eq!(alt_of(&out(with_alt(Some(42_949_672.96)))), None);
         assert_eq!(alt_of(&out(with_alt(None))), None);
         assert_eq!(alt_of(&out(base)), Some(12.5));
         // Southern/western hemispheres and below sea level round-trip.
@@ -835,7 +849,18 @@ mod tests {
             (d[0].num, d[1].num, d[2].num, d[2].denom),
             (59, 56, 240_000, 10_000)
         );
-        assert!(decode(2, &[0; 65_536], true).is_none());
+        // Padding is not content: an all-NUL value is one empty string, and a model
+        // name padded to a fixed width keeps its text.
+        assert!(
+            matches!(decode(2, &[0; 65_536], true), Some(Value::Ascii(v)) if v == [Vec::<u8>::new()])
+        );
+        let mut padded = b"Canon EOS 40D".to_vec();
+        padded.resize(32, 0);
+        assert!(
+            matches!(decode(2, &padded, true), Some(Value::Ascii(v)) if v == [b"Canon EOS 40D".to_vec()])
+        );
+        // NULs inside the text still count against the limit.
+        assert!(decode(2, b"a\0b\0c\0d\0e\0f\0g\0h\0i\0\0\0", true).is_none());
         assert!(
             matches!(decode(2, b"Cam\0", true), Some(Value::Ascii(v)) if v == [b"Cam".to_vec()])
         );
