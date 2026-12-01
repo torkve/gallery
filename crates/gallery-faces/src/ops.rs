@@ -355,18 +355,34 @@ pub fn merge_people(
         change(conn, ChangeEntity::Person, p.0, ChangeOp::Delete, now)?;
     }
     // A rejection of `into` contradicts a user's assignment to it: the assignment
-    // wins. A moved suggestion that `into` was rejected for is dropped.
+    // wins. Recognition's own results are not a user's assignment: a suggestion or an
+    // auto-confirmed face that `into` is rejected for (its own, or one just moved or
+    // rejected through a merged person) leaves the person, as in `reject_face`.
     conn.execute(
         "DELETE FROM face_rejections WHERE person_id = ?1 AND face_id IN
-            (SELECT id FROM faces WHERE person_id = ?1 AND state IN ('confirmed', 'manual'))",
+            (SELECT id FROM faces WHERE person_id = ?1
+              AND (state = 'manual' OR (state = 'confirmed' AND auto_confirmed = 0)))",
         [into],
     )?;
-    conn.execute(
-        "UPDATE faces SET state = 'detected', person_id = NULL, score = NULL, indexed = 0, updated_at = ?2
-          WHERE person_id = ?1 AND state = 'suggested'
-            AND id IN (SELECT face_id FROM face_rejections WHERE person_id = ?1)",
-        params![into, now],
-    )?;
+    let dropped: Vec<i64> = conn
+        .prepare_cached(
+            "SELECT id FROM faces
+              WHERE person_id = ?1
+                AND (state = 'suggested' OR (state = 'confirmed' AND auto_confirmed = 1))
+                AND id IN (SELECT face_id FROM face_rejections WHERE person_id = ?1)",
+        )?
+        .query_map([into], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for f in dropped {
+        drop_cover(conn, into, FaceId(f), now)?;
+        conn.execute(
+            "UPDATE faces SET state = 'detected', person_id = NULL, score = NULL, cluster_id = NULL,
+                    auto_confirmed = 0, indexed = 0, updated_at = ?2
+              WHERE id = ?1",
+            params![f, now],
+        )?;
+        change(conn, ChangeEntity::Face, f, ChangeOp::Update, now)?;
+    }
     conn.execute(
         "UPDATE persons SET updated_at = ?2 WHERE id = ?1",
         params![into, now],

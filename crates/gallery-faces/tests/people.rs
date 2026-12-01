@@ -498,6 +498,50 @@ async fn merge_split_delete_and_links_bookkeeping() {
     let err = raw.unwrap_err().to_string();
     assert!(err.contains("apple links have no device"), "{err}");
 
+    // A face the user rejected for Ann that recognition later auto-confirmed for Bea:
+    // merging Bea into Ann must not turn it into a confirmed face of Ann.
+    let auto_face = one_face(&env, GREEN).await;
+    f.reject(f.confirm(auto_face, Some(a), NOW).await.unwrap().id, NOW)
+        .await
+        .unwrap();
+    env.db
+        .write(move |c| {
+            c.execute(
+                "UPDATE faces SET state = 'confirmed', person_id = ?2, score = 0.9, auto_confirmed = 1, indexed = 1 \
+                 WHERE id = ?1",
+                [auto_face.0, b.0],
+            )
+            .map_err(gallery_db::Error::from)
+        })
+        .await
+        .unwrap();
+
+    // And the mirror case: a face auto-confirmed for Ann (and chosen as her cover) that
+    // the user rejected for Bea. The rejection moves to Ann with the merge, so the face
+    // leaves her, her cover is cleared and the change is logged.
+    let own_face = one_face(&env, RED).await;
+    f.reject(f.confirm(own_face, Some(b), NOW).await.unwrap().id, NOW)
+        .await
+        .unwrap();
+    env.db
+        .write(move |c| {
+            c.execute(
+                "UPDATE faces SET state = 'confirmed', person_id = ?2, score = 0.9, auto_confirmed = 1, indexed = 1 \
+                 WHERE id = ?1",
+                [own_face.0, a.0],
+            )?;
+            c.execute(
+                "UPDATE persons SET cover_face_id = ?1 WHERE id = ?2",
+                [own_face.0, a.0],
+            )
+            .map_err(gallery_db::Error::from)
+        })
+        .await
+        .unwrap();
+    let before_merge: i64 = env
+        .query(|c| c.query_row("SELECT coalesce(max(seq), 0) FROM change_log", [], |r| r.get(0)))
+        .await;
+
     // Merge Bea into Ann: faces, links and rejections move; Bea disappears.
     let merged = f
         .merge_people(
@@ -523,6 +567,36 @@ async fn merge_split_delete_and_links_bookkeeping() {
         rej.iter().all(|(face, _)| *face != a_face.0),
         "the confirmed face's contradicting rejection is gone: {rej:?}"
     );
+    assert!(
+        rej.contains(&(auto_face.0, a.0)),
+        "the rejection of an auto-confirmed face survives the merge: {rej:?}"
+    );
+    // Unassigned and due for matching again (`indexed = 0`), like a rejected face.
+    let auto: (String, Option<i64>, i64, i64) = env
+        .query(move |c| {
+            c.query_row(
+                "SELECT state, person_id, auto_confirmed, indexed FROM faces WHERE id = ?1",
+                [auto_face.0],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+        })
+        .await;
+    assert_eq!(auto, ("detected".to_owned(), None, 0, 0));
+    let (own_state, cover, logged): (String, Option<i64>, i64) = env
+        .query(move |c| {
+            c.query_row(
+                "SELECT (SELECT state || ':' || indexed FROM faces WHERE id = ?1),
+                        (SELECT cover_face_id FROM persons WHERE id = ?2),
+                        (SELECT count(*) FROM change_log
+                          WHERE seq > ?3 AND entity = 'face' AND entity_id = ?1)",
+                [own_face.0, a.0, before_merge],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+        })
+        .await;
+    assert_eq!(own_state, "detected:0");
+    assert_eq!(cover, None, "a dropped face is no longer the cover");
+    assert_eq!(logged, 1, "the dropped face is in the change log");
     assert!(matches!(
         f.merge_people(
             MergePeopleRequest {

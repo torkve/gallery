@@ -412,7 +412,3 @@ Recorded as reported; not individually verified.
 | `gallery-library/src/ingest/reconcile.rs` | Reconcile can record the hash of a file that is still being copied into the library. |
 | `gallery-library/src/ingest/versions.rs` | A version upload can use reserved free space before the check (listed earlier). |
 | `gallery-library/tests/ingest.rs` | The ingest test database omits the geo schema (listed earlier). |
-
-| Where | Finding (review re-run of 2026-11-30, recorded as reported) |
-|---|---|
-| `gallery-faces/src/ops.rs` | Merging people does not preserve explicit rejections for faces that were auto-confirmed for the merged person. |
