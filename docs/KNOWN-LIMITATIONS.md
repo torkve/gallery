@@ -291,8 +291,7 @@ no longer listed.
 
 ## iOS build pipeline (added 2026-11-29)
 
-The iOS app is built on a GitHub macOS runner (`.github/workflows/ios.yml`, following the
-bidichan-ios pipeline). As of 2026-12-01 the unsigned `check` job is green on `macos-26`
+The iOS app is built on a GitHub macOS runner (`.github/workflows/ios.yml`). As of 2026-12-01 the unsigned `check` job is green on `macos-26`
 with Xcode 26.6 and the iOS 26.5 SDK: the core's tests pass on macOS and the app and the
 upload extension compile for the simulator and for a device. Getting there took four
 rounds of fixes found only by the real compiler: API availability in the upload

@@ -1,7 +1,7 @@
 # Build and deliver the iOS app without a Mac
 
 Everything builds on a GitHub Actions **macOS runner**; no Mac or Xcode is needed
-locally. The pipeline is the one used for bidichan-ios, adapted to this monorepo:
+locally. The pipeline consists of three workflow parts:
 
 | Workflow | What it does | Needs secrets |
 |---|---|---|
