@@ -1114,6 +1114,94 @@ def real_suite(s: Suite, server: GalleryServer, binary: str):
         b.wait(f"$('[data-id=\"{tid}\"] .media-stars') && $('[data-id=\"{tid}\"] .media-stars').textContent === '★★'", 15, "tile refreshed from /changes")
         return f"item {tid} refreshed"
 
+    def parity_features():
+        """Folders, missing files, events order, duplicate, remove and the bulk
+        adjustment ops against the real server (the mock suite covers the UI details)."""
+        api = "const m = await import('/js/core/api.js');"
+        # Folders: the tree and the folder filter, as the Folders view requests them.
+        b.goto(s.url("/folders"))
+        b.wait_route("/folders")
+        b.wait("$$('.folder-roots > .folder-node').length >= 1", what="library roots")
+        tree = b.js(api + "return (await m.api.get('/media/folders')).folders;")
+        root = next((f for f in tree if f["path"] == ""), None)
+        leaf = max((f for f in tree if f["path"] and f["count"] > 0), key=lambda f: f["count"], default=None)
+        check(root and leaf, f"folders {tree}")
+        check(root["total"] == sum(f["count"] for f in tree if f["root"] == root["root"]), f"root total {root}")
+        b.goto(s.url("/folders?" + urllib.parse.urlencode({"root": leaf["root"], "path": leaf["path"]})))
+        b.wait(f"{GX} && {GX}.source.complete && {GX}.source.total === {leaf['count']}", 20, f"folder {leaf['path']} lists {leaf['count']} items")
+        top = leaf["path"].split("/")[0]
+        top_total = next(f["total"] for f in tree if f["root"] == leaf["root"] and f["path"] == top)
+        b.goto(s.url("/folders?" + urllib.parse.urlencode({"root": leaf["root"], "path": top, "sub": "1"})))
+        b.wait(f"{GX} && {GX}.source.complete && {GX}.source.total === {top_total}", 20, f"{top} with subfolders lists {top_total} items")
+        # Missing files: nothing is offline here; the page and the filter work.
+        b.goto(s.url("/missing"))
+        b.wait_route("/missing")
+        grid_ready(b)
+        check(b.js(GRID + "return G().source.total;") == 0, "an imported library has no missing files")
+        # A file that disappears is listed after a rescan, alone; it leaves the page once
+        # it is back.
+        master = "(d) => d.files.find((f) => f.role === 'master').rel_path"
+        victim = b.js(api + f"""const it = (await m.api.get('/media', {{ query: {{ kind: 'photo', limit: 5 }} }})).items[3];
+          return {{ id: it.id, rel: ({master})(await m.api.get('/media/' + it.id)) }};""")
+        path = server.dir / "library" / victim["rel"]
+        away = server.dir / "taken-away.bin"
+        check(path.is_file(), f"master file of {victim}")
+        offline = api + "return (await m.api.get('/media', { query: { offline: true, limit: 500 } })).items.map((x) => x.id);"
+        rescan = api + "await m.api.post('/admin/reconcile'); return true;"
+
+        def wait_offline(ids, what):
+            deadline = time.time() + 60
+            while (got := b.js(offline)) != ids:
+                check(time.time() < deadline, f"{what}: offline items {got}, expected {ids}")
+                time.sleep(0.5)
+
+        path.rename(away)
+        try:
+            b.js(rescan)
+            wait_offline([victim["id"]], "the rescan marks the missing file")
+            b.goto(s.url("/missing"))
+            b.wait_route("/missing")
+            b.wait(f"{GX} && {GX}.source.complete && {GX}.source.total === 1 && $('[data-id=\"{victim['id']}\"]')", 20, "the missing file is listed alone")
+        finally:
+            away.rename(path)
+        b.js(rescan)
+        wait_offline([], "the file is back")
+        # Events order.
+        ev = b.js(api + """const ids = async (order) => (await m.api.get('/events', { query: { order, limit: 500 } })).items.map((e) => e.id);
+          return { asc: await ids('asc'), desc: await ids('desc') };""")
+        check(len(ev["asc"]) >= 2 and ev["asc"] == ev["desc"][::-1], f"events {ev}")
+        # Duplicate, then remove the copy from the library (its file stays).
+        b.goto(s.url("/"))
+        b.wait_route("/")
+        grid_ready(b)
+        before = b.js(GRID + "return G().source.total;")
+        photo = b.js(api + "return (await m.api.get('/media', { query: { kind: 'photo', limit: 1 } })).items[0].id;")
+        copy = b.js(api + f"return (await m.api.post('/media/{photo}/duplicate')).id;")
+        check(copy and copy != photo, f"duplicate of {photo}: {copy}")
+        b.goto(s.url("/"))
+        b.wait_route("/")
+        b.wait(f"{GX} && {GX}.source.complete && {GX}.source.total === {before + 1}", 20, "the copy is listed")
+        b.wait(f"$('[data-id=\"{copy}\"]')", 20, "the copy's tile")
+        copy_file = server.dir / "library" / b.js(api + f"return ({master})(await m.api.get('/media/{copy}'));")
+        check(copy_file.is_file(), f"the copy's file {copy_file}")
+        click_tile(b, f"$('[data-id=\"{copy}\"]')", ctrl=True)
+        b.click("$('[data-action=\"media.remove\"]')")
+        b.wait("topDialog()", what="remove dialog")
+        b.click("byText('dialog[open] button.primary', 'Remove from library')")
+        b.wait("!topDialog()")
+        b.wait(f"(async () => (await fetch('/api/v1/media/{copy}')).status === 404)()", 10, "the copy left the library")
+        check(copy_file.is_file(), f"removing from the library deleted {copy_file}")
+        # Paste adjustments, then enhance, on one photo.
+        adj = {"exposure": 0.25}
+        res = b.js(api + f"return await m.api.post('/media/bulk', {{ media: [{photo}], op: 'set_adjustments', args: {{ adjustments: {json.dumps(adj)} }} }});")
+        edits = b.js(api + f"return (await m.api.get('/media/{photo}')).edits;")
+        check(edits and (edits.get("adjustments") or {}).get("exposure") == 0.25, f"pasted adjustments: {res} / {edits}")
+        queued = b.js(api + f"return await m.api.post('/media/bulk', {{ media: [{photo}], op: 'enhance' }});")
+        check(queued.get("affected") == 1, f"enhance queued: {queued}")
+        b.wait(f"""(async () => {{ const m = await import('/js/core/api.js'); const e = (await m.api.get('/media/{photo}')).edits;
+          return !e || !e.adjustments || e.adjustments.exposure !== 0.25; }})()""", 60, "the enhance job replaced the pasted adjustments")
+        return f"{len(tree)} folders; {leaf['path']}: {leaf['count']}; events {len(ev['asc'])}; duplicate {copy} removed; enhance applied"
+
     s.step("import + timeline (real server)", import_and_render)
     s.step("thumbnails load or degrade (503 tolerated)", thumbnails_settle)
     s.step("viewer: info, title/rating/flag persisted", viewer_and_edits)
@@ -1122,6 +1210,7 @@ def real_suite(s: Suite, server: GalleryServer, binary: str):
     s.step("bulk date shift", bulk_date_shift)
     s.step("last import", last_import)
     s.step("live refresh from /changes", live_refresh)
+    s.step("folders, missing files, events order, duplicate/remove, bulk adjustments (real server)", parity_features)
 
 
 def main():
