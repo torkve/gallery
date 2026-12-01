@@ -10,7 +10,7 @@ device scope — and DESIGN.md §11.3.
 **This tree was written on Linux. Nothing Apple-specific has been compiled.** The project
 is split so that as much logic as possible lives in a platform-independent Swift package
 that *does* build and test on Linux; everything that needs Apple frameworks is a thin layer
-written against Apple's documented APIs but never compiled. See
+written against Apple's documented APIs; it compiles on CI (Xcode 26.6) but has never been run. See
 [What is verified](#what-is-verified-and-what-is-not).
 
 ## Layout
@@ -39,7 +39,7 @@ ios/
     Sources/CSQLite/          system-library module map for libsqlite3
     Tests/GalleryCoreTests/   173 XCTest cases + an in-process fake server
     scripts/swift-linux.sh    build/test wrapper for the Linux toolchain
-  GalleryApp/                 Apple-only layer (UNVERIFIED — never compiled)
+  GalleryApp/                 Apple-only layer (compiles on CI; never run)
     project.yml               XcodeGen spec: app target + upload extension target
     App/                      SwiftUI app, BackupController, background session, BG tasks,
                               conditions monitor, people model, UI, en/ru localisation,
@@ -92,11 +92,11 @@ The app is built on a GitHub macOS runner: `.github/workflows/ios.yml` runs the 
 tests, generates the project with XcodeGen and compiles the app and the upload extension
 unsigned on every push that touches `ios/`; with signing configured it also delivers to
 TestFlight and as an ad-hoc OTA release. Setup, variables and secrets: [`SETUP.md`](SETUP.md).
-It has not run yet — the first `check` run is the first real compile of `GalleryApp/`.
+The `check` job is green with Xcode 26.6; the signed lanes have not run yet.
 
 ### macOS (the app, locally)
 
-Needs Xcode 27 (the upload-extension code uses the iOS 26.1/26.4/27 PhotoKit symbols) and
+Needs Xcode 26.6 or newer (the upload extension uses PhotoKit symbols up to iOS 26.5) and
 [XcodeGen](https://github.com/yonaskolb/XcodeGen):
 
 ```sh
@@ -321,7 +321,7 @@ people proposals; decoding/encoding of the generated `docs/api-examples`; `URLSe
 through a `URLProtocol` stub on FoundationNetworking.
 
 **Unverified — needs Xcode and/or a device (all of `GalleryApp/`):** it has only been
-syntax-checked (`swiftc -parse`), never type-checked. In particular:
+compiled on CI (Xcode 26.6, simulator and device, unsigned) but never run. In particular:
 
 1. **Secure Enclave key attributes** (`DeviceKeychain.swift`): that `kSecAttrAccessGroup`
    inside `kSecPrivateKeyAttrs` places the key in the shared group so the extension finds it;

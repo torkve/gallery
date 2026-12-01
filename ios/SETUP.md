@@ -9,10 +9,10 @@ locally. The pipeline is the one used for bidichan-ios, adapted to this monorepo
 | `ios` ▸ job `release` | signed build ▸ **TestFlight** (internal) and/or **ad-hoc OTA** GitHub Release | yes |
 | `ios-bootstrap-signing` | one-time: registers devices, creates certificates and profiles into the match repo | yes |
 
-**Status: none of this has run yet.** The Apple-specific code (`ios/GalleryApp`) has
-only ever been syntax-checked on Linux, so expect the first `check` run to report compile
-errors that need fixing before anything can be signed. Step 0 costs nothing and needs no
-Apple account: push the repository to GitHub and look at the `check` job.
+**Status.** The `check` job is green on `macos-26` with Xcode 26.6 (iOS 26.5 SDK): the
+core's tests pass on macOS and the app and the upload extension compile unsigned for the
+simulator and for a device. The signed `release` job and the bootstrap workflow have never
+run, and the app has never been launched on a simulator or a device.
 
 ## 0. First compile (no Apple account needed)
 

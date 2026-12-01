@@ -21,7 +21,7 @@ no Mac, no root, ~15 GB of free disk).
 |---|---|---|
 | `gallery import-shotwell --dry-run` on a **copy** of the real `photo.db`, then the real import | Development never touches the real library. | [`IMPORT.md`](IMPORT.md); acceptance: zero unmapped rows, counts per entity match. |
 | Android app on a real phone, including the Magisk / ROM system install | No device or emulator. Keystore/StrongBox properties, MediaStore behaviour and the persistent privileged app are untested. | [`android/README.md`](../android/README.md). Also re-check that MediaStore `_ID` is unique across images and videos on a phone with an SD card (assumed from the Android 10+ single `files` table and a single scanned volume below 10). |
-| iOS app: build in Xcode on a Mac, run on an iPhone | Everything Apple-specific (SwiftUI, PhotoKit, Secure Enclave, background `URLSession`, the upload extension) was never compiled; only the platform-independent `GalleryCore` package builds and tests on Linux. | [`ios/README.md`](../ios/README.md). |
+| iOS app: run on an iPhone | The app and the upload extension compile on a GitHub macOS runner (Xcode 26.6, unsigned, simulator and device), and `GalleryCore` passes its tests on Linux and macOS. Nothing Apple-specific (SwiftUI, PhotoKit, Secure Enclave, background `URLSession`, the upload extension) has ever been run. See `ios/README.md`. |
 | Release build and Docker image on the target host | Both were built and run on the development machine (see the verification section below), not on the server that will run them. | `cargo build --release -p gallery-server --bin gallery`; INSTALL.md §13. |
 | systemd system-mode unit and encrypted credentials | No root and systemd 249 here: the unit was verified only with `systemd-analyze verify` and as a user-mode transient unit; `LoadCredentialEncrypted=` (systemd ≥ 250) never ran. | INSTALL.md §5, §7. |
 | HEIC/AVIF through libheif's native codecs, and the owner's own phone files | On the host, `libde265-dev`/`libdav1d-dev` are not installed, so libheif parses but cannot decode, and every HEIC test there used the ffmpeg fallback. The Docker image links both libraries; only one generated HEIC was decoded in it. Public real phone samples were checked through the fallback (below), but none of the owner's files and no Live Photo HEIC+MOV pair. | Build with `libde265-dev libdav1d-dev` installed (INSTALL.md §1) and import real iPhone files. |
@@ -291,14 +291,18 @@ no longer listed.
 
 ## iOS build pipeline (added 2026-11-29)
 
-The iOS app no longer needs a local Mac: `.github/workflows/ios.yml` builds it on a GitHub
-macOS runner (unsigned compile check without secrets; TestFlight and ad-hoc OTA once the
-signing secrets of `ios/SETUP.md` are set), following the bidichan-ios pipeline. The
-workflows, the fastlane lanes and the xcconfig split are written but **have never run**:
-the repository has no GitHub remote yet. Until the first `check` run is green,
-`ios/GalleryApp` remains uncompiled. Known before a first TestFlight upload: whether the
-upload extension's App ID needs an extra capability is unverified. The app has an icon
-set (light and dark), not yet seen by Xcode's asset compiler.
+The iOS app is built on a GitHub macOS runner (`.github/workflows/ios.yml`, following the
+bidichan-ios pipeline). As of 2026-12-01 the unsigned `check` job is green on `macos-26`
+with Xcode 26.6 and the iOS 26.5 SDK: the core's tests pass on macOS and the app and the
+upload extension compile for the simulator and for a device. Getting there took four
+rounds of fixes found only by the real compiler: API availability in the upload
+extension (it now targets iOS 26.5), a missing `import PhotosUI`, and two SwiftUI section
+initialisers.
+
+Still open: the signed `release` job and the signing bootstrap have never run; the app has
+never been launched on a simulator or a device; the iOS 27 PhotoKit calls from Apple's
+documentation were removed because the runner has no iOS 27 SDK; whether the upload
+extension's App ID needs an extra capability is unverified.
 
 ## Shotwell reader: findings from the last review passes (2026-11-29)
 
