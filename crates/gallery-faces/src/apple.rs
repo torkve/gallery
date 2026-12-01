@@ -51,11 +51,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use gallery_db::Db;
-use gallery_db::changelog::record_change;
+use gallery_db::changelog::{media_scope, record_change};
 use gallery_db::jobs::{self, priority};
 use gallery_types::api::people::{CreatePersonRequest, PersonLink, PersonLinkSource};
 use gallery_types::{
-    ChangeEntity, ChangeOp, FaceBox, FaceId, FaceState, MediaId, PersonId, Timestamp,
+    ChangeEntity, ChangeOp, FaceBox, FaceId, FaceState, MediaId, PersonId, Timestamp, Visibility,
 };
 
 use crate::error::{Error, Result};
@@ -609,6 +609,7 @@ fn apply_person(
                         cluster_id: None,
                         faces: vec![],
                     },
+                    Visibility::All,
                     now,
                 )?;
                 person = Some(d.summary.id);
@@ -629,7 +630,7 @@ fn apply_person(
         match a {
             Action::Snap(face) => {
                 if let Some(pid) = person {
-                    ops::assign_face(conn, face, pid, now)?;
+                    ops::assign_face(conn, face, pid, Visibility::All, now)?;
                     // Detector output becomes an imported decision; a manual or
                     // Shotwell row keeps its origin.
                     conn.execute(
@@ -675,9 +676,25 @@ fn insert_face(
         params![media, f64::from(b.x), f64::from(b.y), f64::from(b.w), f64::from(b.h), person, now],
     )?;
     let id = conn.last_insert_rowid();
-    record_change(conn, ChangeEntity::Face, id, ChangeOp::Insert, now)?;
-    record_change(conn, ChangeEntity::Media, media.0, ChangeOp::Update, now)?;
-    record_change(conn, ChangeEntity::Person, person.0, ChangeOp::Update, now)?;
+    // Everything here follows from a face on `media`.
+    let scope = media_scope(conn, media.0)?;
+    record_change(conn, ChangeEntity::Face, id, ChangeOp::Insert, scope, now)?;
+    record_change(
+        conn,
+        ChangeEntity::Media,
+        media.0,
+        ChangeOp::Update,
+        scope,
+        now,
+    )?;
+    record_change(
+        conn,
+        ChangeEntity::Person,
+        person.0,
+        ChangeOp::Update,
+        scope,
+        now,
+    )?;
     ops::mark_dirty(conn, person)?;
     ops::schedule_index(conn, now, 5_000)?;
     Ok(())

@@ -39,7 +39,7 @@ use std::sync::Arc;
 use image::RgbImage;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use gallery_db::changelog::record_change;
+use gallery_db::changelog::{media_scope, record_change};
 use gallery_db::jobs::{JobContext, JobError};
 use gallery_types::{
     ChangeEntity, ChangeOp, FaceBox, FaceId, FaceLandmarks, FaceSource, FaceState, MediaId,
@@ -507,7 +507,14 @@ pub fn apply(
         .filter(|r| r.unreviewed() && !used_rows.contains(&r.id))
     {
         tx.execute("DELETE FROM faces WHERE id = ?1", [r.id])?;
-        record_change(tx, ChangeEntity::Face, r.id.0, ChangeOp::Delete, now)?;
+        record_change(
+            tx,
+            ChangeEntity::Face,
+            r.id.0,
+            ChangeOp::Delete,
+            media_scope(tx, media.0)?,
+            now,
+        )?;
         applied.deleted += 1;
     }
     free.retain(|i| !used_dets.contains(i));
@@ -568,11 +575,25 @@ pub fn apply(
         )?;
         let id = FaceId(tx.last_insert_rowid());
         write_embedding(tx, id, recognizer, &d.embedding, now)?;
-        record_change(tx, ChangeEntity::Face, id.0, ChangeOp::Insert, now)?;
+        record_change(
+            tx,
+            ChangeEntity::Face,
+            id.0,
+            ChangeOp::Insert,
+            media_scope(tx, media.0)?,
+            now,
+        )?;
         applied.inserted += 1;
     }
     for id in changed {
-        record_change(tx, ChangeEntity::Face, id, ChangeOp::Update, now)?;
+        record_change(
+            tx,
+            ChangeEntity::Face,
+            id,
+            ChangeOp::Update,
+            media_scope(tx, media.0)?,
+            now,
+        )?;
     }
     let stored = tx.query_row(
         "SELECT count(*) FROM faces WHERE media_id = ?1 AND source = 'detector'",
@@ -583,7 +604,14 @@ pub fn apply(
         tx, media, detector, recognizer, rendition, stored, None, now,
     )?;
     if applied != Applied::default() {
-        record_change(tx, ChangeEntity::Media, media.0, ChangeOp::Update, now)?;
+        record_change(
+            tx,
+            ChangeEntity::Media,
+            media.0,
+            ChangeOp::Update,
+            media_scope(tx, media.0)?,
+            now,
+        )?;
         crate::ops::schedule_index(tx, now, INDEX_AFTER_SCAN_MS)?;
     }
     Ok(applied)
@@ -600,10 +628,24 @@ fn drop_unreviewed(tx: &Transaction<'_>, media: MediaId, now: Timestamp) -> crat
         .collect::<rusqlite::Result<_>>()?;
     for id in &ids {
         tx.execute("DELETE FROM faces WHERE id = ?1", [id])?;
-        record_change(tx, ChangeEntity::Face, *id, ChangeOp::Delete, now)?;
+        record_change(
+            tx,
+            ChangeEntity::Face,
+            *id,
+            ChangeOp::Delete,
+            media_scope(tx, media.0)?,
+            now,
+        )?;
     }
     if !ids.is_empty() {
-        record_change(tx, ChangeEntity::Media, media.0, ChangeOp::Update, now)?;
+        record_change(
+            tx,
+            ChangeEntity::Media,
+            media.0,
+            ChangeOp::Update,
+            media_scope(tx, media.0)?,
+            now,
+        )?;
         crate::ops::schedule_index(tx, now, INDEX_AFTER_SCAN_MS)?;
     }
     Ok(())

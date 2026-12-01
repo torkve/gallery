@@ -512,7 +512,14 @@ pub fn store_sha256(
         params![id, d.sha256, &d.md5[..]],
     )?;
     if n > 0 {
-        gallery_db::changelog::record_change(tx, ChangeEntity::Media, id.0, ChangeOp::Update, now)?;
+        gallery_db::changelog::record_change(
+            tx,
+            ChangeEntity::Media,
+            id.0,
+            ChangeOp::Update,
+            gallery_db::changelog::media_scope(tx, id.0)?,
+            now,
+        )?;
     }
     Ok(())
 }

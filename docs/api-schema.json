@@ -220,7 +220,7 @@
             "boolean",
             "null"
           ],
-          "description": "Hidden state."
+          "description": "Hidden state. Only on items the device created; `false` (unhide) applies only\nwhen the device's user is an administrator, otherwise it is ignored and the\noutcome follows the item's other fields."
         },
         "albums": {
           "type": [
@@ -754,7 +754,7 @@
               "type": "null"
             }
           ],
-          "description": "`true` includes hidden items, `only` lists only hidden items; default\n(`false`) excludes them."
+          "description": "`true` includes hidden items, `only` lists only hidden items; default\n(`false`) excludes them. `true` and `only` are for administrators: anybody\nelse gets `403 forbidden` (`details.field = \"hidden\"`)."
         },
         "roll": {
           "type": [
@@ -946,7 +946,7 @@
             "op",
             "args"
           ],
-          "description": "Set hidden."
+          "description": "Set hidden. Administrators only: `403 forbidden` (`details.field = \"op\"`) for\nanybody else, before anything is read."
         },
         {
           "type": "object",
@@ -3826,7 +3826,7 @@
               "type": "null"
             }
           ],
-          "description": "`true` includes hidden items, `only` lists only hidden items; default\n(`false`) excludes them."
+          "description": "`true` includes hidden items, `only` lists only hidden items; default\n(`false`) excludes them. `true` and `only` are for administrators: anybody\nelse gets `403 forbidden` (`details.field = \"hidden\"`)."
         },
         "roll": {
           "type": [
@@ -3991,7 +3991,7 @@
           ],
           "format": "int64",
           "minimum": 1,
-          "description": "The `places` row of this locality when media are (or were) attached to it."
+          "description": "The `places` row of this locality when `GET /places` lists it (visible media are\nattached to it)."
         }
       },
       "required": [
@@ -4038,15 +4038,15 @@
         {
           "type": "string",
           "const": "true",
-          "description": "Include hidden items."
+          "description": "Include hidden items (administrators only)."
         },
         {
           "type": "string",
           "const": "only",
-          "description": "Only hidden items."
+          "description": "Only hidden items (administrators only)."
         }
       ],
-      "description": "Visibility of hidden items in `/media` listings (`hidden=`)."
+      "description": "Visibility of hidden items in `/media` listings (`hidden=`). Hidden items exist\nonly for administrators: `true` and `only` are `403 forbidden` for anybody else."
     },
     "ImportReportResponse": {
       "type": "object",
@@ -4615,7 +4615,7 @@
               "type": "null"
             }
           ],
-          "description": "`true` includes hidden items, `only` lists only hidden items; default\n(`false`) excludes them."
+          "description": "`true` includes hidden items, `only` lists only hidden items; default\n(`false`) excludes them. `true` and `only` are for administrators: anybody\nelse gets `403 forbidden` (`details.field = \"hidden\"`)."
         },
         "roll": {
           "type": [
@@ -5341,7 +5341,7 @@
               "type": "null"
             }
           ],
-          "description": "`true` includes hidden items, `only` lists only hidden items; default\n(`false`) excludes them."
+          "description": "`true` includes hidden items, `only` lists only hidden items; default\n(`false`) excludes them. `true` and `only` are for administrators: anybody\nelse gets `403 forbidden` (`details.field = \"hidden\"`)."
         },
         "roll": {
           "type": [
@@ -8456,7 +8456,7 @@
             "boolean",
             "null"
           ],
-          "description": "Hidden."
+          "description": "Hidden. Administrators only: the request is `403 forbidden`\n(`details.field = \"hidden\"`) for anybody else, whatever else it changes."
         },
         "taken_at": {
           "anyOf": [

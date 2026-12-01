@@ -3,6 +3,7 @@
 
 import { h } from '../../core/dom.js';
 import { t } from '../../core/i18n.js';
+import { hasRole } from '../../core/session.js';
 import { libraryView, querySelect, setParam } from './common.js';
 import './strings.js';
 
@@ -74,7 +75,8 @@ export default async function TimelineView(ctx) {
         on: { change: (e) => setParam(ctx, 'flagged', e.currentTarget.checked ? 'true' : '') },
       }),
       h('span', null, t('library.flaggedOnly'))),
-    h('a', { href: '/hidden', class: 'button library-hidden-link' }, t('library.hidden.link')),
+    // Hidden items exist only for administrators.
+    hasRole('admin') ? h('a', { href: '/hidden', class: 'button library-hidden-link' }, t('library.hidden.link')) : null,
   ];
   return libraryView(ctx, {
     title: t('nav.timeline'),

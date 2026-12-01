@@ -369,7 +369,10 @@ Response `200`, one result per item, same order:
   `media_id`). Do not transfer the bytes. `media_id` is given to browser sessions and
   `library` devices; any other device gets it only for an item its own upload
   created — for content uploaded by anyone else the answer is exactly
-  `{"sha256", "size", "status": "known", "ignored": false}`. A phone that needs the
+  `{"sha256", "size", "status": "known", "ignored": false}`. Hidden items exist only
+  for administrators: for a hidden item, a caller whose user is not an administrator
+  (browser session or device, whatever its scopes) is answered the same way, unless
+  its own upload created the item. A phone that needs the
   asset linked to itself (so that later sync deltas apply to it) calls
   `POST /uploads` with its `client_meta`: the server answers `200 known`, records
   the link without a transfer and applies the request's `client_meta` to the item as
@@ -425,14 +428,16 @@ Responses:
   mapping and `burst_picked: true` flags the picked frame; only on an item this
   device created do `hidden: true` hide it and `burst_id` set its burst group. A link
   never lowers a rating, clears a flag or unhides here — later `/sync/assets` deltas
-  do. The same applies when a finished upload is answered `duplicate`.
+  do (unhiding: only on a device of an administrator). The same applies when a finished upload is answered `duplicate`.
 
   **`media_id` of a `known` answer to a device** without the `library` scope is the
   media id only when this device created the item. Otherwise it is an opaque
   **per-link handle**: a negative integer (never a valid media id), stable for the
   link, derived from the device and the link's `local_id` (or the request's SHA-256
   when it has none) — it discloses nothing about the item. Clients store it, never
-  use it as a media id.
+  use it as a media id. The same handle replaces the id of a **hidden** item for any
+  caller whose user is not an administrator, unless its own upload created the item;
+  a browser session gets a handle derived from its user instead of a device.
 
 Errors: `409 content_ignored` (a user removed this content; do not upload it),
 `413 upload_size_exceeded` (size above `uploads.max_file_mb`),
@@ -519,7 +524,9 @@ the file to an existing item, §6.6) in one transaction. Response `200`:
 `state` is `imported` (new media or new file) or `duplicate` (identical content was
 already present; the asset link is recorded). For `duplicate` answered to a device
 without the `library` scope that did not create the item, `media_id` is the opaque
-per-link handle of §6.2 (key: the upload's `local_id`, else `upload:<id>`). Repeating
+per-link handle of §6.2 (key: the upload's `local_id`, else `upload:<id>`); so it is
+when the item is hidden and the uploading user (by their role at `finish`) is not an
+administrator, unless the uploading device created the item. Repeating
 `finish` returns the same body, so clients retry it freely after a network error. It may take several seconds;
 use a timeout of at least 120 s.
 
@@ -695,7 +702,10 @@ Per item, in this order:
    - `favorite`: `true` raises the favourite mapping (rating 5, or the flag); `false`
      undoes it only if this link raised it (a rating 5 set in the web UI or by another
      device stays).
-   - `hidden` sets the hidden state.
+   - `hidden: true` hides the item. `hidden: false` unhides it only when the device's
+     user is an administrator (hidden items exist only for administrators); from
+     anybody else's device it is ignored, and the item's outcome follows its other
+     fields (`unchanged` when there are none).
    - `edited: false` means the phone reverted the edit: the server renders the
      original again (the `edited` file is kept); `edited: true` shows the newest
      `edited` file again. A new or changed edit is an upload with

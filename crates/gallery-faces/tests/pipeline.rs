@@ -82,8 +82,14 @@ async fn rescan_keeps_user_decisions_and_drops_stale_detections() {
     let (red, blue, green) = (at(100.0 / 800.0), at(300.0 / 800.0), at(500.0 / 800.0));
     let p = env.person("Ann").await;
     let faces = env.faces();
-    faces.assign(red, p, NOW).await.unwrap(); // confirmed
-    faces.reject(green, NOW).await.unwrap(); // "not a face"
+    faces
+        .assign(red, p, gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap(); // confirmed
+    faces
+        .reject(green, gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap(); // "not a face"
     // The picture changes (new development): blue gone, a yellow face appears; the
     // detector model changes so the item is scanned again.
     env.pixels.images.lock().unwrap().insert(
@@ -126,7 +132,10 @@ async fn an_undecodable_new_rendition_drops_stale_detections() {
     let f = env.faces_of(m).await;
     assert_eq!(f.len(), 2);
     let p = env.person("Ann").await;
-    env.faces().assign(f[0].id, p, NOW).await.unwrap();
+    env.faces()
+        .assign(f[0].id, p, gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap();
     // A new rendition (another developer) that cannot be decoded.
     env.pixels.images.lock().unwrap().remove(&m);
     env.db
@@ -363,7 +372,11 @@ async fn manual_boxes_are_embedded_by_the_next_scan() {
         w: 0.1,
         h: 0.15,
     };
-    let f = env.faces().create_manual(m, b, Some(p), NOW).await.unwrap();
+    let f = env
+        .faces()
+        .create_manual(m, b, Some(p), gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap();
     assert_eq!(f.state, gallery_types::FaceState::Manual);
     let (prio, state): (i32, String) = env
         .query(move |c| {
@@ -468,7 +481,11 @@ async fn a_seed_embedded_later_reaches_faces_indexed_earlier() {
         .unwrap();
     env.scan(late).await;
     env.index().await;
-    let f = env.faces().face(unknown).await.unwrap();
+    let f = env
+        .faces()
+        .face(unknown, gallery_types::Visibility::All)
+        .await
+        .unwrap();
     assert_eq!(
         (f.state, f.person_id),
         (gallery_types::FaceState::Suggested, Some(p))
@@ -552,7 +569,10 @@ async fn a_new_rendition_replaces_kept_embeddings_and_reindexes() {
     env.index().await;
     let f = env.faces_of(m).await;
     let p = env.person("Ann").await;
-    env.faces().assign(f[0].id, p, NOW).await.unwrap();
+    env.faces()
+        .assign(f[0].id, p, gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap();
     env.index().await;
     let vec_of = |id: gallery_types::FaceId| {
         env.query(move |c| {
@@ -631,7 +651,10 @@ async fn a_face_confirmed_during_a_rescan_forces_another_scan() {
     let img = env.pixels.images.lock().unwrap().get(&m).cloned().unwrap();
     let a = analyze(env.engine.as_ref(), &img, &needs, &env.settings).unwrap();
     let p = env.person("Ann").await;
-    env.faces().assign(face, p, NOW).await.unwrap();
+    env.faces()
+        .assign(face, p, gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap();
     let r = env
         .db
         .write(move |tx| {

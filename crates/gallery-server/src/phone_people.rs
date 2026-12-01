@@ -402,6 +402,7 @@ fn forget_rows(
             gallery_types::ChangeEntity::Person,
             p,
             gallery_types::ChangeOp::Update,
+            gallery_db::changelog::ChangeScope::Public,
             now,
         )?;
     }
@@ -1085,7 +1086,13 @@ pub fn seed_albums_in(
             if rejected {
                 continue;
             }
-            gallery_faces::ops::assign_face(conn, *face, person, now)?;
+            gallery_faces::ops::assign_face(
+                conn,
+                *face,
+                person,
+                gallery_types::Visibility::All,
+                now,
+            )?;
             confirmed += 1;
         }
     }

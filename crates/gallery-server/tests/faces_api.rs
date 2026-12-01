@@ -842,7 +842,8 @@ async fn faces_of_hidden_media_leave_the_people_views() {
     let person = format!("/api/v1/people/{p}");
     let person_faces = format!("{person}/faces");
     let media = format!("/api/v1/media/{m}");
-    let hide = |hidden: bool| t.call("editor", "PATCH", &media, Some(json!({ "hidden": hidden })));
+    // Only administrators hide and unhide.
+    let hide = |hidden: bool| t.call("admin", "PATCH", &media, Some(json!({ "hidden": hidden })));
     let shown = || async {
         let s = ok(&t.call("viewer", "GET", &person, None).await);
         let faces = ok(&t.call("viewer", "GET", &person_faces, None).await);
@@ -855,8 +856,9 @@ async fn faces_of_hidden_media_leave_the_people_views() {
     assert_eq!(shown().await, (json!(1), json!(f), 1));
     ok(&hide(true).await);
     assert_eq!(shown().await, (json!(0), Value::Null, 0));
-    // The hidden photo itself still carries the confirmed face.
-    let d = ok(&t.call("viewer", "GET", &media, None).await);
+    // The hidden photo itself still carries the confirmed face (for an admin; to
+    // anybody else it does not exist).
+    let d = ok(&t.call("admin", "GET", &media, None).await);
     assert_eq!(d["faces"][0]["id"], f);
     assert_eq!(d["faces"][0]["person_id"], p);
     ok(&hide(false).await);

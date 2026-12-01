@@ -12,7 +12,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use gallery_types::api::sync::AlbumMapping;
 use gallery_types::tags::name_key;
-use gallery_types::{DeviceId, EventId, MediaId, TagId, Timestamp};
+use gallery_types::{DeviceId, EventId, MediaId, TagId, Timestamp, Visibility};
 
 use crate::error::{Error, Result};
 use crate::ingest::ClientMapping;
@@ -161,7 +161,7 @@ fn resolve_event(
         rename_album(conn, device, a, old, now)?;
         return Ok(Some(*e));
     }
-    let event = match events::create(conn, Some(&a.name), None, &[], now) {
+    let event = match events::create(conn, Some(&a.name), None, &[], Visibility::All, now) {
         Ok(e) => e,
         Err(Error::Invalid { message, .. }) => {
             tracing::warn!(album = %a.name, reason = %message, "album cannot become an event; skipped");
@@ -215,7 +215,7 @@ pub(crate) fn attach_claimed(
     if has_tag(conn, media, tag)? {
         return Ok(false);
     }
-    tags::set_attached(conn, &[tag], &[media], true, now)?;
+    tags::set_attached(conn, &[tag], &[media], true, Visibility::All, now)?;
     conn.execute(
         "INSERT OR IGNORE INTO sync_tag_claims (media_id, tag_id, created_at) VALUES (?1, ?2, ?3)",
         params![media, tag, now],
@@ -255,7 +255,7 @@ pub fn release_claim(
     if wanted {
         return Ok(false);
     }
-    let (changed, _) = tags::set_attached(conn, &[tag], &[media], false, now)?;
+    let (changed, _) = tags::set_attached(conn, &[tag], &[media], false, Visibility::All, now)?;
     Ok(!changed.is_empty())
 }
 
@@ -374,7 +374,7 @@ fn place_in_album_event(
             _ => false,
         };
         if placed.is_some() && current == placed && !still_claimed {
-            events::move_media(conn, &[media], None, now)?;
+            events::move_media(conn, &[media], None, Visibility::All, now)?;
             events::assign_auto_event(conn, media, rules, now)?;
             set_placed(conn, device, local_id, None, now)?;
             return Ok(true);
@@ -406,7 +406,7 @@ fn place_in_album_event(
         }
         return Ok(false);
     }
-    events::move_media(conn, &[media], Some(target), now)?;
+    events::move_media(conn, &[media], Some(target), Visibility::All, now)?;
     set_placed(conn, device, local_id, Some(target), now)?;
     Ok(true)
 }

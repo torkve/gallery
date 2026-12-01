@@ -164,8 +164,24 @@ fn merging_into_the_parent_keeps_a_same_named_child() {
     let (trips, italy) = (lineage[0], lineage[1]);
     let m = photo(&conn, root, "a.jpg", None);
     let n = photo(&conn, root, "b.jpg", None);
-    tags::set_attached(&conn, &[inner], &[m], true, NOW).unwrap();
-    tags::set_attached(&conn, &[italy], &[n], true, NOW).unwrap();
+    tags::set_attached(
+        &conn,
+        &[inner],
+        &[m],
+        true,
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .unwrap();
+    tags::set_attached(
+        &conn,
+        &[italy],
+        &[n],
+        true,
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .unwrap();
     tags::merge(&conn, &[italy], trips, NOW).unwrap();
     let tree = TagTree::load(&conn).unwrap();
     assert!(tree.get(italy).is_none());
@@ -199,25 +215,40 @@ fn tag_counts_attach_detach_delete_and_merge() {
     t.trashed_at = Some(NOW);
     let m3 = t.insert(&conn, NOW).unwrap();
 
-    let (changed, missing) =
-        tags::attach_one(&conn, ab, &[m1, m2, m3, MediaId(99)], true, NOW).unwrap();
+    let (changed, missing) = tags::attach_one(
+        &conn,
+        ab,
+        &[m1, m2, m3, MediaId(99)],
+        true,
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .unwrap();
     assert_eq!((changed, missing), (vec![m1, m2, m3], vec![MediaId(99)]));
-    tags::attach_one(&conn, a, &[m1], true, NOW).unwrap();
+    tags::attach_one(&conn, a, &[m1], true, gallery_types::Visibility::All, NOW).unwrap();
     let info = tags::get(&conn, a).unwrap();
     assert_eq!(
         (info.media_count, info.total_count),
         (1, 2),
         "trashed excluded, m1 once"
     );
-    let (changed, _) = tags::attach_one(&conn, ab, &[m2], false, NOW).unwrap();
+    let (changed, _) =
+        tags::attach_one(&conn, ab, &[m2], false, gallery_types::Visibility::All, NOW).unwrap();
     assert_eq!(changed, vec![m2]);
     assert!(matches!(
-        tags::attach_one(&conn, TagId(99), &[m1], true, NOW),
+        tags::attach_one(
+            &conn,
+            TagId(99),
+            &[m1],
+            true,
+            gallery_types::Visibility::All,
+            NOW
+        ),
         Err(Error::NotFound(_))
     ));
 
     // Merge A into C: A/B lands next to C/b (same key) and merges into it.
-    tags::attach_one(&conn, cbx, &[m2], true, NOW).unwrap();
+    tags::attach_one(&conn, cbx, &[m2], true, gallery_types::Visibility::All, NOW).unwrap();
     let merged = tags::merge(&conn, &[a], c, NOW).unwrap();
     assert_eq!(merged.id, c);
     let tree = TagTree::load(&conn).unwrap();
@@ -250,10 +281,42 @@ fn event_list_order() {
     let (conn, root) = conn();
     let a = photo(&conn, root, "a.jpg", Some("2024-05-17T10:00:00"));
     let b = photo(&conn, root, "b.jpg", Some("2023-01-01T00:00:00"));
-    let e_new = events::create(&conn, Some("new"), None, &[a], NOW).unwrap();
-    let e_old = events::create(&conn, Some("old"), None, &[b], NOW).unwrap();
-    let u1 = events::create(&conn, Some("u1"), None, &[], NOW).unwrap();
-    let u2 = events::create(&conn, Some("u2"), None, &[], NOW).unwrap();
+    let e_new = events::create(
+        &conn,
+        Some("new"),
+        None,
+        &[a],
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .unwrap();
+    let e_old = events::create(
+        &conn,
+        Some("old"),
+        None,
+        &[b],
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .unwrap();
+    let u1 = events::create(
+        &conn,
+        Some("u1"),
+        None,
+        &[],
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .unwrap();
+    let u2 = events::create(
+        &conn,
+        Some("u2"),
+        None,
+        &[],
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .unwrap();
     let all = |order| -> Vec<EventId> {
         events::list(&conn, None, order, 10, None)
             .unwrap()
@@ -314,9 +377,33 @@ fn event_operations() {
     let c = photo(&conn, root, "c.jpg", Some("2023-01-01T00:00:00"));
     let d = photo(&conn, root, "d.jpg", None);
 
-    let e1 = events::create(&conn, Some(" Белые ночи "), None, &[a, b], NOW).unwrap();
-    let e2 = events::create(&conn, None, Some("c"), &[c], NOW).unwrap();
-    let empty = events::create(&conn, Some("Пусто"), None, &[], NOW).unwrap();
+    let e1 = events::create(
+        &conn,
+        Some(" Белые ночи "),
+        None,
+        &[a, b],
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .unwrap();
+    let e2 = events::create(
+        &conn,
+        None,
+        Some("c"),
+        &[c],
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .unwrap();
+    let empty = events::create(
+        &conn,
+        Some("Пусто"),
+        None,
+        &[],
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .unwrap();
     let info = events::get(&conn, e1).unwrap();
     assert_eq!(info.name.as_deref(), Some("Белые ночи"));
     assert_eq!(info.media_count, 2);
@@ -343,24 +430,32 @@ fn event_operations() {
 
     // Moving the only member out deletes the event.
     let seq = last_seq(&conn);
-    events::move_media(&conn, &[c], Some(e1), NOW).unwrap();
+    events::move_media(&conn, &[c], Some(e1), gallery_types::Visibility::All, NOW).unwrap();
     assert!(matches!(events::get(&conn, e2), Err(Error::NotFound(_))));
     assert!(changes_after(&conn, seq).contains(&("event".into(), e2.0, "delete".into())));
 
-    events::set_primary(&conn, e1, b, NOW).unwrap();
+    events::set_primary(&conn, e1, b, gallery_types::Visibility::All, NOW).unwrap();
     assert!(matches!(
-        events::set_primary(&conn, e1, d, NOW),
+        events::set_primary(&conn, e1, d, gallery_types::Visibility::All, NOW),
         Err(Error::Invalid {
             field: "media_id",
             ..
         })
     ));
     // Splitting the primary out clears it.
-    let e3 = events::split(&conn, e1, &[b], Some("Вечер"), NOW).unwrap();
+    let e3 = events::split(
+        &conn,
+        e1,
+        &[b],
+        Some("Вечер"),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .unwrap();
     assert_eq!(events::get(&conn, e3).unwrap().media_count, 1);
     assert_eq!(events::get(&conn, e1).unwrap().primary_media_id, Some(c));
     assert!(matches!(
-        events::split(&conn, e1, &[d], None, NOW),
+        events::split(&conn, e1, &[d], None, gallery_types::Visibility::All, NOW),
         Err(Error::Invalid { field: "media", .. })
     ));
 
@@ -392,7 +487,7 @@ fn event_operations() {
     ));
 
     // Trashed members do not count but keep the event alive.
-    media::trash(&conn, &[a], NOW).unwrap();
+    media::trash(&conn, &[a], gallery_types::Visibility::All, NOW).unwrap();
     assert_eq!(events::get(&conn, e1).unwrap().media_count, 2);
 
     events::delete(&conn, e1, NOW).unwrap();
@@ -426,7 +521,15 @@ fn automatic_events_join_any_auto_event_of_the_day() {
     );
     // A manual event of the same day is not joined.
     let manual_day = photo(&conn, root, "5.jpg", Some("2024-06-01T12:00:00"));
-    let manual = events::create(&conn, Some("m"), None, &[manual_day], NOW).unwrap();
+    let manual = events::create(
+        &conn,
+        Some("m"),
+        None,
+        &[manual_day],
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .unwrap();
     let same_day = photo(&conn, root, "6.jpg", Some("2024-06-01T13:00:00"));
     let auto = events::assign_auto_event(&conn, same_day, &rules, NOW)
         .unwrap()
@@ -578,7 +681,15 @@ fn apply_tag_op(conn: &Connection, media: &[MediaId], op: &TagOp) {
         },
         TagOp::Delete(t) => pick(*t).map_or(Ok(()), |t| tags::delete(&tx, t, NOW)),
         TagOp::Attach(t, m) => match pick(*t) {
-            Some(t) => tags::attach_one(&tx, t, &[media[*m]], true, NOW).map(|_| ()),
+            Some(t) => tags::attach_one(
+                &tx,
+                t,
+                &[media[*m]],
+                true,
+                gallery_types::Visibility::All,
+                NOW,
+            )
+            .map(|_| ()),
             None => Ok(()),
         },
     };
@@ -687,7 +798,15 @@ fn apply_event_op(conn: &Connection, op: &EventOp, created_empty: &mut BTreeSet<
     let rules = EventRules::default();
     let tx = conn.unchecked_transaction().unwrap();
     let result: Result<(), Error> = match op {
-        EventOp::Create(s) => events::create(&tx, None, None, &pick(s), NOW).map(|id| {
+        EventOp::Create(s) => events::create(
+            &tx,
+            None,
+            None,
+            &pick(s),
+            gallery_types::Visibility::All,
+            NOW,
+        )
+        .map(|id| {
             // Classify by the media the selection resolves to, not by the raw indices:
             // once every item has been removed, a non-empty selection picks nothing and
             // `create` legitimately makes an empty event.
@@ -695,7 +814,14 @@ fn apply_event_op(conn: &Connection, op: &EventOp, created_empty: &mut BTreeSet<
                 created_empty.insert(id);
             }
         }),
-        EventOp::Move(s, e) => events::move_media(&tx, &pick(s), e.and_then(ev), NOW).map(|_| ()),
+        EventOp::Move(s, e) => events::move_media(
+            &tx,
+            &pick(s),
+            e.and_then(ev),
+            gallery_types::Visibility::All,
+            NOW,
+        )
+        .map(|_| ()),
         EventOp::Merge(s, into) => match ev(*into) {
             Some(into) => {
                 let list: Vec<EventId> = s.iter().filter_map(|i| ev(*i)).collect();
@@ -704,11 +830,14 @@ fn apply_event_op(conn: &Connection, op: &EventOp, created_empty: &mut BTreeSet<
             None => Ok(()),
         },
         EventOp::Split(e, s) => match ev(*e) {
-            Some(e) => events::split(&tx, e, &pick(s), None, NOW).map(|_| ()),
+            Some(e) => events::split(&tx, e, &pick(s), None, gallery_types::Visibility::All, NOW)
+                .map(|_| ()),
             None => Ok(()),
         },
         EventOp::Primary(e, mi) => match (ev(*e), m(*mi)) {
-            (Some(e), Some(mi)) => events::set_primary(&tx, e, mi, NOW),
+            (Some(e), Some(mi)) => {
+                events::set_primary(&tx, e, mi, gallery_types::Visibility::All, NOW)
+            }
             _ => Ok(()),
         },
         EventOp::Delete(e) => ev(*e).map_or(Ok(()), |e| events::delete(&tx, e, NOW)),
@@ -717,7 +846,8 @@ fn apply_event_op(conn: &Connection, op: &EventOp, created_empty: &mut BTreeSet<
             None => Ok(()),
         },
         EventOp::Remove(mi) => match m(*mi) {
-            Some(mi) => media::delete_rows(&tx, &[mi], false, NOW).map(|_| ()),
+            Some(mi) => media::delete_rows(&tx, &[mi], false, gallery_types::Visibility::All, NOW)
+                .map(|_| ()),
             None => Ok(()),
         },
     };

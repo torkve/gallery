@@ -1,7 +1,6 @@
 //! Media detail and mutations. Every mutation runs inside the caller's write
 //! transaction and appends `change_log` rows for what it changed.
 
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use jiff::tz::TimeZone;
@@ -15,8 +14,10 @@ use gallery_types::api::media::{
 use gallery_types::{
     Adjustments, ChangeEntity, ChangeOp, Edits, EventId, FaceBox, FileRole, GeoPoint, Md5Digest,
     MediaFileId, MediaFormat, MediaId, MediaKind, Orientation, PlaceId, Rating, RawDeveloper,
-    RootId, Sha256Digest, TakenAt, Timestamp,
+    RootId, Sha256Digest, TakenAt, Timestamp, Visibility,
 };
+
+use gallery_db::changelog::ChangeScope;
 
 use crate::error::{Error, Result};
 use crate::events;
@@ -146,6 +147,17 @@ fn detail_row(r: &Row<'_>) -> rusqlite::Result<DetailRow> {
 
 fn file_name_of(rel: &str) -> String {
     rel.rsplit('/').next().unwrap_or(rel).to_owned()
+}
+
+/// `NotFound("media")` unless item `id` exists and `vis` may see it: to a caller that
+/// does not see hidden items, a hidden item is answered exactly like an absent one.
+/// Every by-id operation of a caller calls this first, in its own transaction.
+pub fn require_visible(conn: &Connection, id: MediaId, vis: Visibility) -> Result<()> {
+    if crate::query::media_exists(conn, id, vis)? {
+        Ok(())
+    } else {
+        Err(Error::NotFound("media"))
+    }
 }
 
 /// `GET /media/{id}`.
@@ -451,10 +463,9 @@ pub fn attached_file(
     conn: &Connection,
     id: MediaId,
     fid: MediaFileId,
+    vis: Visibility,
 ) -> Result<(FileRole, StoredFile)> {
-    if !crate::query::media_exists(conn, id)? {
-        return Err(Error::NotFound("media"));
-    }
+    require_visible(conn, id, vis)?;
     file_row(conn, id, fid)?.ok_or(Error::NotFound("file"))
 }
 
@@ -474,10 +485,10 @@ pub fn live_movie(conn: &Connection, id: MediaId) -> Result<Option<(MediaFileId,
     }
 }
 
+/// Records updates of `ids` (each restricted to administrators while hidden).
 fn record(conn: &Connection, ids: &[MediaId], now: Timestamp) -> Result<()> {
-    gallery_db::changelog::record_changes(
+    gallery_db::changelog::record_media_changes(
         conn,
-        ChangeEntity::Media,
         ids.iter().map(|m| m.0),
         ChangeOp::Update,
         now,
@@ -613,6 +624,7 @@ pub fn update(
     id: MediaId,
     r: &UpdateMediaRequest,
     tz: &TimeZone,
+    vis: Visibility,
     now: Timestamp,
 ) -> Result<()> {
     if r.developer.is_some() && r.current_file.is_some() {
@@ -621,9 +633,8 @@ pub fn update(
             "give either `developer` or `current_file`, not both",
         ));
     }
-    if !crate::query::media_exists(conn, id)? {
-        return Err(Error::NotFound("media"));
-    }
+    require_visible(conn, id, vis)?;
+    let was_hidden = gallery_db::changelog::media_hidden(conn, id.0)?;
     let mut changed = false;
     if let Some(title) = &r.title {
         let t = normalize_title(title.as_deref())?;
@@ -671,7 +682,7 @@ pub fn update(
         changed |= set_current_file(conn, id, file)?;
     }
     if changed {
-        record(conn, &[id], now)?;
+        gallery_db::changelog::record_media_update(conn, id.0, was_hidden, now)?;
     }
     Ok(())
 }
@@ -718,11 +729,13 @@ pub fn put_edits(
     id: MediaId,
     edits: &Edits,
     expected_rev: Option<u32>,
+    vis: Visibility,
     now: Timestamp,
 ) -> Result<EditsResponse> {
     edits
         .validate()
         .map_err(|e| Error::invalid("edits", e.to_string()))?;
+    require_visible(conn, id, vis)?;
     let (_, _, rev) = load_edits(conn, id)?;
     if let Some(expected) = expected_rev
         && expected != rev
@@ -740,7 +753,13 @@ pub fn put_edits(
 }
 
 /// `DELETE /media/{id}/edits`.
-pub fn revert_edits(conn: &Connection, id: MediaId, now: Timestamp) -> Result<EditsResponse> {
+pub fn revert_edits(
+    conn: &Connection,
+    id: MediaId,
+    vis: Visibility,
+    now: Timestamp,
+) -> Result<EditsResponse> {
+    require_visible(conn, id, vis)?;
     let (edits, edits_rev, changed) = store_edits(conn, id, None)?;
     if changed {
         record(conn, &[id], now)?;
@@ -880,11 +899,16 @@ pub fn apply_enhance(
 
 /// Queues one `enhance` job per existing photo (a queued job of the item is reused);
 /// videos and missing ids are skipped.
-fn enqueue_enhance(conn: &Connection, ids: &[MediaId], now: Timestamp) -> Result<BulkOutcome> {
+fn enqueue_enhance(
+    conn: &Connection,
+    ids: &[MediaId],
+    vis: Visibility,
+    now: Timestamp,
+) -> Result<BulkOutcome> {
     use crate::ingest::jobs::{MediaPayload, kinds};
     use gallery_db::jobs::{NewJob, enqueue, priority};
 
-    let (present, mut skipped) = split_existing(conn, ids)?;
+    let (present, mut skipped) = split_existing(conn, ids, vis)?;
     let mut changed = Vec::new();
     for id in present {
         if !is_photo(conn, id)? {
@@ -913,26 +937,28 @@ fn is_photo(conn: &Connection, id: MediaId) -> Result<bool> {
 }
 
 /// Applies a bulk operation to one chunk of ids. Tag and event operations fail as a
-/// whole when a referenced tag/event does not exist.
+/// whole when a referenced tag/event does not exist. Hidden items are skipped like
+/// missing ones unless `vis` sees them.
 pub fn bulk(
     conn: &Connection,
     ids: &[MediaId],
     op: &BulkOp,
     tz: &TimeZone,
+    vis: Visibility,
     now: Timestamp,
 ) -> Result<BulkOutcome> {
     match op {
         BulkOp::AddTags { tags } | BulkOp::RemoveTags { tags } => {
             let attach = matches!(op, BulkOp::AddTags { .. });
-            let (changed, skipped) = tags::set_attached(conn, tags, ids, attach, now)?;
+            let (changed, skipped) = tags::set_attached(conn, tags, ids, attach, vis, now)?;
             return Ok(BulkOutcome { changed, skipped });
         }
         BulkOp::SetEvent { event } => {
-            let (changed, skipped) = events::move_media(conn, ids, *event, now)?;
+            let (changed, skipped) = events::move_media(conn, ids, *event, vis, now)?;
             return Ok(BulkOutcome { changed, skipped });
         }
         // Nothing changes yet: the jobs record their results.
-        BulkOp::Enhance => return enqueue_enhance(conn, ids, now),
+        BulkOp::Enhance => return enqueue_enhance(conn, ids, vis, now),
         _ => {}
     }
     // Values computed once for the whole selection.
@@ -962,7 +988,7 @@ pub fn bulk(
         .validate()
         .map_err(|e| Error::invalid("adjustments", e.to_string()))?;
     }
-    let (present, mut skipped) = split_existing(conn, ids)?;
+    let (present, mut skipped) = split_existing(conn, ids, vis)?;
     let mut changed = Vec::new();
     for id in present {
         let applied: Option<bool> = match op {
@@ -1030,7 +1056,15 @@ pub fn bulk(
             None => skipped.push(id),
         }
     }
-    record(conn, &changed, now)?;
+    match op {
+        // Each changed item went from `!hidden` to `hidden`.
+        BulkOp::SetHidden { hidden } => {
+            for id in &changed {
+                gallery_db::changelog::record_media_update(conn, id.0, !hidden, now)?;
+            }
+        }
+        _ => record(conn, &changed, now)?,
+    }
     skipped.sort_unstable();
     Ok(BulkOutcome { changed, skipped })
 }
@@ -1056,22 +1090,33 @@ pub fn resolve_taken_input(input: &TakenAtInput, tz: &TimeZone) -> Result<TakenA
 }
 
 /// Moves items to the trash (`trashed_at = now`). Already trashed items are unchanged.
-pub fn trash(conn: &Connection, ids: &[MediaId], now: Timestamp) -> Result<BulkOutcome> {
-    set_trashed(conn, ids, Some(now), now)
+pub fn trash(
+    conn: &Connection,
+    ids: &[MediaId],
+    vis: Visibility,
+    now: Timestamp,
+) -> Result<BulkOutcome> {
+    set_trashed(conn, ids, Some(now), vis, now)
 }
 
 /// Restores items from the trash.
-pub fn restore(conn: &Connection, ids: &[MediaId], now: Timestamp) -> Result<BulkOutcome> {
-    set_trashed(conn, ids, None, now)
+pub fn restore(
+    conn: &Connection,
+    ids: &[MediaId],
+    vis: Visibility,
+    now: Timestamp,
+) -> Result<BulkOutcome> {
+    set_trashed(conn, ids, None, vis, now)
 }
 
 fn set_trashed(
     conn: &Connection,
     ids: &[MediaId],
     at: Option<Timestamp>,
+    vis: Visibility,
     now: Timestamp,
 ) -> Result<BulkOutcome> {
-    let (present, skipped) = split_existing(conn, ids)?;
+    let (present, skipped) = split_existing(conn, ids, vis)?;
     let mut changed = Vec::new();
     let mut stmt = conn.prepare_cached(
         "UPDATE media SET trashed_at = ?2 WHERE id = ?1 AND (trashed_at IS NULL) <> (?2 IS NULL)",
@@ -1083,20 +1128,24 @@ fn set_trashed(
     }
     record(conn, &changed, now)?;
     // Event counts and covers change with membership of visible items.
-    let mut evs = BTreeSet::new();
+    let mut evs: std::collections::BTreeMap<EventId, Vec<i64>> = Default::default();
     let mut ev_stmt = conn.prepare_cached("SELECT event_id FROM media WHERE id = ?1")?;
     for id in &changed {
         if let Some(e) = ev_stmt.query_row([id], |r| r.get::<_, Option<EventId>>(0))? {
-            evs.insert(e);
+            evs.entry(e).or_default().push(id.0);
         }
     }
-    gallery_db::changelog::record_changes(
-        conn,
-        ChangeEntity::Event,
-        evs.iter().map(|e| e.0),
-        ChangeOp::Update,
-        now,
-    )?;
+    for (e, members) in evs {
+        let scope = gallery_db::changelog::caused_by_media(conn, &members)?;
+        gallery_db::changelog::record_change(
+            conn,
+            ChangeEntity::Event,
+            e.0,
+            ChangeOp::Update,
+            scope,
+            now,
+        )?;
+    }
     Ok(BulkOutcome { changed, skipped })
 }
 
@@ -1152,17 +1201,26 @@ pub struct RemovalPlan {
 /// Reads what [`delete_rows`] would delete. Callers that dispose of files do so before
 /// deleting the rows, and delete only the items whose files were disposed of, so a
 /// failed move or unlink leaves the item in the library to be retried.
-pub fn removal_plan(conn: &Connection, ids: &[MediaId], only_trashed: bool) -> Result<RemovalPlan> {
+/// Hidden items are skipped like missing ones unless `vis` sees them.
+pub fn removal_plan(
+    conn: &Connection,
+    ids: &[MediaId],
+    only_trashed: bool,
+    vis: Visibility,
+) -> Result<RemovalPlan> {
     let mut plan = RemovalPlan::default();
     let mut master = conn.prepare_cached(
-        "SELECT root_id, rel_path, trashed_at IS NOT NULL FROM media WHERE id = ?1",
+        "SELECT root_id, rel_path, trashed_at IS NOT NULL FROM media WHERE id = ?1 \
+         AND (?2 OR hidden = 0)",
     )?;
     let mut others = conn.prepare_cached(
         "SELECT root_id, rel_path FROM media_files WHERE media_id = ?1 ORDER BY id",
     )?;
     for id in dedup_ids(ids) {
         let row: Option<(RootId, String, bool)> = master
-            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .query_row(params![id, vis.sees_hidden()], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
             .optional()?;
         let Some((root, rel, trashed)) = row else {
             plan.skipped.push(id);
@@ -1196,14 +1254,17 @@ pub fn removal_plan(conn: &Connection, ids: &[MediaId], only_trashed: bool) -> R
 /// recording their hashes in `ignored_hashes` so the content is not re-imported, and
 /// deleting events left empty. File operations are the caller's business after the
 /// transaction commits; the returned locations name every file of the deleted items.
+/// Hidden items are skipped like missing ones unless `vis` sees them.
 pub fn delete_rows(
     conn: &Connection,
     ids: &[MediaId],
     only_trashed: bool,
+    vis: Visibility,
     now: Timestamp,
 ) -> Result<Deleted> {
     let mut out = Deleted::default();
-    let mut events_touched = BTreeSet::new();
+    // Events that lost members, and whether a visible one was among them.
+    let mut events_touched: std::collections::BTreeMap<EventId, bool> = Default::default();
     for id in dedup_ids(ids) {
         type R = (
             RootId,
@@ -1216,8 +1277,8 @@ pub fn delete_rows(
         let row: Option<R> = conn
             .query_row(
                 "SELECT root_id, rel_path, sha256, md5, event_id, trashed_at IS NOT NULL \
-                 FROM media WHERE id = ?1",
-                [id],
+                 FROM media WHERE id = ?1 AND (?2 OR hidden = 0)",
+                params![id, vis.sees_hidden()],
                 |r| {
                     Ok((
                         r.get(0)?,
@@ -1244,6 +1305,8 @@ pub fn delete_rows(
             root: root_path,
             rel_path: rel,
         });
+        // Read before the row goes: the deletion of a hidden item is restricted.
+        let scope = gallery_db::changelog::media_scope(conn, id.0)?;
         let mut stmt = conn.prepare_cached(
             "SELECT root_id, rel_path, sha256, md5 FROM media_files WHERE media_id = ?1 ORDER BY id",
         )?;
@@ -1265,30 +1328,51 @@ pub fn delete_rows(
                 rel_path: frel,
             });
         }
+        // Its faces go with it (ON DELETE CASCADE): their deletion is logged too, as
+        // for an item that becomes hidden, with the item's scope.
+        let faces: Vec<i64> = conn
+            .prepare_cached("SELECT id FROM faces WHERE media_id = ?1 ORDER BY id")?
+            .query_map([id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        gallery_db::changelog::record_changes(
+            conn,
+            ChangeEntity::Face,
+            faces,
+            ChangeOp::Delete,
+            scope,
+            now,
+        )?;
         conn.execute("DELETE FROM media WHERE id = ?1", [id])?;
         gallery_db::changelog::record_change(
             conn,
             ChangeEntity::Media,
             id.0,
             ChangeOp::Delete,
+            scope,
             now,
         )?;
         if let Some(e) = event {
-            events_touched.insert(e);
+            *events_touched.entry(e).or_default() |= scope == ChangeScope::Public;
         }
         out.removed.push(id);
     }
-    let deleted = events::delete_if_empty(conn, events_touched.iter().copied(), now)?;
-    gallery_db::changelog::record_changes(
-        conn,
-        ChangeEntity::Event,
-        events_touched
-            .iter()
-            .filter(|e| !deleted.contains(e))
-            .map(|e| e.0),
-        ChangeOp::Update,
-        now,
-    )?;
+    for (e, public) in events_touched {
+        let scope = if public {
+            ChangeScope::Public
+        } else {
+            ChangeScope::Restricted
+        };
+        if events::delete_if_empty(conn, [e], scope, now)?.is_empty() {
+            gallery_db::changelog::record_change(
+                conn,
+                ChangeEntity::Event,
+                e.0,
+                ChangeOp::Update,
+                scope,
+                now,
+            )?;
+        }
+    }
     Ok(out)
 }
 
@@ -1345,7 +1429,16 @@ pub fn insert_duplicate(
         "INSERT INTO media_tags (media_id, tag_id) SELECT ?2, tag_id FROM media_tags WHERE media_id = ?1",
         params![src, id],
     )?;
-    gallery_db::changelog::record_change(conn, ChangeEntity::Media, id.0, ChangeOp::Insert, now)?;
+    // A copy of a hidden item is hidden too.
+    let scope = gallery_db::changelog::media_scope(conn, id.0)?;
+    gallery_db::changelog::record_change(
+        conn,
+        ChangeEntity::Media,
+        id.0,
+        ChangeOp::Insert,
+        scope,
+        now,
+    )?;
     let event: Option<EventId> =
         conn.query_row("SELECT event_id FROM media WHERE id = ?1", [id], |r| {
             r.get(0)
@@ -1356,6 +1449,7 @@ pub fn insert_duplicate(
             ChangeEntity::Event,
             e.0,
             ChangeOp::Update,
+            scope,
             now,
         )?;
     }

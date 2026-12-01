@@ -167,9 +167,17 @@ async fn cluster_faces_assign_dismiss_and_restore() {
     assert_eq!(a.skipped_rejected, 1);
     assert_eq!(a.assigned, members - 1);
     assert_eq!(a.person.face_count, members - 1);
-    let f = env.faces().face(blues[0]).await.unwrap();
+    let f = env
+        .faces()
+        .face(blues[0], gallery_types::Visibility::All)
+        .await
+        .unwrap();
     assert_eq!((f.state, f.person_id), (FaceState::Detected, None));
-    let f = env.faces().face(blues[1]).await.unwrap();
+    let f = env
+        .faces()
+        .face(blues[1], gallery_types::Visibility::All)
+        .await
+        .unwrap();
     assert_eq!((f.state, f.person_id), (FaceState::Confirmed, Some(ann)));
     assert!(matches!(
         env.faces().assign_cluster(label, PersonId(999), NOW).await,
@@ -257,7 +265,11 @@ async fn references_suggest_never_auto_confirm_and_withdraw() {
     let face = one_face(&env, RED).await;
     env.index().await;
     assert_eq!(
-        env.faces().face(face).await.unwrap().state,
+        env.faces()
+            .face(face, gallery_types::Visibility::All)
+            .await
+            .unwrap()
+            .state,
         FaceState::Detected
     );
 
@@ -265,12 +277,20 @@ async fn references_suggest_never_auto_confirm_and_withdraw() {
     // although the similarity is far above `auto_confirm_threshold`), also on later passes.
     register(&env, ann, 1, "C-1", embedding(&env, RED)).await;
     env.index().await;
-    let f = env.faces().face(face).await.unwrap();
+    let f = env
+        .faces()
+        .face(face, gallery_types::Visibility::All)
+        .await
+        .unwrap();
     assert_eq!((f.state, f.person_id), (FaceState::Suggested, Some(ann)));
     assert!(f.score.unwrap() > 0.95);
     env.index().await;
     assert_eq!(
-        env.faces().face(face).await.unwrap().state,
+        env.faces()
+            .face(face, gallery_types::Visibility::All)
+            .await
+            .unwrap()
+            .state,
         FaceState::Suggested
     );
 
@@ -306,14 +326,22 @@ async fn references_suggest_never_auto_confirm_and_withdraw() {
         .unwrap();
     assert!(removed);
     env.index().await;
-    let f = env.faces().face(face).await.unwrap();
+    let f = env
+        .faces()
+        .face(face, gallery_types::Visibility::All)
+        .await
+        .unwrap();
     assert_eq!((f.state, f.person_id), (FaceState::Detected, None));
 
     // A revoked owner's references are ignored; forgetting the device deletes them.
     register(&env, ann, 1, "C-1", embedding(&env, RED)).await;
     env.index().await;
     assert_eq!(
-        env.faces().face(face).await.unwrap().state,
+        env.faces()
+            .face(face, gallery_types::Visibility::All)
+            .await
+            .unwrap()
+            .state,
         FaceState::Suggested
     );
     env.exec("UPDATE devices SET revoked_at = 5 WHERE id = 1")
@@ -326,7 +354,11 @@ async fn references_suggest_never_auto_confirm_and_withdraw() {
     assert_eq!(n, 1);
     env.index().await;
     assert_eq!(
-        env.faces().face(face).await.unwrap().state,
+        env.faces()
+            .face(face, gallery_types::Visibility::All)
+            .await
+            .unwrap()
+            .state,
         FaceState::Detected
     );
 
@@ -346,7 +378,11 @@ async fn references_suggest_never_auto_confirm_and_withdraw() {
         .unwrap();
     env.index().await;
     assert_eq!(
-        env.faces().face(face).await.unwrap().state,
+        env.faces()
+            .face(face, gallery_types::Visibility::All)
+            .await
+            .unwrap()
+            .state,
         FaceState::Detected
     );
     // Invalid input.
@@ -374,11 +410,25 @@ async fn references_follow_merges_and_moving_contacts() {
     let face = one_face(&env, RED).await;
     register(&env, bob, 1, "C-1", embedding(&env, RED)).await;
     env.index().await;
-    assert_eq!(env.faces().face(face).await.unwrap().person_id, Some(bob));
+    assert_eq!(
+        env.faces()
+            .face(face, gallery_types::Visibility::All)
+            .await
+            .unwrap()
+            .person_id,
+        Some(bob)
+    );
     // The same contact re-registered for another person moves the suggestion.
     register(&env, ann, 1, "C-1", embedding(&env, RED)).await;
     env.index().await;
-    assert_eq!(env.faces().face(face).await.unwrap().person_id, Some(ann));
+    assert_eq!(
+        env.faces()
+            .face(face, gallery_types::Visibility::All)
+            .await
+            .unwrap()
+            .person_id,
+        Some(ann)
+    );
     // Merging moves the reference to the surviving person.
     env.faces()
         .merge_people(
@@ -397,7 +447,11 @@ async fn references_follow_merges_and_moving_contacts() {
         .unwrap();
     assert_eq!(refs.len(), 1);
     env.index().await;
-    let f = env.faces().face(face).await.unwrap();
+    let f = env
+        .faces()
+        .face(face, gallery_types::Visibility::All)
+        .await
+        .unwrap();
     assert_eq!((f.state, f.person_id), (FaceState::Suggested, Some(bob)));
 }
 
@@ -475,6 +529,7 @@ async fn models_loaded_at_run_time_are_used_and_backfill_kept_faces() {
                 h: 0.2,
             },
             None,
+            gallery_types::Visibility::All,
             NOW,
         )
         .await
@@ -546,7 +601,10 @@ async fn apple_people_import_matches_snaps_inserts_and_is_idempotent() {
     env.scan(taken).await;
     let bob = env.person("Bob").await;
     let blue_face = env.faces_of(taken).await[0].id;
-    env.faces().assign(blue_face, bob, NOW).await.unwrap();
+    env.faces()
+        .assign(blue_face, bob, gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap();
     let dup_a = env.person("Twin").await;
     let _dup_b = env.person("Twin").await;
     let face = |asset: &str, cloud: Option<&str>| {
@@ -626,7 +684,11 @@ async fn apple_people_import_matches_snaps_inserts_and_is_idempotent() {
     assert_eq!(inserted.embeddings, 0);
     // Bob's confirmed face stays his.
     assert_eq!(
-        env.faces().face(blue_face).await.unwrap().person_id,
+        env.faces()
+            .face(blue_face, gallery_types::Visibility::All)
+            .await
+            .unwrap()
+            .person_id,
         Some(bob)
     );
     // The apple link names the person.

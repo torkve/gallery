@@ -12,12 +12,14 @@
 //!
 //! Answers to a device without the `library` scope disclose a media id only for items
 //! the device created ([`disclosed_media_id`]); elsewhere they carry an opaque
-//! per-link handle ([`link_handle`]) derived only from what the client sent.
+//! per-link handle ([`link_handle`]) derived only from what the client sent. A browser
+//! session that may not know an item (a hidden one, for a user who is not an
+//! administrator) gets the user's equivalent, [`user_handle`].
 
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
-use gallery_types::{DeviceId, MediaId};
+use gallery_types::{DeviceId, MediaId, UserId};
 
 use crate::error::Result;
 
@@ -89,9 +91,20 @@ pub fn may_propagate_deletion(conn: &Connection, device: DeviceId, media: MediaI
 /// nothing about the server's item, is stable for the link, and is negative, so it
 /// never collides with a real media id (which are positive).
 pub fn link_handle(device: DeviceId, key: &str) -> MediaId {
+    handle(b"gallery-link-handle\0", device.0, key)
+}
+
+/// [`link_handle`] for a browser session of `user` (no device): what an upload answer
+/// carries instead of the id of an item the user may not know (a hidden one, for a user
+/// who is not an administrator).
+pub fn user_handle(user: UserId, key: &str) -> MediaId {
+    handle(b"gallery-user-handle\0", user.0, key)
+}
+
+fn handle(domain: &[u8], owner: i64, key: &str) -> MediaId {
     let mut h = Sha256::new();
-    h.update(b"gallery-link-handle\0");
-    h.update(device.0.to_le_bytes());
+    h.update(domain);
+    h.update(owner.to_le_bytes());
     h.update(key.as_bytes());
     let d = h.finalize();
     let mut b = [0u8; 8];
@@ -128,5 +141,10 @@ mod tests {
         assert_ne!(a, link_handle(DeviceId(2), "L1"));
         assert_ne!(a, link_handle(DeviceId(1), "L2"));
         assert!(a.0 >= -(1i64 << 52));
+        let u = user_handle(UserId(1), "L1");
+        assert!(u.0 < 0 && u.0 >= -(1i64 << 52));
+        assert_eq!(u, user_handle(UserId(1), "L1"));
+        assert_ne!(u, a, "users and devices have separate handles");
+        assert_ne!(u, user_handle(UserId(2), "L1"));
     }
 }

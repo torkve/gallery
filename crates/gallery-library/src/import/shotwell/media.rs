@@ -25,7 +25,7 @@ use super::{ImportError, Progress, faces_by_photo, reader_unmapped};
 
 /// Fields merged three-way on re-runs. Everything else in the fingerprint is written
 /// once, at insert.
-const MERGED: [&str; 13] = [
+const MERGED: [&str; 14] = [
     "loc",
     "taken",
     "location",
@@ -35,6 +35,7 @@ const MERGED: [&str; 13] = [
     "comment",
     "rating",
     "flagged",
+    "hidden",
     "trashed",
     "edits",
     "developer",
@@ -220,6 +221,8 @@ struct Row {
     comment: Option<String>,
     rating: i8,
     flagged: bool,
+    /// Rejected in Shotwell (rating −1) at import time.
+    hidden: bool,
     trashed: bool,
     offline: bool,
     edits: Option<String>,
@@ -248,6 +251,7 @@ impl Row {
             "comment": self.comment,
             "rating": self.rating,
             "flagged": self.flagged,
+            "hidden": self.hidden,
             "trashed": self.trashed,
             "edits": self.edits_value(),
             "developer": self.developer.map(|d| d.as_str()),
@@ -282,7 +286,7 @@ fn read_current(tx: &Connection, id: MediaId) -> rusqlite::Result<Fields> {
     tx.query_row(
         "SELECT root_id, rel_path, taken_utc, taken_local, lat, lon, imported_at, \
                 import_roll_id, event_id, title, comment, rating, flagged, \
-                trashed_at IS NOT NULL, edits_json, developer, current_file_id \
+                trashed_at IS NOT NULL, edits_json, developer, current_file_id, hidden \
          FROM media WHERE id = ?1",
         [id],
         |r| {
@@ -313,6 +317,7 @@ fn read_current(tx: &Connection, id: MediaId) -> rusqlite::Result<Fields> {
                 "edits": edits,
                 "developer": r.get::<_, Option<String>>(15)?,
                 "current": r.get::<_, Option<i64>>(16)?,
+                "hidden": r.get::<_, bool>(17)?,
             });
             Ok(match v {
                 Value::Object(m) => m,
@@ -336,6 +341,7 @@ fn adoption_baseline(new: &Fields) -> Fields {
         ("comment", Value::Null),
         ("rating", json!(0)),
         ("flagged", json!(false)),
+        ("hidden", json!(false)),
         ("trashed", json!(false)),
         ("edits", Value::Null),
         ("developer", Value::Null),
@@ -740,6 +746,9 @@ fn build_row(
         comment,
         rating,
         flagged,
+        // Shotwell's "rejected" (the legacy hidden bit included, through
+        // `effective_rating`) is imported as hidden; only the import does this.
+        hidden: rating == shotwell_import::Rating::REJECTED.get(),
         trashed,
         offline: !p.exists,
         edits: None,
@@ -766,9 +775,9 @@ fn insert_media(
         "INSERT INTO media (kind, root_id, rel_path, file_name, size, md5, format, width, height, \
              orientation, duration_ms, taken_utc, taken_local, file_mtime, imported_at, \
              import_roll_id, event_id, title, comment, rating, flagged, trashed_at, offline, \
-             lat, lon, location_source, shotwell_kind, shotwell_id) \
+             lat, lon, location_source, shotwell_kind, shotwell_id, hidden) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-             ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
+             ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)",
     )?
     .execute(params![
         r.kind,
@@ -799,6 +808,7 @@ fn insert_media(
         src,
         r.kind.as_str(),
         item.id,
+        r.hidden,
     ])?;
     Ok(MediaId(tx.last_insert_rowid()))
 }
@@ -884,7 +894,7 @@ fn apply_fields(
                 bump = true;
             }
             col @ ("imported_at" | "roll" | "event" | "title" | "comment" | "rating"
-            | "flagged") => {
+            | "flagged" | "hidden") => {
                 let column = match col {
                     "roll" => "import_roll_id",
                     "event" => "event_id",
@@ -961,6 +971,9 @@ fn place(
     }
     let tags = attach_tags(s, tx, inputs, m, media_id, last.as_ref())?;
 
+    // Before any merged field is applied: a hide or unhide by this run shows in the
+    // change feed as that transition.
+    let was_hidden = gallery_db::changelog::media_hidden(tx, media_id.0)?;
     let changed = if inserted {
         tx.execute(
             "UPDATE media SET edits_json = ?2, developer = ?3, current_file_id = ?4 WHERE id = ?1",
@@ -973,6 +986,9 @@ fn place(
         merge::store(tx, table, item.id, &item.key, media_id.0, &fp, s.now)?;
         record(tx, ChangeEntity::Media, media_id.0, ChangeOp::Insert, s.now)?;
         stats(s, item.kind).inserted += 1;
+        if row.hidden {
+            s.report.rejected_hidden += 1;
+        }
         if item.kind == MediaKind::Video && !row.offline {
             // Shotwell keeps no display rotation: the video's dimensions, orientation and
             // duration come from the media worker's probe. Photos keep Shotwell's values.
@@ -982,7 +998,10 @@ fn place(
         }
         false
     } else {
-        let last = last.unwrap_or_default();
+        let mut last = last.unwrap_or_default();
+        // Imports before `hidden` became a merged field never wrote it: they left every
+        // row visible, so a missing key means `false`.
+        last.entry("hidden").or_insert(json!(false));
         let mut new = Fields::new();
         let all = row.merged();
         for k in MERGED {
@@ -992,8 +1011,16 @@ fn place(
         }
         let cur = read_current(tx, media_id)?;
         let mut mg = three_way(&new, &last, &cur);
+        hidden_follows_rating(&mut mg, &new, &cur);
         s.kept(table, Some(item.id), &mg.kept);
         let failed = apply_fields(s, tx, media_id, &mg.apply, &new, &row)?;
+        if mg.apply.iter().any(|k| k == "hidden") {
+            if row.hidden {
+                s.report.rejected_hidden += 1;
+            } else {
+                s.report.rejected_unhidden += 1;
+            }
+        }
         for k in &failed {
             if let Some(v) = last.get(k) {
                 mg.fingerprint.insert(k.clone(), v.clone());
@@ -1021,7 +1048,7 @@ fn place(
     };
     if !inserted {
         if changed {
-            record(tx, ChangeEntity::Media, media_id.0, ChangeOp::Update, s.now)?;
+            gallery_db::changelog::record_media_update(tx, media_id.0, was_hidden, s.now)?;
             stats(s, item.kind).updated += 1;
         } else {
             stats(s, item.kind).unchanged += 1;
@@ -1038,6 +1065,28 @@ fn place(
         }
     }
     Ok(Some(media_id))
+}
+
+/// Keeps `hidden` in step with the rating the row ends up with: a Shotwell change of
+/// `hidden` (which follows Shotwell's "rejected") applies only when the final rating —
+/// the new Shotwell rating if that applies too, else the server's — agrees with it.
+/// Otherwise the server's `hidden` is kept and reported like any kept server change;
+/// the fingerprint still records the Shotwell value.
+fn hidden_follows_rating(mg: &mut merge::Merge, new: &Fields, cur: &Fields) {
+    let Some(pos) = mg.apply.iter().position(|k| k == "hidden") else {
+        return;
+    };
+    let rating = if mg.apply.iter().any(|k| k == "rating") {
+        new.get("rating")
+    } else {
+        cur.get("rating")
+    };
+    let rejected = rating.and_then(Value::as_i64) == Some(-1);
+    let hidden = new.get("hidden").and_then(Value::as_bool) == Some(true);
+    if hidden != rejected {
+        let k = mg.apply.remove(pos);
+        mg.kept.push(k);
+    }
 }
 
 /// A Shotwell row with no map row yet: a new media row, an adopted existing one, or

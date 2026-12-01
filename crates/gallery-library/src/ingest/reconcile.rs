@@ -496,6 +496,7 @@ impl Ingest {
                             ChangeEntity::Media,
                             media,
                             ChangeOp::Update,
+                            gallery_db::changelog::media_scope(tx, media)?,
                             t,
                         )?;
                         Ok(())
@@ -597,6 +598,7 @@ impl Ingest {
                                 ChangeEntity::Media,
                                 media,
                                 ChangeOp::Update,
+                                gallery_db::changelog::media_scope(tx, media)?,
                                 now,
                             )?;
                         }

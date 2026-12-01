@@ -182,6 +182,11 @@ function mine(id) {
   return lib?.byId.has(Number(id));
 }
 
+/** Whether item `id` of the generated library is hidden (server: admins only). */
+export function isHidden(id) {
+  return lib?.byId.get(Number(id))?.hidden === true;
+}
+
 function change(id, op) {
   version += 1;
   st.seq += 1;

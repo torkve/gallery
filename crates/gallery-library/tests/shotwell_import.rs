@@ -440,7 +440,8 @@ fn full_import_of_the_schema20_fixture() {
         "only the deepest attachment is stored"
     );
 
-    // Legacy flags: hidden → rejected (not hidden), favourite → 5 stars.
+    // Legacy flags: hidden → rejected, and rejected is imported hidden; favourite → 5
+    // stars.
     let h: (i64, bool) = conn
         .query_row(
             "SELECT rating, hidden FROM media WHERE id = ?1",
@@ -448,7 +449,7 @@ fn full_import_of_the_schema20_fixture() {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    assert_eq!(h, (-1, false));
+    assert_eq!(h, (-1, true));
     let fav: i64 = q(
         &conn,
         &format!(
@@ -892,6 +893,187 @@ fn rerun_adds_only_new_shotwell_items() {
         "SELECT primary_media_id FROM events WHERE shotwell_id = 7",
     );
     assert_eq!(cover, p17);
+}
+
+fn hidden_rating(conn: &Connection, kind: &str, sw: i64) -> (bool, i64) {
+    conn.query_row(
+        "SELECT hidden, rating FROM media WHERE id = ?1",
+        [media_id(conn, kind, sw)],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .unwrap()
+}
+
+fn dry_run_at(env: &Env, now: Timestamp) -> ImportReport {
+    shotwell::dry_run(
+        &env.prepare(),
+        &env.gallery_db,
+        &migrations(),
+        &env.dir.path().join("tmp"),
+        now,
+        &mut |_| {},
+    )
+    .unwrap()
+}
+
+/// The counts and rejected counters a dry run must reproduce exactly.
+fn outcome(r: &ImportReport) -> (shotwell::ImportCounts, usize, usize) {
+    (r.counts.clone(), r.rejected_hidden, r.rejected_unhidden)
+}
+
+/// Photo 5 carries the legacy hidden bit, photo 9 an explicit −1, video 1 a −1 (video
+/// 4 is rejected in the fixture itself).
+const REJECTED: &str = "UPDATE PhotoTable SET rating = -1 WHERE id = 9;
+                        UPDATE VideoTable SET rating = -1 WHERE id = 1;";
+
+#[test]
+fn rejected_media_are_imported_hidden() {
+    let env = Env::new(REJECTED);
+    let dry = dry_run_at(&env, NOW);
+    let r = env.import();
+    assert!(r.is_balanced(), "{:#?}", r.counts);
+    assert_eq!(outcome(&dry), outcome(&r), "dry run counts as the real run");
+    assert_eq!((r.rejected_hidden, r.rejected_unhidden), (4, 0));
+    assert!(
+        r.summary()
+            .contains("rejected in Shotwell: 4 hidden, 0 unhidden")
+    );
+    let conn = env.open();
+    assert_eq!(hidden_rating(&conn, "photo", 5), (true, -1), "legacy bit");
+    assert_eq!(hidden_rating(&conn, "photo", 9), (true, -1), "explicit -1");
+    assert_eq!(hidden_rating(&conn, "video", 1), (true, -1), "video -1");
+    assert_eq!(hidden_rating(&conn, "video", 4), (true, -1));
+    assert_eq!(hidden_rating(&conn, "photo", 1), (false, 3));
+    let hidden: i64 = q(&conn, "SELECT count(*) FROM media WHERE hidden");
+    assert_eq!(hidden, 4);
+    drop(conn);
+    // A re-run is quiet.
+    let r = env.import_at(LATER);
+    for (name, s) in r.counts.entries() {
+        assert_eq!((s.inserted, s.updated), (0, 0), "{name}: {s:?}");
+    }
+    assert_eq!((r.rejected_hidden, r.rejected_unhidden), (0, 0));
+}
+
+#[test]
+fn an_import_from_before_hidden_was_merged_converges() {
+    let env = Env::new(REJECTED);
+    env.import();
+    let conn = env.open();
+    // What an earlier version left: rejected rows visible, no `hidden` in the
+    // fingerprint. Photo 9 was also re-rated on the server since.
+    conn.execute_batch(&format!(
+        "UPDATE shotwell_map SET imported_fingerprint = json_remove(imported_fingerprint, '$.hidden') \
+             WHERE source_table IN ('PhotoTable', 'VideoTable');
+         UPDATE media SET hidden = 0;
+         UPDATE media SET rating = 3 WHERE id = {};",
+        media_id(&conn, "photo", 9)
+    ))
+    .unwrap();
+    drop(conn);
+    let dry = dry_run_at(&env, LATER);
+    let r = env.import_at(LATER);
+    assert!(r.is_balanced(), "{:#?}", r.counts);
+    assert_eq!(outcome(&dry), outcome(&r), "dry run counts as the real run");
+    assert_eq!((r.rejected_hidden, r.rejected_unhidden), (3, 0));
+    assert_eq!(stats(&r, "photos").updated, 1, "{:?}", r.counts.photos);
+    assert_eq!(stats(&r, "videos").updated, 2, "{:?}", r.counts.videos);
+    let conn = env.open();
+    assert_eq!(hidden_rating(&conn, "photo", 5), (true, -1));
+    assert_eq!(hidden_rating(&conn, "video", 1), (true, -1));
+    assert_eq!(
+        hidden_rating(&conn, "photo", 9),
+        (false, 3),
+        "re-rated on the server: stays visible"
+    );
+    assert!(
+        r.kept_server_changes.iter().any(|f| f.table == "PhotoTable"
+            && f.row_id == Some(9)
+            && f.message.contains("hidden")),
+        "{:?}",
+        r.kept_server_changes
+    );
+    drop(conn);
+    // Converged: the next run changes nothing and reports nothing.
+    let r = env.import_at(LATER);
+    for (name, s) in r.counts.entries() {
+        assert_eq!((s.inserted, s.updated), (0, 0), "{name}: {s:?}");
+    }
+    assert!(
+        r.kept_server_changes.is_empty(),
+        "{:?}",
+        r.kept_server_changes
+    );
+}
+
+#[test]
+fn server_unhide_wins_and_shotwell_unreject_unhides() {
+    let env = Env::new(REJECTED);
+    env.import();
+    let conn = env.open();
+    // An admin unhid photo 5 on the server.
+    conn.execute(
+        "UPDATE media SET hidden = 0 WHERE id = ?1",
+        [media_id(&conn, "photo", 5)],
+    )
+    .unwrap();
+    drop(conn);
+    // Shotwell un-rejects photo 9 and the video; rejects photo 1.
+    env.shotwell(
+        "UPDATE PhotoTable SET rating = 2 WHERE id = 9;
+         UPDATE VideoTable SET rating = 0 WHERE id = 1;
+         UPDATE PhotoTable SET rating = -1 WHERE id = 1;",
+    );
+    let dry = dry_run_at(&env, LATER);
+    let r = env.import_at(LATER);
+    assert!(r.is_balanced(), "{:#?}", r.counts);
+    assert_eq!(outcome(&dry), outcome(&r), "dry run counts as the real run");
+    assert_eq!((r.rejected_hidden, r.rejected_unhidden), (1, 2));
+    let conn = env.open();
+    assert_eq!(hidden_rating(&conn, "photo", 5), (false, -1), "server wins");
+    assert_eq!(hidden_rating(&conn, "photo", 9), (false, 2));
+    assert_eq!(hidden_rating(&conn, "video", 1), (false, 0));
+    assert_eq!(hidden_rating(&conn, "photo", 1), (true, -1));
+    // A later server-side rating change does not hide anything.
+    conn.execute(
+        "UPDATE media SET rating = -1 WHERE id = ?1",
+        [media_id(&conn, "photo", 9)],
+    )
+    .unwrap();
+    drop(conn);
+    let r = env.import_at(LATER);
+    assert_eq!((r.rejected_hidden, r.rejected_unhidden), (0, 0));
+    assert_eq!(hidden_rating(&env.open(), "photo", 9), (false, -1));
+}
+
+#[test]
+fn adopted_row_rejected_in_shotwell_becomes_hidden() {
+    let env = Env::new("UPDATE PhotoTable SET rating = -1 WHERE id IN (9, 10);");
+    let conn = env.open();
+    let root = gallery_library::roots::ensure_root(
+        &conn,
+        &env.photos(),
+        gallery_library::roots::RootKind::Library,
+        NOW,
+    )
+    .unwrap();
+    let mut f = gallery_library::testing::MediaFixture::new(root, "scans/scan.tif");
+    f.format = gallery_types::media::MediaFormat::Tiff;
+    let existing = f.insert(&conn, NOW).unwrap();
+    // A second adopted row whose rating was set on the server stays visible.
+    let mut f = gallery_library::testing::MediaFixture::new(root, "scans/old.bmp");
+    f.format = gallery_types::media::MediaFormat::Bmp;
+    f.rating = 2;
+    let rated = f.insert(&conn, NOW).unwrap();
+    drop(conn);
+    let r = env.import();
+    assert!(r.is_balanced(), "{:#?}", r.counts);
+    assert_eq!(r.rejected_hidden, 3, "photos 5 and 9, video 4");
+    let conn = env.open();
+    assert_eq!(media_id(&conn, "photo", 9), existing.0);
+    assert_eq!(hidden_rating(&conn, "photo", 9), (true, -1));
+    assert_eq!(media_id(&conn, "photo", 10), rated.0);
+    assert_eq!(hidden_rating(&conn, "photo", 10), (false, 2));
 }
 
 #[test]

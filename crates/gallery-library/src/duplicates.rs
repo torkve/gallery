@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use gallery_types::api::Page;
 use gallery_types::api::common::Cursor;
 use gallery_types::api::media::DuplicateGroup;
-use gallery_types::{Md5Digest, MediaId, Sha256Digest};
+use gallery_types::{Md5Digest, MediaId, Sha256Digest, Visibility};
 
 use crate::error::{Error, Result};
 use crate::rows::summaries_by_ids;
@@ -29,17 +29,37 @@ struct DupPosition {
     h: Vec<u8>,
 }
 
-/// Rows that may form MD5 groups: not trashed, with an MD5, and in no SHA-256 group.
-const MD5_ELIGIBLE: &str = "trashed_at IS NULL AND md5 IS NOT NULL AND (sha256 IS NULL \
-     OR sha256 NOT IN (SELECT sha256 FROM media WHERE sha256 IS NOT NULL \
-         AND trashed_at IS NULL GROUP BY sha256 HAVING count(*) > 1))";
-
-fn members(conn: &Connection, phase: u8, hash: &[u8]) -> Result<Vec<MediaId>> {
-    let sql = if phase == 0 {
-        "SELECT id FROM media WHERE sha256 = ?1 AND trashed_at IS NULL ORDER BY id LIMIT ?2"
-            .to_owned()
+/// The rows groups are formed from: not trashed and, unless `vis` sees hidden items,
+/// not hidden (a group whose other members are hidden is no group for such a caller).
+fn live(vis: Visibility) -> &'static str {
+    if vis.sees_hidden() {
+        "trashed_at IS NULL"
     } else {
-        format!("SELECT id FROM media WHERE md5 = ?1 AND {MD5_ELIGIBLE} ORDER BY id LIMIT ?2")
+        "trashed_at IS NULL AND hidden = 0"
+    }
+}
+
+/// Rows that may form MD5 groups: live, with an MD5, and in no SHA-256 group.
+fn md5_eligible(vis: Visibility) -> String {
+    let live = live(vis);
+    format!(
+        "{live} AND md5 IS NOT NULL AND (sha256 IS NULL \
+         OR sha256 NOT IN (SELECT sha256 FROM media WHERE sha256 IS NOT NULL \
+             AND {live} GROUP BY sha256 HAVING count(*) > 1))"
+    )
+}
+
+fn members(conn: &Connection, phase: u8, hash: &[u8], vis: Visibility) -> Result<Vec<MediaId>> {
+    let sql = if phase == 0 {
+        format!(
+            "SELECT id FROM media WHERE sha256 = ?1 AND {} ORDER BY id LIMIT ?2",
+            live(vis)
+        )
+    } else {
+        format!(
+            "SELECT id FROM media WHERE md5 = ?1 AND {} ORDER BY id LIMIT ?2",
+            md5_eligible(vis)
+        )
     };
     let mut stmt = conn.prepare_cached(&sql)?;
     let ids = stmt
@@ -60,11 +80,12 @@ fn hex(bytes: &[u8]) -> String {
     }
 }
 
-/// `GET /duplicates`.
+/// `GET /duplicates`, for a caller with visibility `vis`.
 pub fn list(
     conn: &Connection,
     limit: u32,
     cursor: Option<&Cursor>,
+    vis: Visibility,
 ) -> Result<Page<DuplicateGroup>> {
     let pos = cursor
         .map(|c| c.decode::<DupPosition>().map_err(|_| Error::InvalidCursor))
@@ -77,15 +98,18 @@ pub fn list(
     let phases: [(u8, String); 2] = [
         (
             0,
-            "SELECT sha256 FROM media WHERE sha256 IS NOT NULL AND trashed_at IS NULL \
-             AND sha256 > ?1 GROUP BY sha256 HAVING count(*) > 1 ORDER BY sha256 LIMIT ?2"
-                .to_owned(),
+            format!(
+                "SELECT sha256 FROM media WHERE sha256 IS NOT NULL AND {} \
+                 AND sha256 > ?1 GROUP BY sha256 HAVING count(*) > 1 ORDER BY sha256 LIMIT ?2",
+                live(vis)
+            ),
         ),
         (
             1,
             format!(
-                "SELECT md5 FROM media WHERE {MD5_ELIGIBLE} AND md5 > ?1 GROUP BY md5 \
-                 HAVING count(*) > 1 AND sum(sha256 IS NULL) > 0 ORDER BY md5 LIMIT ?2"
+                "SELECT md5 FROM media WHERE {} AND md5 > ?1 GROUP BY md5 \
+                 HAVING count(*) > 1 AND sum(sha256 IS NULL) > 0 ORDER BY md5 LIMIT ?2",
+                md5_eligible(vis)
             ),
         ),
     ];
@@ -118,7 +142,7 @@ pub fn list(
     };
     let mut items = Vec::with_capacity(groups.len());
     for (phase, h) in groups {
-        let ids = members(conn, phase, &h)?;
+        let ids = members(conn, phase, &h, vis)?;
         items.push(DuplicateGroup {
             hash: hex(&h),
             media: summaries_by_ids(conn, &ids)?,

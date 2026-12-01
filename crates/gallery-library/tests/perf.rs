@@ -165,7 +165,7 @@ fn plan(conn: &Connection, filter: &MediaFilter, sort: MediaSort, order: SortOrd
 fn filter(conn: &Connection, f: impl FnOnce(&mut FilterParams)) -> MediaFilter {
     let mut p = FilterParams::default();
     f(&mut p);
-    MediaFilter::resolve(conn, &p).unwrap()
+    MediaFilter::resolve(conn, &p, gallery_types::Visibility::All).unwrap()
 }
 
 #[test]
@@ -221,7 +221,12 @@ fn indexes_are_used_and_queries_are_fast_on_50k_items() {
 
     // Latencies: first page, a deep page, filters, free text, buckets, trees.
     let first = timed("first page", || {
-        query::list_media(&conn, &MediaListQuery::default()).unwrap()
+        query::list_media(
+            &conn,
+            &MediaListQuery::default(),
+            gallery_types::Visibility::All,
+        )
+        .unwrap()
     });
     assert_eq!(first.items.len(), 100);
     let mut q = MediaListQuery {
@@ -229,7 +234,9 @@ fn indexes_are_used_and_queries_are_fast_on_50k_items() {
         ..Default::default()
     };
     for _ in 0..20 {
-        let page = timed("page", || query::list_media(&conn, &q).unwrap());
+        let page = timed("page", || {
+            query::list_media(&conn, &q, gallery_types::Visibility::All).unwrap()
+        });
         q.cursor = page.next;
     }
     for (what, p) in [
@@ -276,7 +283,7 @@ fn indexes_are_used_and_queries_are_fast_on_50k_items() {
             },
         ),
     ] {
-        let f = MediaFilter::resolve(&conn, &p).unwrap();
+        let f = MediaFilter::resolve(&conn, &p, gallery_types::Visibility::All).unwrap();
         let page = timed(what, || {
             query::list(&conn, &f, MediaSort::Taken, SortOrder::Desc, 100, None).unwrap()
         });
@@ -288,11 +295,21 @@ fn indexes_are_used_and_queries_are_fast_on_50k_items() {
         });
     }
     let b = timed("buckets", || {
-        query::buckets(&conn, &BucketsQuery::default()).unwrap()
+        query::buckets(
+            &conn,
+            &BucketsQuery::default(),
+            gallery_types::Visibility::All,
+        )
+        .unwrap()
     });
     assert!(b.buckets.len() > 100);
     let f = timed("folder tree", || {
-        query::folders(&conn, &FoldersQuery::default()).unwrap()
+        query::folders(
+            &conn,
+            &FoldersQuery::default(),
+            gallery_types::Visibility::All,
+        )
+        .unwrap()
     });
     // 15 years × 12 months, the years and the root.
     assert_eq!(f.folders.len(), 15 * 12 + 15 + 1);
@@ -304,6 +321,7 @@ fn indexes_are_used_and_queries_are_fast_on_50k_items() {
                 folder: Some("2017/05".into()),
                 ..Default::default()
             },
+            gallery_types::Visibility::All,
         )
         .unwrap()
     });
@@ -358,7 +376,10 @@ async fn pages_stay_stable_while_rows_are_inserted() {
     let mut round = 0;
     loop {
         let qq = q.clone();
-        let page = db.read(move |tx| query::list_media(tx, &qq)).await.unwrap();
+        let page = db
+            .read(move |tx| query::list_media(tx, &qq, gallery_types::Visibility::All))
+            .await
+            .unwrap();
         seen.extend(page.items.iter().map(|s| (s.id, s.taken_at.map(|t| t.utc))));
         // New rows land before, inside and after the remaining range.
         round += 1;

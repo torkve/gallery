@@ -37,7 +37,9 @@ pub struct AssetDelta {
     /// Favourite state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub favorite: Option<bool>,
-    /// Hidden state.
+    /// Hidden state. Only on items the device created; `false` (unhide) applies only
+    /// when the device's user is an administrator, otherwise it is ignored and the
+    /// outcome follows the item's other fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden: Option<bool>,
     /// Complete set of album names containing the asset (for this device's link).

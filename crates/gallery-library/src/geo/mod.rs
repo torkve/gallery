@@ -59,8 +59,12 @@ pub const MIGRATIONS: MigrationSet = MigrationSet {
 };
 
 /// `GET /map/clusters` on the reader pool.
-pub async fn map_clusters(db: &Db, q: MapClustersQuery) -> Result<Vec<MapCluster>> {
-    db.read(move |tx| cluster::clusters(tx, &q)).await
+pub async fn map_clusters(
+    db: &Db,
+    q: MapClustersQuery,
+    vis: gallery_types::Visibility,
+) -> Result<Vec<MapCluster>> {
+    db.read(move |tx| cluster::clusters(tx, &q, vis)).await
 }
 
 /// `GET /places` on the reader pool.

@@ -14,7 +14,7 @@ use gallery_library::media::{CurrentFile, StoredFile};
 use gallery_types::api::common::effective_limit;
 use gallery_types::api::media::*;
 use gallery_types::api::{BulkResult, ErrorCode, MediaSelection, Page, PageQuery};
-use gallery_types::{MediaFileId, MediaId};
+use gallery_types::{MediaFileId, MediaId, Visibility};
 
 use super::library_support::{
     FileResponse, IMMUTABLE_CACHE, PRIVATE_CACHE, content_disposition, content_type,
@@ -62,60 +62,66 @@ pub fn routes() -> Router<AppState> {
 
 async fn list(
     State(state): State<AppState>,
-    _p: RequireRole<Viewer>,
+    p: RequireRole<Viewer>,
     ApiQuery(q): ApiQuery<MediaListQuery>,
 ) -> ApiResult<Json<Page<MediaSummary>>> {
-    Ok(Json(state.library().list_media(q).await?))
+    Ok(Json(state.library().list_media(q, p.visibility()).await?))
 }
 
 async fn buckets(
     State(state): State<AppState>,
-    _p: RequireRole<Viewer>,
+    p: RequireRole<Viewer>,
     ApiQuery(q): ApiQuery<BucketsQuery>,
 ) -> ApiResult<Json<BucketsResponse>> {
-    Ok(Json(state.library().buckets(q).await?))
+    Ok(Json(state.library().buckets(q, p.visibility()).await?))
 }
 
 async fn folders(
     State(state): State<AppState>,
-    _p: RequireRole<Viewer>,
+    p: RequireRole<Viewer>,
     ApiQuery(q): ApiQuery<FoldersQuery>,
 ) -> ApiResult<Json<FoldersResponse>> {
-    Ok(Json(state.library().folders(q).await?))
+    Ok(Json(state.library().folders(q, p.visibility()).await?))
 }
 
 async fn detail(
     State(state): State<AppState>,
-    _p: RequireRole<Viewer>,
+    p: RequireRole<Viewer>,
     ApiPath(id): ApiPath<MediaId>,
 ) -> ApiResult<Json<MediaDetail>> {
-    Ok(Json(state.library().detail(id).await?))
+    Ok(Json(state.library().detail(id, p.visibility()).await?))
 }
 
 async fn update(
     State(state): State<AppState>,
-    _p: RequireRole<Editor>,
+    p: RequireRole<Editor>,
     ApiPath(id): ApiPath<MediaId>,
     ApiJson(r): ApiJson<UpdateMediaRequest>,
 ) -> ApiResult<Json<MediaDetail>> {
     Ok(Json(
-        state.library().update_media(id, r, state.now()).await?,
+        state
+            .library()
+            .update_media(id, r, p.visibility(), state.now())
+            .await?,
     ))
 }
 
 async fn bulk(
     State(state): State<AppState>,
-    _p: RequireRole<Editor>,
+    p: RequireRole<Editor>,
     ApiJson(r): ApiJson<BulkRequest>,
 ) -> ApiResult<Json<BulkResult>> {
     Ok(Json(
-        state.library().bulk(r.media, r.op, state.now()).await?,
+        state
+            .library()
+            .bulk(r.media, r.op, p.visibility(), state.now())
+            .await?,
     ))
 }
 
 async fn put_edits(
     State(state): State<AppState>,
-    _p: RequireRole<Editor>,
+    p: RequireRole<Editor>,
     ApiPath(id): ApiPath<MediaId>,
     ApiJson(r): ApiJson<PutEditsRequest>,
 ) -> ApiResult<Json<EditsResponse>> {
@@ -123,22 +129,27 @@ async fn put_edits(
     Ok(Json(
         state
             .library()
-            .put_edits(id, r.edits, r.expected_rev, now)
+            .put_edits(id, r.edits, r.expected_rev, p.visibility(), now)
             .await?,
     ))
 }
 
 async fn revert_edits(
     State(state): State<AppState>,
-    _p: RequireRole<Editor>,
+    p: RequireRole<Editor>,
     ApiPath(id): ApiPath<MediaId>,
 ) -> ApiResult<Json<EditsResponse>> {
-    Ok(Json(state.library().revert_edits(id, state.now()).await?))
+    Ok(Json(
+        state
+            .library()
+            .revert_edits(id, p.visibility(), state.now())
+            .await?,
+    ))
 }
 
 async fn media_tags(
     State(state): State<AppState>,
-    _p: RequireRole<Viewer>,
+    p: RequireRole<Viewer>,
     ApiQuery(q): ApiQuery<MediaTagsQuery>,
 ) -> ApiResult<Json<MediaTagsResponse>> {
     let invalid = |m: String| {
@@ -158,16 +169,16 @@ async fn media_tags(
     if ids.is_empty() {
         return Err(invalid("give at least one id".into()));
     }
-    let items = state.library().media_tags(ids).await?;
+    let items = state.library().media_tags(ids, p.visibility()).await?;
     Ok(Json(MediaTagsResponse { items }))
 }
 
 async fn enhance(
     State(state): State<AppState>,
-    _p: RequireRole<Editor>,
+    p: RequireRole<Editor>,
     ApiPath(id): ApiPath<MediaId>,
 ) -> ApiResult<Json<EnhanceResponse>> {
-    let adjustments = state.library().enhance(id).await?;
+    let adjustments = state.library().enhance(id, p.visibility()).await?;
     Ok(Json(EnhanceResponse { adjustments }))
 }
 
@@ -176,7 +187,7 @@ const RENDER_PREVIEW_MIN_EDGE: u32 = 64;
 
 async fn render_preview(
     State(state): State<AppState>,
-    _p: RequireRole<Editor>,
+    p: RequireRole<Editor>,
     ApiPath(id): ApiPath<MediaId>,
     ApiJson(r): ApiJson<RenderPreviewRequest>,
 ) -> ApiResult<Response> {
@@ -188,7 +199,11 @@ async fn render_preview(
         )
         .with_details(serde_json::json!({ "field": "max_edge" })));
     }
-    let bytes = match state.library().render_unsaved(id, r.edits, max_edge).await {
+    let bytes = match state
+        .library()
+        .render_unsaved(id, r.edits, max_edge, p.visibility())
+        .await
+    {
         Ok(b) => b,
         Err(gallery_library::Error::DerivativeUnavailable(m)) if m.starts_with("busy:") => {
             return Err(ApiError::new(
@@ -209,7 +224,7 @@ async fn render_preview(
 
 async fn add_version(
     State(state): State<AppState>,
-    _p: RequireRole<Editor>,
+    p: RequireRole<Editor>,
     ApiPath(id): ApiPath<MediaId>,
     ApiQuery(q): ApiQuery<AddVersionQuery>,
     body: Body,
@@ -217,10 +232,16 @@ async fn add_version(
     let now = state.now();
     let fid = state
         .ingest()
-        .add_version(id, &q.file_name, body.into_data_stream(), now)
+        .add_version(
+            id,
+            &q.file_name,
+            body.into_data_stream(),
+            p.visibility(),
+            now,
+        )
         .await
         .map_err(super::uploads::ingest_error)?;
-    let detail = state.library().detail(id).await?;
+    let detail = state.library().detail(id, p.visibility()).await?;
     let info = detail
         .files
         .into_iter()
@@ -231,10 +252,13 @@ async fn add_version(
 
 async fn duplicate(
     State(state): State<AppState>,
-    _p: RequireRole<Editor>,
+    p: RequireRole<Editor>,
     ApiPath(id): ApiPath<MediaId>,
 ) -> ApiResult<(StatusCode, Json<MediaDetail>)> {
-    let d = state.library().duplicate(id, state.now()).await?;
+    let d = state
+        .library()
+        .duplicate(id, p.visibility(), state.now())
+        .await?;
     Ok((StatusCode::CREATED, Json(d)))
 }
 
@@ -245,7 +269,10 @@ async fn trash(
     ApiJson(r): ApiJson<MediaSelection>,
 ) -> ApiResult<Json<BulkResult>> {
     let requested = r.media.clone();
-    let result = state.library().trash(r, state.now()).await?;
+    let result = state
+        .library()
+        .trash(r, p.visibility(), state.now())
+        .await?;
     // Audited like removals (docs/SECURITY.md "Audit log").
     audit_deletion(
         &state,
@@ -267,7 +294,10 @@ async fn restore(
     ApiJson(r): ApiJson<MediaSelection>,
 ) -> ApiResult<Json<BulkResult>> {
     let requested = r.media.clone();
-    let result = state.library().restore(r, state.now()).await?;
+    let result = state
+        .library()
+        .restore(r, p.visibility(), state.now())
+        .await?;
     // Restored faces were left out of recognition while trashed (a schema trigger
     // marks them unindexed): a pass re-evaluates them.
     if result.affected > 0
@@ -333,7 +363,10 @@ async fn remove(
 ) -> ApiResult<Json<BulkResult>> {
     let now = state.now();
     let requested = r.media.clone();
-    let result = state.library().remove(r.media, r.delete_files, now).await?;
+    let result = state
+        .library()
+        .remove(r.media, r.delete_files, p.visibility(), now)
+        .await?;
     audit_deletion(
         &state,
         "media_removed",
@@ -354,7 +387,10 @@ async fn purge(
     ApiJson(r): ApiJson<MediaSelection>,
 ) -> ApiResult<Json<BulkResult>> {
     let requested = r.media.clone();
-    let result = state.library().purge(r, state.now()).await?;
+    let result = state
+        .library()
+        .purge(r, p.visibility(), state.now())
+        .await?;
     audit_deletion(
         &state,
         "media_purged",
@@ -370,6 +406,7 @@ async fn purge(
 
 /// Serves a derivative file; `immutable` when the client's `v` matches `edits_rev`.
 /// `unedited`: rendered without the saved edits (`?edits=none`).
+#[allow(clippy::too_many_arguments)]
 async fn serve_derivative(
     state: &AppState,
     headers: &HeaderMap,
@@ -377,8 +414,9 @@ async fn serve_derivative(
     kind: DerivativeKind,
     v: Option<u32>,
     unedited: bool,
+    vis: Visibility,
 ) -> ApiResult<Response> {
-    let (d, rev) = state.library().derive_with(id, kind, unedited).await?;
+    let (d, rev) = state.library().derive_with(id, kind, unedited, vis).await?;
     let file = open_derivative(&d).await?;
     serve_file(
         headers,
@@ -399,7 +437,7 @@ async fn serve_derivative(
 
 async fn thumb(
     State(state): State<AppState>,
-    _p: RequireRole<Viewer>,
+    p: RequireRole<Viewer>,
     headers: HeaderMap,
     ApiPath((id, size)): ApiPath<(MediaId, u32)>,
     ApiQuery(q): ApiQuery<DerivativeQuery>,
@@ -419,13 +457,14 @@ async fn thumb(
         DerivativeKind::Thumbnail(size),
         q.v,
         unedited,
+        p.visibility(),
     )
     .await
 }
 
 async fn preview(
     State(state): State<AppState>,
-    _p: RequireRole<Viewer>,
+    p: RequireRole<Viewer>,
     headers: HeaderMap,
     ApiPath(id): ApiPath<MediaId>,
     ApiQuery(q): ApiQuery<DerivativeQuery>,
@@ -443,26 +482,39 @@ async fn preview(
         DerivativeKind::Preview { webp },
         q.v,
         unedited,
+        p.visibility(),
     )
     .await
 }
 
 async fn stream(
     State(state): State<AppState>,
-    _p: RequireRole<Viewer>,
+    p: RequireRole<Viewer>,
     headers: HeaderMap,
     ApiPath(id): ApiPath<MediaId>,
 ) -> ApiResult<Response> {
-    serve_derivative(&state, &headers, id, DerivativeKind::Stream, None, false).await
+    serve_derivative(
+        &state,
+        &headers,
+        id,
+        DerivativeKind::Stream,
+        None,
+        false,
+        p.visibility(),
+    )
+    .await
 }
 
 async fn attached_file(
     State(state): State<AppState>,
-    _p: RequireRole<Viewer>,
+    p: RequireRole<Viewer>,
     headers: HeaderMap,
     ApiPath((id, file_id)): ApiPath<(MediaId, MediaFileId)>,
 ) -> ApiResult<Response> {
-    let (_, f) = state.library().attached_file(id, file_id).await?;
+    let (_, f) = state
+        .library()
+        .attached_file(id, file_id, p.visibility())
+        .await?;
     serve_stored(&state, &headers, f, "inline").await
 }
 
@@ -503,31 +555,32 @@ async fn serve_stored(
 
 async fn original(
     State(state): State<AppState>,
-    _p: RequireRole<Viewer>,
+    p: RequireRole<Viewer>,
     headers: HeaderMap,
     ApiPath(id): ApiPath<MediaId>,
 ) -> ApiResult<Response> {
-    let f = state.library().master(id).await?;
+    let f = state.library().master(id, p.visibility()).await?;
     serve_stored(&state, &headers, f, "inline").await
 }
 
 async fn download(
     State(state): State<AppState>,
-    _p: RequireRole<Viewer>,
+    p: RequireRole<Viewer>,
     headers: HeaderMap,
     ApiPath(id): ApiPath<MediaId>,
     ApiQuery(q): ApiQuery<DownloadQuery>,
 ) -> ApiResult<Response> {
     let lib = state.library();
+    let vis = p.visibility();
     match q.variant.unwrap_or(DownloadVariant::Original) {
         DownloadVariant::Original => {
-            let f = lib.master(id).await?;
+            let f = lib.master(id, vis).await?;
             serve_stored(&state, &headers, f, "attachment").await
         }
-        DownloadVariant::Current => match lib.current(id).await? {
+        DownloadVariant::Current => match lib.current(id, vis).await? {
             CurrentFile::Stored(f) => serve_stored(&state, &headers, f, "attachment").await,
             CurrentFile::Render { source, .. } => {
-                let (d, _) = lib.derive(id, DerivativeKind::FULL).await?;
+                let (d, _) = lib.derive(id, DerivativeKind::FULL, vis).await?;
                 let file = open_derivative(&d).await?;
                 let (stem, _) = split_name(&source.file_name);
                 serve_file(
@@ -595,17 +648,18 @@ fn validate_export(r: &ExportRequest) -> ApiResult<()> {
 
 async fn export(
     State(state): State<AppState>,
-    _p: RequireRole<Viewer>,
+    p: RequireRole<Viewer>,
     ApiJson(r): ApiJson<ExportRequest>,
 ) -> ApiResult<Response> {
     validate_export(&r)?;
-    zip_response(&state, r).await
+    zip_response(&state, r, p.visibility()).await
 }
 
-/// Resolves the members of an export and streams them as a ZIP.
-async fn zip_response(state: &AppState, r: ExportRequest) -> ApiResult<Response> {
+/// Resolves the members of an export and streams them as a ZIP, with the visibility of
+/// the caller streaming it (for a ticket: whoever redeems it).
+async fn zip_response(state: &AppState, r: ExportRequest, vis: Visibility) -> ApiResult<Response> {
     let lib = state.library();
-    let entries = lib.export_entries(r.media, r.options).await?;
+    let entries = lib.export_entries(r.media, r.options, vis).await?;
     let stream = lib.export_stream(entries).inspect_err(|e| {
         tracing::warn!(error = %e, "export stream aborted");
     });
@@ -678,17 +732,20 @@ async fn redeem_export_ticket(
         .exports()
         .redeem(&ticket, owner, state.now())
         .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "unknown or expired export ticket"))?;
-    zip_response(&state, r).await
+    zip_response(&state, r, p.visibility()).await
 }
 
 async fn duplicates(
     State(state): State<AppState>,
-    _p: RequireRole<Viewer>,
+    p: RequireRole<Viewer>,
     ApiQuery(q): ApiQuery<PageQuery>,
 ) -> ApiResult<Json<Page<DuplicateGroup>>> {
     // Groups carry up to `duplicates::MAX_GROUP` items each.
     let limit = effective_limit(q.limit).min(100);
     Ok(Json(
-        state.library().list_duplicates(limit, q.cursor).await?,
+        state
+            .library()
+            .list_duplicates(limit, q.cursor, p.visibility())
+            .await?,
     ))
 }

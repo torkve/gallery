@@ -25,7 +25,7 @@ use std::f64::consts::PI;
 use rusqlite::{Connection, params_from_iter};
 
 use gallery_types::api::map::{MAX_CLUSTER_ZOOM, MapCluster, MapClustersQuery};
-use gallery_types::{BBox, MediaId};
+use gallery_types::{BBox, MediaId, Visibility};
 
 use crate::error::{Error, Result};
 use crate::query::{FilterParams, MediaFilter, SqlBuf};
@@ -254,7 +254,12 @@ pub fn cluster_points(points: &[Point], grid: Grid, max: usize) -> (Vec<MapClust
 }
 
 /// The SQL selecting the located items of a query (bbox snapped to the grid).
-fn points_sql(conn: &Connection, q: &MapClustersQuery, grid: Grid) -> Result<SqlBuf> {
+fn points_sql(
+    conn: &Connection,
+    q: &MapClustersQuery,
+    grid: Grid,
+    vis: Visibility,
+) -> Result<SqlBuf> {
     if q.zoom > MAX_CLUSTER_ZOOM {
         return Err(Error::invalid(
             "zoom",
@@ -263,7 +268,7 @@ fn points_sql(conn: &Connection, q: &MapClustersQuery, grid: Grid) -> Result<Sql
     }
     let mut params = FilterParams::from(q);
     params.bbox = q.bbox.map(|b| grid.snap(&b));
-    let filter = MediaFilter::resolve(conn, &params)?;
+    let filter = MediaFilter::resolve(conn, &params, vis)?;
     let mut sql = SqlBuf::default();
     sql.sql
         .push_str("SELECT m.id, m.lat, m.lon, m.rating, m.taken_utc FROM media m WHERE ");
@@ -274,10 +279,14 @@ fn points_sql(conn: &Connection, q: &MapClustersQuery, grid: Grid) -> Result<Sql
 }
 
 /// `GET /map/clusters`.
-pub fn clusters(conn: &Connection, q: &MapClustersQuery) -> Result<Vec<MapCluster>> {
+pub fn clusters(
+    conn: &Connection,
+    q: &MapClustersQuery,
+    vis: Visibility,
+) -> Result<Vec<MapCluster>> {
     sqlfn::register(conn)?;
     let grid = Grid::for_zoom(q.zoom);
-    let sql = points_sql(conn, q, grid)?;
+    let sql = points_sql(conn, q, grid, vis)?;
     let mut stmt = conn.prepare(&sql.sql)?;
     let points = stmt
         .query_map(params_from_iter(sql.params.iter()), |r| {
@@ -294,9 +303,13 @@ pub fn clusters(conn: &Connection, q: &MapClustersQuery) -> Result<Vec<MapCluste
 }
 
 /// `EXPLAIN QUERY PLAN` of the point query of `q` (index tests).
-pub fn explain_clusters(conn: &Connection, q: &MapClustersQuery) -> Result<Vec<String>> {
+pub fn explain_clusters(
+    conn: &Connection,
+    q: &MapClustersQuery,
+    vis: Visibility,
+) -> Result<Vec<String>> {
     sqlfn::register(conn)?;
-    let sql = points_sql(conn, q, Grid::for_zoom(q.zoom))?;
+    let sql = points_sql(conn, q, Grid::for_zoom(q.zoom), vis)?;
     let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {}", sql.sql))?;
     let lines = stmt
         .query_map(params_from_iter(sql.params.iter()), |r| {

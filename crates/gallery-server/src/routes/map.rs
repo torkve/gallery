@@ -38,12 +38,14 @@ pub fn tile_proxy(config: &Config) -> anyhow::Result<TileProxy> {
 }
 
 async fn clusters(
-    _p: RequireRole<Viewer>,
+    p: RequireRole<Viewer>,
     State(state): State<AppState>,
     ApiQuery(q): ApiQuery<MapClustersQuery>,
 ) -> ApiResult<Json<Vec<MapCluster>>> {
     let db = state.library().db();
-    Ok(Json(gallery_library::geo::map_clusters(db, q).await?))
+    Ok(Json(
+        gallery_library::geo::map_clusters(db, q, p.visibility()).await?,
+    ))
 }
 
 async fn map_config(

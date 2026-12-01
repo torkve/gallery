@@ -70,6 +70,11 @@ pub const MIGRATIONS: MigrationSet = MigrationSet {
             name: "offline_index",
             sql: include_str!("../migrations/library/0003_offline_index.sql"),
         },
+        Migration {
+            version: 4,
+            name: "hidden_changes",
+            sql: include_str!("../migrations/library/0004_hidden_changes.sql"),
+        },
     ],
 };
 

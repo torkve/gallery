@@ -254,7 +254,7 @@ pub fn apply(
     scan: Option<(Scan, i64)>,
     now: Timestamp,
 ) -> Result<bool> {
-    if !crate::query::media_exists(conn, id)? {
+    if !crate::query::media_exists(conn, id, gallery_types::Visibility::All)? {
         return Ok(false);
     }
     let mut changed = false;
@@ -283,6 +283,7 @@ pub fn apply(
             ChangeEntity::Media,
             id.0,
             ChangeOp::Update,
+            gallery_db::changelog::media_scope(conn, id.0)?,
             now,
         )?;
     }

@@ -17,7 +17,7 @@ use gallery_types::api::people::{
     PersonLinkSource, PersonSummary, UpdatePersonRequest,
 };
 use gallery_types::{
-    DeviceId, FaceBox, FaceClusterId, FaceId, FaceState, MediaId, PersonId, Timestamp,
+    DeviceId, FaceBox, FaceClusterId, FaceId, FaceState, MediaId, PersonId, Timestamp, Visibility,
 };
 use rusqlite::{Connection, OptionalExtension};
 
@@ -251,9 +251,11 @@ impl Faces {
     pub async fn create_person(
         &self,
         req: CreatePersonRequest,
+        vis: Visibility,
         now: Timestamp,
     ) -> Result<PersonDetail> {
-        self.write(move |c| ops::create_person(c, &req, now)).await
+        self.write(move |c| ops::create_person(c, &req, vis, now))
+            .await
     }
 
     /// `PATCH /people/{id}`.
@@ -261,9 +263,10 @@ impl Faces {
         &self,
         id: PersonId,
         req: UpdatePersonRequest,
+        vis: Visibility,
         now: Timestamp,
     ) -> Result<PersonDetail> {
-        self.write(move |c| ops::update_person(c, id, &req, now))
+        self.write(move |c| ops::update_person(c, id, &req, vis, now))
             .await
     }
 
@@ -376,9 +379,13 @@ impl Faces {
             .await
     }
 
-    /// One face.
-    pub async fn face(&self, id: FaceId) -> Result<FaceInfo> {
-        self.read(move |c| store::face(c, id)).await
+    /// One face (`NotFound` for a face of a hidden item unless `vis` sees it).
+    pub async fn face(&self, id: FaceId, vis: Visibility) -> Result<FaceInfo> {
+        self.read(move |c| {
+            store::require_face_visible(c, id, vis)?;
+            store::face(c, id)
+        })
+        .await
     }
 
     /// `POST /faces/{id}/confirm`.
@@ -386,26 +393,33 @@ impl Faces {
         &self,
         id: FaceId,
         person: Option<PersonId>,
+        vis: Visibility,
         now: Timestamp,
     ) -> Result<FaceInfo> {
-        self.write(move |c| ops::confirm_face(c, id, person, now))
+        self.write(move |c| ops::confirm_face(c, id, person, vis, now))
             .await
     }
 
     /// `POST /faces/{id}/reject`.
-    pub async fn reject(&self, id: FaceId, now: Timestamp) -> Result<FaceInfo> {
-        self.write(move |c| ops::reject_face(c, id, now)).await
+    pub async fn reject(&self, id: FaceId, vis: Visibility, now: Timestamp) -> Result<FaceInfo> {
+        self.write(move |c| ops::reject_face(c, id, vis, now)).await
     }
 
     /// `POST /faces/{id}/assign`.
-    pub async fn assign(&self, id: FaceId, person: PersonId, now: Timestamp) -> Result<FaceInfo> {
-        self.write(move |c| ops::assign_face(c, id, person, now))
+    pub async fn assign(
+        &self,
+        id: FaceId,
+        person: PersonId,
+        vis: Visibility,
+        now: Timestamp,
+    ) -> Result<FaceInfo> {
+        self.write(move |c| ops::assign_face(c, id, person, vis, now))
             .await
     }
 
     /// `DELETE /faces/{id}`.
-    pub async fn delete_face(&self, id: FaceId, now: Timestamp) -> Result<()> {
-        self.write(move |c| ops::delete_face(c, id, now)).await
+    pub async fn delete_face(&self, id: FaceId, vis: Visibility, now: Timestamp) -> Result<()> {
+        self.write(move |c| ops::delete_face(c, id, vis, now)).await
     }
 
     /// `POST /media/{id}/faces`.
@@ -414,17 +428,19 @@ impl Faces {
         media: MediaId,
         bbox: FaceBox,
         person: Option<PersonId>,
+        vis: Visibility,
         now: Timestamp,
     ) -> Result<FaceInfo> {
-        self.write(move |c| ops::create_manual_face(c, media, &bbox, person, now))
+        self.write(move |c| ops::create_manual_face(c, media, &bbox, person, vis, now))
             .await
     }
 
     /// `GET /faces/{id}/crop`: a square crop around the face (1.6 × its box) from the
     /// derivative cache.
-    pub async fn crop(&self, id: FaceId) -> Result<PathBuf> {
+    pub async fn crop(&self, id: FaceId, vis: Visibility) -> Result<PathBuf> {
         let (media, bbox, aspect) = self
             .read(move |c| {
+                store::require_face_visible(c, id, vis)?;
                 let f = store::face(c, id)?;
                 let dims: Option<DisplayDims> = c
                     .query_row(

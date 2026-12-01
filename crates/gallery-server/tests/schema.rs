@@ -445,3 +445,77 @@ fn faces_jobs_uploads_and_shotwell_map() {
     );
     integrity(&conn);
 }
+
+/// An upgrade restricts the change-log rows written before the log recorded who may see
+/// a change (core 0003) when they concern media that are hidden — and faces on them —
+/// so that `/changes?since=0` tells a non-admin nothing about those items.
+#[test]
+fn upgrade_restricts_old_change_log_rows_of_hidden_media() {
+    use gallery_db::MigrationSet;
+    use gallery_types::api::changes::Change;
+    use gallery_types::{ChangeSeq, Visibility};
+
+    // The schema as it was before: core 2, library 3, faces 5.
+    let before = |set: &MigrationSet| -> MigrationSet {
+        let keep = match set.namespace {
+            "core" => 2,
+            "library" => 3,
+            "faces" => 5,
+            _ => set.migrations.len(),
+        };
+        MigrationSet {
+            namespace: set.namespace,
+            migrations: &set.migrations[..keep],
+        }
+    };
+    let all = gallery_server::migrations();
+    let old: Vec<MigrationSet> = all.iter().map(before).collect();
+    let mut conn = Connection::open_in_memory().unwrap();
+    apply_pragmas(&conn, Access::ReadWrite, std::time::Duration::from_secs(5)).unwrap();
+    gallery_db::migrate(&mut conn, &old, Timestamp::from_unix_ms(NOW)).unwrap();
+    conn.execute_batch(&format!(
+        "INSERT INTO roots (path, kind, created_at) VALUES ('/srv/photos', 'library', {NOW});
+         INSERT INTO media (id, kind, root_id, rel_path, file_name, size, format, imported_at, hidden)
+           VALUES (1, 'photo', 1, 'v.jpg', 'v.jpg', 1, 'jpeg', {NOW}, 0),
+                  (2, 'photo', 1, 'h.jpg', 'h.jpg', 1, 'jpeg', {NOW}, 1);
+         INSERT INTO faces (id, media_id, box_x, box_y, box_w, box_h, state, source, created_at, updated_at)
+           VALUES (10, 1, 0.1, 0.1, 0.2, 0.2, 'detected', 'detector', 0, 0),
+                  (20, 2, 0.1, 0.1, 0.2, 0.2, 'detected', 'detector', 0, 0);
+         INSERT INTO change_log (entity, entity_id, op, at) VALUES
+           ('media', 1, 'insert', {NOW}), ('media', 2, 'insert', {NOW}),
+           ('media', 2, 'update', {NOW}), ('face', 10, 'insert', {NOW}),
+           ('face', 20, 'insert', {NOW}), ('tag', 2, 'insert', {NOW});"
+    ))
+    .unwrap();
+    gallery_db::migrate(&mut conn, &all, Timestamp::from_unix_ms(NOW)).unwrap();
+    let feed = |vis| -> Vec<(String, i64, String)> {
+        gallery_db::changelog::changes_since(&conn, ChangeSeq(0), 100, vis)
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|c: Change| (c.entity.as_str().to_owned(), c.id, c.op.as_str().to_owned()))
+            .collect()
+    };
+    let owned = |v: &[(&str, i64, &str)]| -> Vec<(String, i64, String)> {
+        v.iter()
+            .map(|(e, i, o)| ((*e).to_owned(), *i, (*o).to_owned()))
+            .collect()
+    };
+    assert_eq!(
+        feed(Visibility::NotHidden),
+        owned(&[
+            ("media", 1, "insert"),
+            ("face", 10, "insert"),
+            ("tag", 2, "insert")
+        ])
+    );
+    assert_eq!(
+        feed(Visibility::All).len(),
+        6,
+        "administrators keep every row"
+    );
+    // On a fresh database the same migrations change nothing (no rows yet).
+    let mut fresh = Connection::open_in_memory().unwrap();
+    apply_pragmas(&fresh, Access::ReadWrite, std::time::Duration::from_secs(5)).unwrap();
+    gallery_db::migrate(&mut fresh, &all, Timestamp::from_unix_ms(NOW)).unwrap();
+}

@@ -17,7 +17,9 @@ use gallery_types::search::{Cmp, DateCmp, KindFilter, TextField, TextMode};
 use gallery_types::{BBox, EventId, MediaFormat, MediaId, MediaKind, Rating, SearchQuery, TagId};
 
 fn list(conn: &Connection, q: MediaListQuery) -> Vec<i64> {
-    ids(&query::list_media(conn, &q).unwrap().items)
+    ids(&query::list_media(conn, &q, gallery_types::Visibility::All)
+        .unwrap()
+        .items)
 }
 
 fn search(conn: &Connection, q: SearchQuery) -> Vec<i64> {
@@ -48,7 +50,7 @@ fn walk(conn: &Connection, mut q: MediaListQuery, limit: u32) -> Vec<i64> {
     q.limit = Some(limit);
     let mut out = Vec::new();
     loop {
-        let page = query::list_media(conn, &q).unwrap();
+        let page = query::list_media(conn, &q, gallery_types::Visibility::All).unwrap();
         assert!(page.items.len() <= limit as usize);
         out.extend(ids(&page.items));
         match page.next {
@@ -148,6 +150,7 @@ fn foreign_or_garbage_cursors_are_rejected() {
             limit: Some(1),
             ..Default::default()
         },
+        gallery_types::Visibility::All,
     )
     .unwrap();
     let cursor = page.next.unwrap();
@@ -157,7 +160,7 @@ fn foreign_or_garbage_cursors_are_rejected() {
         ..Default::default()
     };
     assert!(matches!(
-        query::list_media(&conn, &other_sort),
+        query::list_media(&conn, &other_sort, gallery_types::Visibility::All),
         Err(Error::InvalidCursor)
     ));
     let garbage = MediaListQuery {
@@ -165,7 +168,7 @@ fn foreign_or_garbage_cursors_are_rejected() {
         ..Default::default()
     };
     assert!(matches!(
-        query::list_media(&conn, &garbage),
+        query::list_media(&conn, &garbage, gallery_types::Visibility::All),
         Err(Error::InvalidCursor)
     ));
 }
@@ -330,7 +333,8 @@ fn request_filters() {
             &MediaListQuery {
                 q: Some("x".repeat(1000)),
                 ..Default::default()
-            }
+            },
+            gallery_types::Visibility::All
         ),
         Err(Error::Invalid { field: "q", .. })
     ));
@@ -555,7 +559,7 @@ fn saved_search_parameter_uses_the_same_builder() {
         ..Default::default()
     };
     assert!(matches!(
-        query::list_media(&conn, &missing),
+        query::list_media(&conn, &missing, gallery_types::Visibility::All),
         Err(Error::NotFound(_))
     ));
 }
@@ -575,7 +579,12 @@ fn buckets_by_month_and_day() {
         photo(&conn, root, &format!("{i}.jpg"), Some(t));
     }
     photo(&conn, root, "x.jpg", None);
-    let months = query::buckets(&conn, &BucketsQuery::default()).unwrap();
+    let months = query::buckets(
+        &conn,
+        &BucketsQuery::default(),
+        gallery_types::Visibility::All,
+    )
+    .unwrap();
     assert_eq!(months.by, BucketBy::Month);
     let pairs: Vec<(Option<String>, u64)> = months
         .buckets
@@ -597,6 +606,7 @@ fn buckets_by_month_and_day() {
             rating_min: Some(Rating::UNRATED),
             ..Default::default()
         },
+        gallery_types::Visibility::All,
     )
     .unwrap();
     assert_eq!(days.buckets[0].key.as_deref(), Some("2024-05-17"));
@@ -635,7 +645,8 @@ fn duplicate_groups_never_overlap() {
     let mut groups = Vec::new();
     let mut cursor = None;
     loop {
-        let page = duplicates::list(&conn, 1, cursor.as_ref()).unwrap();
+        let page =
+            duplicates::list(&conn, 1, cursor.as_ref(), gallery_types::Visibility::All).unwrap();
         groups.extend(page.items.into_iter().map(|g| {
             let mut m: Vec<i64> = g.media.iter().map(|s| s.id.get()).collect();
             m.sort_unstable();
@@ -745,7 +756,7 @@ fn folders_tree_and_filter() {
     let err = |f: fn(&mut MediaListQuery)| {
         let mut q = MediaListQuery::default();
         f(&mut q);
-        query::list_media(&conn, &q).unwrap_err()
+        query::list_media(&conn, &q, gallery_types::Visibility::All).unwrap_err()
     };
     assert!(matches!(
         err(|q| q.folder = Some("2024".into())),
@@ -762,7 +773,7 @@ fn folders_tree_and_filter() {
         };
         assert!(
             matches!(
-                query::list_media(&conn, &q),
+                query::list_media(&conn, &q, gallery_types::Visibility::All),
                 Err(Error::Invalid {
                     field: "folder",
                     ..
@@ -775,12 +786,15 @@ fn folders_tree_and_filter() {
             r#"{{"op":"folder","root":{},"path":"{bad}"}}"#,
             root.0
         ));
-        assert!(query::list_media(&conn, &q).is_err(), "{bad}");
+        assert!(
+            query::list_media(&conn, &q, gallery_types::Visibility::All).is_err(),
+            "{bad}"
+        );
     }
 
     // The tree: direct and subtree counts, ancestors, one "" entry per root, pre-order.
     let tree = |q: &FoldersQuery| -> Vec<(i64, String, u64, u64)> {
-        query::folders(&conn, q)
+        query::folders(&conn, q, gallery_types::Visibility::All)
             .unwrap()
             .folders
             .into_iter()
@@ -837,7 +851,8 @@ fn folders_tree_and_filter() {
             &FoldersQuery {
                 folder: Some("x".into()),
                 ..Default::default()
-            }
+            },
+            gallery_types::Visibility::All
         ),
         Err(Error::Invalid {
             field: "folder_root",

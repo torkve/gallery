@@ -104,12 +104,13 @@ function lib(method, path, query = '', body = null) {
   return lib8b.handle({ method, path, query: new URLSearchParams(query), body, json: raw, error: (status, code) => ({ status, body: { error: { code } } }) });
 }
 
-/** All (non-trashed, incl. hidden) summaries of the generated library. */
-function allItems() {
+/** All non-trashed summaries of the generated library; `hidden: false` leaves hidden
+ * items out (event and tag counts never include them, as on the server). */
+function allItems({ hidden = true } = {}) {
   const out = [];
   let cursor = '';
   for (let guard = 0; guard < 1000; guard++) {
-    const r = lib('GET', '/media', `limit=500&hidden=true${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
+    const r = lib('GET', '/media', `limit=500${hidden ? '&hidden=true' : ''}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
     if (!r?.body?.items) break;
     out.push(...r.body.items);
     if (!r.body.next) break;
@@ -143,7 +144,9 @@ function eventName(id) {
   return EVENT_NAMES[id % EVENT_NAMES.length];
 }
 
-function eventsIndex() {
+/** Events of the generated library; `items` leaves hidden members out unless
+ * `withHidden` (an event of hidden members only stays listed, with zero counts). */
+function eventsIndex(withHidden = false) {
   const byId = new Map();
   for (const it of allItems()) {
     if (!it.event_id) continue;
@@ -152,7 +155,7 @@ function eventsIndex() {
       e = { id: it.event_id, items: [] };
       byId.set(it.event_id, e);
     }
-    e.items.push(it);
+    if (withHidden || !it.hidden) e.items.push(it);
   }
   const s = load();
   for (const [id, m] of Object.entries(s.events)) {
@@ -193,7 +196,7 @@ function listEvents(q) {
 }
 
 function membersOf(id) {
-  return eventsIndex().get(id)?.items.map((it) => it.id) ?? [];
+  return eventsIndex(true).get(id)?.items.map((it) => it.id) ?? [];
 }
 
 function handleEvents(method, path, q, body, json, error) {
@@ -276,7 +279,7 @@ function tagInfos() {
   const s = load();
   const byId = new Map(s.tags.map((t) => [t.id, t]));
   const own = new Map();
-  const items = allItems();
+  const items = allItems({ hidden: false });
   const perItem = new Map();
   for (const it of items) {
     if (it.trashed_at) continue;

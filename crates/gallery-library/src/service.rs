@@ -19,7 +19,7 @@ use gallery_types::api::tags::{CreateTagRequest, TagInfo, UpdateTagRequest};
 use gallery_types::api::{MediaSelection, Page};
 use gallery_types::edits::Adjustments;
 use gallery_types::{
-    Edits, EventId, MediaFormat, MediaId, MediaKind, SavedSearchId, TagId, Timestamp,
+    Edits, EventId, MediaFormat, MediaId, MediaKind, SavedSearchId, TagId, Timestamp, Visibility,
 };
 use gallery_types::{FileRole, MediaFileId};
 
@@ -128,45 +128,69 @@ impl Library {
     // --- media queries ---
 
     /// `GET /media`.
-    pub async fn list_media(&self, q: MediaListQuery) -> Result<Page<MediaSummary>> {
-        self.db.read(move |tx| query::list_media(tx, &q)).await
+    pub async fn list_media(
+        &self,
+        q: MediaListQuery,
+        vis: Visibility,
+    ) -> Result<Page<MediaSummary>> {
+        self.db.read(move |tx| query::list_media(tx, &q, vis)).await
     }
 
     /// `GET /media/buckets`.
-    pub async fn buckets(&self, q: BucketsQuery) -> Result<BucketsResponse> {
-        self.db.read(move |tx| query::buckets(tx, &q)).await
+    pub async fn buckets(&self, q: BucketsQuery, vis: Visibility) -> Result<BucketsResponse> {
+        self.db.read(move |tx| query::buckets(tx, &q, vis)).await
     }
 
     /// `GET /media/folders`.
-    pub async fn folders(&self, q: FoldersQuery) -> Result<FoldersResponse> {
-        self.db.read(move |tx| query::folders(tx, &q)).await
+    pub async fn folders(&self, q: FoldersQuery, vis: Visibility) -> Result<FoldersResponse> {
+        self.db.read(move |tx| query::folders(tx, &q, vis)).await
     }
 
     /// `GET /media/{id}`.
-    pub async fn detail(&self, id: MediaId) -> Result<MediaDetail> {
-        self.db.read(move |tx| media::detail(tx, id)).await
-    }
-
-    // --- media mutations ---
-
-    /// `PATCH /media/{id}`.
-    pub async fn update_media(
-        &self,
-        id: MediaId,
-        r: UpdateMediaRequest,
-        now: Timestamp,
-    ) -> Result<MediaDetail> {
-        let tz = self.settings.default_tz.clone();
+    pub async fn detail(&self, id: MediaId, vis: Visibility) -> Result<MediaDetail> {
         self.db
-            .write(move |tx| {
-                media::update(tx, id, &r, &tz, now)?;
+            .read(move |tx| {
+                media::require_visible(tx, id, vis)?;
                 media::detail(tx, id)
             })
             .await
     }
 
-    /// `POST /media/bulk`, written in chunks.
-    pub async fn bulk(&self, ids: Vec<MediaId>, op: BulkOp, now: Timestamp) -> Result<BulkResult> {
+    // --- media mutations ---
+
+    /// `PATCH /media/{id}`. Changing `hidden` is [`Error::Forbidden`] unless `vis`
+    /// sees hidden items (checked before anything is read).
+    pub async fn update_media(
+        &self,
+        id: MediaId,
+        r: UpdateMediaRequest,
+        vis: Visibility,
+        now: Timestamp,
+    ) -> Result<MediaDetail> {
+        if r.hidden.is_some() && !vis.sees_hidden() {
+            return Err(Error::Forbidden("hidden"));
+        }
+        let tz = self.settings.default_tz.clone();
+        self.db
+            .write(move |tx| {
+                media::update(tx, id, &r, &tz, vis, now)?;
+                media::detail(tx, id)
+            })
+            .await
+    }
+
+    /// `POST /media/bulk`, written in chunks. `set_hidden` is [`Error::Forbidden`]
+    /// unless `vis` sees hidden items (checked before anything is read).
+    pub async fn bulk(
+        &self,
+        ids: Vec<MediaId>,
+        op: BulkOp,
+        vis: Visibility,
+        now: Timestamp,
+    ) -> Result<BulkResult> {
+        if matches!(op, BulkOp::SetHidden { .. }) && !vis.sees_hidden() {
+            return Err(Error::Forbidden("op"));
+        }
         check_selection(&ids)?;
         let ids = dedup_preserving(&ids);
         let mut total = BulkOutcome::default();
@@ -178,7 +202,7 @@ impl Library {
             let tz = self.settings.default_tz.clone();
             let o = self
                 .db
-                .write(move |tx| media::bulk(tx, &chunk, &op, &tz, now))
+                .write(move |tx| media::bulk(tx, &chunk, &op, &tz, vis, now))
                 .await?;
             total.extend(o);
         }
@@ -194,17 +218,23 @@ impl Library {
         id: MediaId,
         edits: Edits,
         expected_rev: Option<u32>,
+        vis: Visibility,
         now: Timestamp,
     ) -> Result<EditsResponse> {
         self.db
-            .write(move |tx| media::put_edits(tx, id, &edits, expected_rev, now))
+            .write(move |tx| media::put_edits(tx, id, &edits, expected_rev, vis, now))
             .await
     }
 
     /// `DELETE /media/{id}/edits`.
-    pub async fn revert_edits(&self, id: MediaId, now: Timestamp) -> Result<EditsResponse> {
+    pub async fn revert_edits(
+        &self,
+        id: MediaId,
+        vis: Visibility,
+        now: Timestamp,
+    ) -> Result<EditsResponse> {
         self.db
-            .write(move |tx| media::revert_edits(tx, id, now))
+            .write(move |tx| media::revert_edits(tx, id, vis, now))
             .await
     }
 
@@ -225,15 +255,25 @@ impl Library {
     }
 
     /// `POST /media/trash`.
-    pub async fn trash(&self, sel: MediaSelection, now: Timestamp) -> Result<BulkResult> {
-        self.chunked(sel.media, move |tx, c| media::trash(tx, c, now))
+    pub async fn trash(
+        &self,
+        sel: MediaSelection,
+        vis: Visibility,
+        now: Timestamp,
+    ) -> Result<BulkResult> {
+        self.chunked(sel.media, move |tx, c| media::trash(tx, c, vis, now))
             .await
             .map(bulk_result)
     }
 
     /// `POST /media/restore`.
-    pub async fn restore(&self, sel: MediaSelection, now: Timestamp) -> Result<BulkResult> {
-        self.chunked(sel.media, move |tx, c| media::restore(tx, c, now))
+    pub async fn restore(
+        &self,
+        sel: MediaSelection,
+        vis: Visibility,
+        now: Timestamp,
+    ) -> Result<BulkResult> {
+        self.chunked(sel.media, move |tx, c| media::restore(tx, c, vis, now))
             .await
             .map(bulk_result)
     }
@@ -243,6 +283,7 @@ impl Library {
         ids: Vec<MediaId>,
         only_trashed: bool,
         dispose: Option<Dispose>,
+        vis: Visibility,
         now: Timestamp,
     ) -> Result<BulkResult> {
         check_selection(&ids)?;
@@ -261,12 +302,15 @@ impl Library {
             // leaves an orphaned file whose hash is in `ignored_hashes`; it is logged.
             let mut planned = std::collections::HashSet::new();
             let mut moved: Vec<(MediaId, Moved)> = Vec::new();
-            let (to_delete, mut skipped) = match dispose {
-                None | Some(Dispose::Unlink) => (chunk, Vec::new()),
+            // `delete_vis`: who decides what may be deleted. With a removal plan, the
+            // plan did (with `vis`) and its moved items are deleted as planned — an item
+            // hidden meanwhile must not be skipped with its files already moved.
+            let (to_delete, mut skipped, delete_vis) = match dispose {
+                None | Some(Dispose::Unlink) => (chunk, Vec::new(), vis),
                 Some(Dispose::MoveToTrash) => {
                     let plan = self
                         .db
-                        .read(move |tx| media::removal_plan(tx, &chunk, only_trashed))
+                        .read(move |tx| media::removal_plan(tx, &chunk, only_trashed, vis))
                         .await?;
                     let files = self.files.clone();
                     let items = plan.items;
@@ -279,14 +323,15 @@ impl Library {
                     skipped.extend(failed);
                     let ids = done.iter().map(|(id, _)| *id).collect();
                     moved = done;
-                    (ids, skipped)
+                    (ids, skipped, Visibility::All)
                 }
             };
             let hook = self.on_deleted.clone();
             let deleted = match self
                 .db
                 .write(move |tx| {
-                    let deleted = media::delete_rows(tx, &to_delete, only_trashed, now)?;
+                    let deleted =
+                        media::delete_rows(tx, &to_delete, only_trashed, delete_vis, now)?;
                     if let Some(hook) = &hook
                         && !deleted.removed.is_empty()
                     {
@@ -359,23 +404,40 @@ impl Library {
         &self,
         ids: Vec<MediaId>,
         delete_files: bool,
+        vis: Visibility,
         now: Timestamp,
     ) -> Result<BulkResult> {
         let dispose = delete_files.then_some(Dispose::MoveToTrash);
-        self.delete_and_dispose(ids, false, dispose, now).await
+        self.delete_and_dispose(ids, false, dispose, vis, now).await
     }
 
     /// `POST /media/purge`: permanently deletes trashed items and unlinks their files.
     /// Items not in the trash are skipped.
-    pub async fn purge(&self, sel: MediaSelection, now: Timestamp) -> Result<BulkResult> {
-        self.delete_and_dispose(sel.media, true, Some(Dispose::Unlink), now)
+    pub async fn purge(
+        &self,
+        sel: MediaSelection,
+        vis: Visibility,
+        now: Timestamp,
+    ) -> Result<BulkResult> {
+        self.delete_and_dispose(sel.media, true, Some(Dispose::Unlink), vis, now)
             .await
     }
 
     /// `POST /media/{id}/duplicate`: copies the master file next to itself and inserts
     /// a media row for the copy.
-    pub async fn duplicate(&self, id: MediaId, now: Timestamp) -> Result<MediaDetail> {
-        let master = self.db.read(move |tx| media::master_file(tx, id)).await?;
+    pub async fn duplicate(
+        &self,
+        id: MediaId,
+        vis: Visibility,
+        now: Timestamp,
+    ) -> Result<MediaDetail> {
+        let master = self
+            .db
+            .read(move |tx| {
+                media::require_visible(tx, id, vis)?;
+                media::master_file(tx, id)
+            })
+            .await?;
         let files = self.files.clone();
         let loc = master.location.clone();
         let rel = tokio::task::spawn_blocking(move || files.copy_beside(&loc))
@@ -434,15 +496,23 @@ impl Library {
     }
 
     /// The master file of an item.
-    pub async fn master(&self, id: MediaId) -> Result<StoredFile> {
-        self.db.read(move |tx| media::master_file(tx, id)).await
+    pub async fn master(&self, id: MediaId, vis: Visibility) -> Result<StoredFile> {
+        self.db
+            .read(move |tx| {
+                media::require_visible(tx, id, vis)?;
+                media::master_file(tx, id)
+            })
+            .await
     }
 
     /// The current rendition of an item as downloads deliver it
     /// ([`media::delivered_current`]: a video is always its stored file).
-    pub async fn current(&self, id: MediaId) -> Result<CurrentFile> {
+    pub async fn current(&self, id: MediaId, vis: Visibility) -> Result<CurrentFile> {
         self.db
-            .read(move |tx| media::delivered_current(tx, id))
+            .read(move |tx| {
+                media::require_visible(tx, id, vis)?;
+                media::delivered_current(tx, id)
+            })
             .await
     }
 
@@ -454,9 +524,10 @@ impl Library {
         id: MediaId,
         kind: DerivativeKind,
         unedited: bool,
+        vis: Visibility,
     ) -> Result<DerivativeRequest> {
         Ok(self
-            .derivative_request_with(id, kind, unedited, |_| Ok(()))
+            .derivative_request_with(id, kind, unedited, vis, |_| Ok(()))
             .await?
             .0)
     }
@@ -468,11 +539,13 @@ impl Library {
         id: MediaId,
         kind: DerivativeKind,
         unedited: bool,
+        vis: Visibility,
         extra: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T> + Send + 'static,
     ) -> Result<(DerivativeRequest, T)> {
         let (detail, current, live, extra) = self
             .db
             .read(move |tx| {
+                media::require_visible(tx, id, vis)?;
                 Ok::<_, Error>((
                     media::detail(tx, id)?,
                     media::current_file(tx, id)?,
@@ -506,8 +579,13 @@ impl Library {
     /// Asks the derivative producer for `kind` of item `id`; also returns the item's
     /// current `edits_rev` (cache validator). [`DerivativeKind::Stream`] of a photo
     /// serves its Live Photo movie and is `Invalid` without one.
-    pub async fn derive(&self, id: MediaId, kind: DerivativeKind) -> Result<(Derivative, u32)> {
-        self.derive_with(id, kind, false).await
+    pub async fn derive(
+        &self,
+        id: MediaId,
+        kind: DerivativeKind,
+        vis: Visibility,
+    ) -> Result<(Derivative, u32)> {
+        self.derive_with(id, kind, false, vis).await
     }
 
     /// Like [`Library::derive`]; `unedited` renders the current file without the saved
@@ -517,8 +595,9 @@ impl Library {
         id: MediaId,
         kind: DerivativeKind,
         unedited: bool,
+        vis: Visibility,
     ) -> Result<(Derivative, u32)> {
-        let req = self.derivative_request(id, kind, unedited).await?;
+        let req = self.derivative_request(id, kind, unedited, vis).await?;
         let edits_rev = req.edits_rev;
         let d = self
             .derivatives
@@ -530,8 +609,8 @@ impl Library {
 
     /// `POST /media/{id}/edits/enhance`: Shotwell's auto-enhance adjustments computed
     /// from the unedited current file (photos only).
-    pub async fn enhance(&self, id: MediaId) -> Result<Adjustments> {
-        let (_, adjustments) = self.enhance_raw(id).await?;
+    pub async fn enhance(&self, id: MediaId, vis: Visibility) -> Result<Adjustments> {
+        let (_, adjustments) = self.enhance_raw(id, vis).await?;
         adjustments.map_err(derivative_error)
     }
 
@@ -541,6 +620,7 @@ impl Library {
     pub(crate) async fn enhance_raw(
         &self,
         id: MediaId,
+        vis: Visibility,
     ) -> Result<(
         media::EnhanceSource,
         std::result::Result<Adjustments, DerivativeError>,
@@ -550,6 +630,7 @@ impl Library {
                 id,
                 DerivativeKind::Preview { webp: false },
                 true,
+                vis,
                 move |tx| media::enhance_source(tx, id)?.ok_or(Error::NotFound("media")),
             )
             .await?;
@@ -566,12 +647,13 @@ impl Library {
         id: MediaId,
         edits: Edits,
         max_edge: u32,
+        vis: Visibility,
     ) -> Result<Arc<[u8]>> {
         edits
             .validate()
             .map_err(|e| Error::invalid("edits", e.to_string()))?;
         let mut req = self
-            .derivative_request(id, DerivativeKind::Preview { webp: false }, true)
+            .derivative_request(id, DerivativeKind::Preview { webp: false }, true, vis)
             .await?;
         if req.detail.summary.kind != MediaKind::Photo {
             return Err(Error::invalid("id", "not a photo"));
@@ -588,14 +670,16 @@ impl Library {
         &self,
         id: MediaId,
         file: MediaFileId,
+        vis: Visibility,
     ) -> Result<(FileRole, StoredFile)> {
         self.db
-            .read(move |tx| media::attached_file(tx, id, file))
+            .read(move |tx| media::attached_file(tx, id, file, vis))
             .await
     }
 
-    /// `GET /media/tags`: the explicit tags of each existing item, in request order.
-    pub async fn media_tags(&self, ids: Vec<MediaId>) -> Result<Vec<MediaTags>> {
+    /// `GET /media/tags`: the explicit tags of each existing item (visible to `vis`),
+    /// in request order.
+    pub async fn media_tags(&self, ids: Vec<MediaId>, vis: Visibility) -> Result<Vec<MediaTags>> {
         if ids.len() > MEDIA_TAGS_MAX_IDS {
             return Err(Error::invalid(
                 "ids",
@@ -608,7 +692,7 @@ impl Library {
                 let tree = tags::TagTree::load(tx)?;
                 let mut out = Vec::with_capacity(ids.len());
                 for id in ids {
-                    if crate::query::media_exists(tx, id)? {
+                    if crate::query::media_exists(tx, id, vis)? {
                         out.push(MediaTags {
                             media_id: id,
                             tags: tags::tags_of(tx, &tree, id)?,
@@ -635,6 +719,7 @@ impl Library {
         &self,
         ids: Vec<MediaId>,
         options: ExportOptions,
+        vis: Visibility,
     ) -> Result<Vec<ZipEntry>> {
         check_selection(&ids)?;
         let ids = dedup_preserving(&ids);
@@ -659,7 +744,12 @@ impl Library {
                     let mut out = Vec::with_capacity(chunk.len());
                     for id in chunk {
                         let summary = crate::rows::summaries_by_ids(tx, &[id])?;
-                        let Some(s) = summary.into_iter().next() else {
+                        // A hidden item does not exist for a caller that does not see it.
+                        let Some(s) = summary
+                            .into_iter()
+                            .next()
+                            .filter(|s| vis.sees_hidden() || !s.hidden)
+                        else {
                             return Err(Error::invalid("media", format!("no media {id}")));
                         };
                         let file = match variant {
@@ -799,12 +889,13 @@ impl Library {
         name: Option<String>,
         comment: Option<String>,
         media: Vec<MediaId>,
+        vis: Visibility,
         now: Timestamp,
     ) -> Result<EventInfo> {
         check_selection(&media)?;
         self.db
             .write(move |tx| {
-                let id = events::create(tx, name.as_deref(), comment.as_deref(), &media, now)?;
+                let id = events::create(tx, name.as_deref(), comment.as_deref(), &media, vis, now)?;
                 events::get(tx, id)
             })
             .await
@@ -851,12 +942,13 @@ impl Library {
         id: EventId,
         media: Vec<MediaId>,
         name: Option<String>,
+        vis: Visibility,
         now: Timestamp,
     ) -> Result<EventInfo> {
         check_selection(&media)?;
         self.db
             .write(move |tx| {
-                let new = events::split(tx, id, &media, name.as_deref(), now)?;
+                let new = events::split(tx, id, &media, name.as_deref(), vis, now)?;
                 events::get(tx, new)
             })
             .await
@@ -867,11 +959,12 @@ impl Library {
         &self,
         id: EventId,
         media: MediaId,
+        vis: Visibility,
         now: Timestamp,
     ) -> Result<EventInfo> {
         self.db
             .write(move |tx| {
-                events::set_primary(tx, id, media, now)?;
+                events::set_primary(tx, id, media, vis, now)?;
                 events::get(tx, id)
             })
             .await
@@ -922,10 +1015,11 @@ impl Library {
         tag: TagId,
         sel: MediaSelection,
         attach: bool,
+        vis: Visibility,
         now: Timestamp,
     ) -> Result<BulkResult> {
         self.chunked(sel.media, move |tx, c| {
-            let (changed, skipped) = tags::attach_one(tx, tag, c, attach, now)?;
+            let (changed, skipped) = tags::attach_one(tx, tag, c, attach, vis, now)?;
             Ok(BulkOutcome { changed, skipped })
         })
         .await
@@ -984,9 +1078,10 @@ impl Library {
         &self,
         limit: u32,
         cursor: Option<Cursor>,
+        vis: Visibility,
     ) -> Result<Page<DuplicateGroup>> {
         self.db
-            .read(move |tx| duplicates::list(tx, limit, cursor.as_ref()))
+            .read(move |tx| duplicates::list(tx, limit, cursor.as_ref(), vis))
             .await
     }
 }

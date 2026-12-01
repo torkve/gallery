@@ -22,13 +22,14 @@ pub fn routes() -> Router<AppState> {
 
 async fn changes(
     State(state): State<AppState>,
-    _p: RequireRole<Viewer>,
+    p: RequireRole<Viewer>,
     ApiQuery(q): ApiQuery<ChangesQuery>,
 ) -> ApiResult<Json<ChangesResponse>> {
     let limit = effective_limit(q.limit);
+    let vis = p.visibility();
     let page = state
         .db()
-        .read(move |tx| gallery_db::changelog::changes_since(tx, q.since, limit))
+        .read(move |tx| gallery_db::changelog::changes_since(tx, q.since, limit, vis))
         .await
         .map_err(ApiError::from)?;
     Ok(Json(page))

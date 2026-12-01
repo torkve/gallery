@@ -27,15 +27,26 @@ async fn suggestions_follow_seeds_and_rejections_are_remembered() {
     let env = Env::new().await;
     let seed = one_face(&env, RED).await;
     let p = env.person("Ann").await;
-    env.faces().assign(seed, p, NOW).await.unwrap();
+    env.faces()
+        .assign(seed, p, gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap();
     let similar = one_face(&env, [230, 30, 25]).await;
     let other = one_face(&env, GREEN).await;
     env.index().await;
-    let f = env.faces().face(similar).await.unwrap();
+    let f = env
+        .faces()
+        .face(similar, gallery_types::Visibility::All)
+        .await
+        .unwrap();
     assert_eq!((f.state, f.person_id), (FaceState::Suggested, Some(p)));
     assert!(f.score.unwrap() > 0.9);
     assert_eq!(
-        env.faces().face(other).await.unwrap().state,
+        env.faces()
+            .face(other, gallery_types::Visibility::All)
+            .await
+            .unwrap()
+            .state,
         FaceState::Detected
     );
     let page = env.faces().suggestions(Some(p), 10, None).await.unwrap();
@@ -55,15 +66,30 @@ async fn suggestions_follow_seeds_and_rejections_are_remembered() {
 
     // Reject: remembered; later passes never propose Ann again, even after her seeds
     // change.
-    let r = env.faces().reject(similar, NOW).await.unwrap();
+    let r = env
+        .faces()
+        .reject(similar, gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap();
     assert_eq!((r.state, r.person_id), (FaceState::Detected, None));
     let more = one_face(&env, [235, 25, 20]).await;
-    env.faces().assign(more, p, NOW).await.unwrap();
+    env.faces()
+        .assign(more, p, gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap();
     env.index().await;
-    let f = env.faces().face(similar).await.unwrap();
+    let f = env
+        .faces()
+        .face(similar, gallery_types::Visibility::All)
+        .await
+        .unwrap();
     assert_eq!((f.state, f.person_id), (FaceState::Detected, None));
     // Confirming explicitly overrides the rejection.
-    let c = env.faces().confirm(similar, Some(p), NOW).await.unwrap();
+    let c = env
+        .faces()
+        .confirm(similar, Some(p), gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap();
     assert_eq!((c.state, c.person_id), (FaceState::Confirmed, Some(p)));
     let rejections: i64 = env
         .query(move |c| {
@@ -77,12 +103,18 @@ async fn suggestions_follow_seeds_and_rejections_are_remembered() {
     assert_eq!(rejections, 0);
     // Confirming without a person needs a suggestion.
     assert!(matches!(
-        env.faces().confirm(other, None, NOW).await,
+        env.faces()
+            .confirm(other, None, gallery_types::Visibility::All, NOW)
+            .await,
         Err(Error::Invalid { .. })
     ));
     // Rejecting an unassigned detection dismisses it.
     assert_eq!(
-        env.faces().reject(other, NOW).await.unwrap().state,
+        env.faces()
+            .reject(other, gallery_types::Visibility::All, NOW)
+            .await
+            .unwrap()
+            .state,
         FaceState::Rejected
     );
 }
@@ -100,12 +132,19 @@ async fn thresholds_and_auto_confirmation() {
     let env = Env::with(settings, Arc::new(FakeEngine::new())).await;
     let seed = one_face(&env, RED).await;
     let p = env.person("Ann").await;
-    env.faces().assign(seed, p, NOW).await.unwrap();
+    env.faces()
+        .assign(seed, p, gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap();
     let same = one_face(&env, RED).await; // identical colour: similarity ≈ 1
     let near = one_face(&env, [200, 60, 60]).await; // between the thresholds
     let far = one_face(&env, [160, 160, 40]).await; // below the match threshold
     env.index().await;
-    let s = env.faces().face(same).await.unwrap();
+    let s = env
+        .faces()
+        .face(same, gallery_types::Visibility::All)
+        .await
+        .unwrap();
     assert_eq!((s.state, s.person_id), (FaceState::Confirmed, Some(p)));
     let auto: bool = env
         .query(move |c| {
@@ -117,10 +156,18 @@ async fn thresholds_and_auto_confirmation() {
         })
         .await;
     assert!(auto);
-    let n = env.faces().face(near).await.unwrap();
+    let n = env
+        .faces()
+        .face(near, gallery_types::Visibility::All)
+        .await
+        .unwrap();
     assert_eq!(n.state, FaceState::Suggested, "{n:?}");
     assert_eq!(
-        env.faces().face(far).await.unwrap().state,
+        env.faces()
+            .face(far, gallery_types::Visibility::All)
+            .await
+            .unwrap()
+            .state,
         FaceState::Detected
     );
     // Auto-confirmed faces are not seeds: a face matching only the auto-confirmed one
@@ -152,7 +199,11 @@ async fn clusters_are_stable_and_become_people() {
     assert_eq!(c.size, 4);
     assert!(c.id.0 >= 1);
     assert_eq!(
-        env.faces().face(lone).await.unwrap().state,
+        env.faces()
+            .face(lone, gallery_types::Visibility::All)
+            .await
+            .unwrap()
+            .state,
         FaceState::Detected
     );
     // A new member joins the same label.
@@ -177,6 +228,7 @@ async fn clusters_are_stable_and_become_people() {
                 cluster_id: Some(c.id),
                 faces: vec![],
             },
+            gallery_types::Visibility::All,
             NOW,
         )
         .await
@@ -201,6 +253,7 @@ async fn clusters_are_stable_and_become_people() {
                 cluster_id: Some(FaceClusterId(999)),
                 faces: vec![],
             },
+            gallery_types::Visibility::All,
             NOW,
         )
         .await;
@@ -236,12 +289,17 @@ async fn naming_a_cluster_leaves_trashed_faces_alone() {
                 cluster_id: Some(cluster),
                 faces: vec![],
             },
+            gallery_types::Visibility::All,
             NOW,
         )
         .await
         .unwrap();
     assert_eq!(person.summary.face_count, 3);
-    let f = env.faces().face(trashed).await.unwrap();
+    let f = env
+        .faces()
+        .face(trashed, gallery_types::Visibility::All)
+        .await
+        .unwrap();
     assert_eq!((f.state, f.person_id), (FaceState::Detected, None));
 }
 
@@ -261,11 +319,17 @@ async fn single_face_decisions_log_the_destination_person() {
         .await
     }
     let before = logged(&env, p).await;
-    env.faces().assign(face, p, NOW).await.unwrap();
+    env.faces()
+        .assign(face, p, gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap();
     assert_eq!(logged(&env, p).await, before + 1, "assign");
     let q = env.person("Bob").await;
     let before = logged(&env, q).await;
-    env.faces().confirm(face, Some(q), NOW).await.unwrap();
+    env.faces()
+        .confirm(face, Some(q), gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap();
     assert_eq!(
         logged(&env, q).await,
         before + 1,
@@ -330,10 +394,17 @@ async fn purging_a_seed_withdraws_the_suggestions_it_made() {
     let env = Env::new().await;
     let seed = one_face(&env, RED).await;
     let p = env.person("Ann").await;
-    env.faces().assign(seed, p, NOW).await.unwrap();
+    env.faces()
+        .assign(seed, p, gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap();
     let similar = one_face(&env, [230, 30, 25]).await;
     env.index().await;
-    let f = env.faces().face(similar).await.unwrap();
+    let f = env
+        .faces()
+        .face(similar, gallery_types::Visibility::All)
+        .await
+        .unwrap();
     assert_eq!((f.state, f.person_id), (FaceState::Suggested, Some(p)));
     let dirty = || {
         env.query(|c| {
@@ -374,7 +445,11 @@ async fn purging_a_seed_withdraws_the_suggestions_it_made() {
         .await;
     assert_eq!(queued, 1);
     env.index().await;
-    let f = env.faces().face(similar).await.unwrap();
+    let f = env
+        .faces()
+        .face(similar, gallery_types::Visibility::All)
+        .await
+        .unwrap();
     assert_eq!((f.state, f.person_id), (FaceState::Detected, None));
     assert_eq!(dirty().await, 0);
     // Nothing dirty: deleting media without seed faces schedules nothing.
@@ -391,10 +466,17 @@ async fn restored_faces_are_re_evaluated() {
     let env = Env::new().await;
     let seed = one_face(&env, RED).await;
     let p = env.person("Ann").await;
-    env.faces().assign(seed, p, NOW).await.unwrap();
+    env.faces()
+        .assign(seed, p, gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap();
     let similar = one_face(&env, [230, 30, 25]).await;
     env.index().await;
-    let f = env.faces().face(similar).await.unwrap();
+    let f = env
+        .faces()
+        .face(similar, gallery_types::Visibility::All)
+        .await
+        .unwrap();
     assert_eq!((f.state, f.person_id), (FaceState::Suggested, Some(p)));
     let set_trashed = |trashed: Option<i64>| {
         env.db.write(move |c| {
@@ -407,14 +489,25 @@ async fn restored_faces_are_re_evaluated() {
     };
     // While its photo is in the trash, Ann's only seed goes: the pass skips the face.
     set_trashed(Some(1)).await.unwrap();
-    env.faces().reject(seed, NOW).await.unwrap();
+    env.faces()
+        .reject(seed, gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap();
     env.index().await;
-    let f = env.faces().face(similar).await.unwrap();
+    let f = env
+        .faces()
+        .face(similar, gallery_types::Visibility::All)
+        .await
+        .unwrap();
     assert_eq!((f.state, f.person_id), (FaceState::Suggested, Some(p)));
     // Restored: the next pass withdraws the stale suggestion.
     set_trashed(None).await.unwrap();
     env.index().await;
-    let f = env.faces().face(similar).await.unwrap();
+    let f = env
+        .faces()
+        .face(similar, gallery_types::Visibility::All)
+        .await
+        .unwrap();
     assert_eq!((f.state, f.person_id), (FaceState::Detected, None));
 }
 
@@ -427,14 +520,29 @@ async fn merge_split_delete_and_links_bookkeeping() {
     let a = env.person("Ann").await;
     let b = env.person("Bea").await;
     let f = env.faces();
-    f.assign(a_face, a, NOW).await.unwrap();
-    f.assign(b_face, b, NOW).await.unwrap();
-    f.assign(b_face2, b, NOW).await.unwrap();
-    // A rejection of Bea for the red face, and links on both.
-    f.reject(f.confirm(a_face, Some(b), NOW).await.unwrap().id, NOW)
+    f.assign(a_face, a, gallery_types::Visibility::All, NOW)
         .await
         .unwrap();
-    f.assign(a_face, a, NOW).await.unwrap();
+    f.assign(b_face, b, gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap();
+    f.assign(b_face2, b, gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap();
+    // A rejection of Bea for the red face, and links on both.
+    f.reject(
+        f.confirm(a_face, Some(b), gallery_types::Visibility::All, NOW)
+            .await
+            .unwrap()
+            .id,
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
+    f.assign(a_face, a, gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap();
     let link = |id: &str| PersonLink {
         source: PersonLinkSource::Apple,
         external_id: id.into(),
@@ -501,9 +609,16 @@ async fn merge_split_delete_and_links_bookkeeping() {
     // A face the user rejected for Ann that recognition later auto-confirmed for Bea:
     // merging Bea into Ann must not turn it into a confirmed face of Ann.
     let auto_face = one_face(&env, GREEN).await;
-    f.reject(f.confirm(auto_face, Some(a), NOW).await.unwrap().id, NOW)
-        .await
-        .unwrap();
+    f.reject(
+        f.confirm(auto_face, Some(a), gallery_types::Visibility::All, NOW)
+            .await
+            .unwrap()
+            .id,
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
     env.db
         .write(move |c| {
             c.execute(
@@ -520,9 +635,16 @@ async fn merge_split_delete_and_links_bookkeeping() {
     // the user rejected for Bea. The rejection moves to Ann with the merge, so the face
     // leaves her, her cover is cleared and the change is logged.
     let own_face = one_face(&env, RED).await;
-    f.reject(f.confirm(own_face, Some(b), NOW).await.unwrap().id, NOW)
-        .await
-        .unwrap();
+    f.reject(
+        f.confirm(own_face, Some(b), gallery_types::Visibility::All, NOW)
+            .await
+            .unwrap()
+            .id,
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
     env.db
         .write(move |c| {
             c.execute(
@@ -621,6 +743,7 @@ async fn merge_split_delete_and_links_bookkeeping() {
                 cluster_id: None,
                 faces: vec![b_face2],
             },
+            gallery_types::Visibility::All,
             NOW,
         )
         .await
@@ -647,6 +770,7 @@ async fn merge_split_delete_and_links_bookkeeping() {
                 hidden: Some(true),
                 cover_face_id: Some(Some(a_face)),
             },
+            gallery_types::Visibility::All,
             NOW,
         )
         .await
@@ -664,7 +788,8 @@ async fn merge_split_delete_and_links_bookkeeping() {
         ..UpdatePersonRequest::default()
     };
     assert!(matches!(
-        f.update_person(a, bad_cover, NOW).await,
+        f.update_person(a, bad_cover, gallery_types::Visibility::All, NOW)
+            .await,
         Err(Error::Invalid { .. })
     ));
     let empty = UpdatePersonRequest {
@@ -672,7 +797,8 @@ async fn merge_split_delete_and_links_bookkeeping() {
         ..UpdatePersonRequest::default()
     };
     assert!(matches!(
-        f.update_person(a, empty, NOW).await,
+        f.update_person(a, empty, gallery_types::Visibility::All, NOW)
+            .await,
         Err(Error::Invalid { .. })
     ));
     // Hidden people are listed only on request.
@@ -711,7 +837,10 @@ async fn merge_split_delete_and_links_bookkeeping() {
         Err(Error::NotFound("link"))
     ));
     f.delete_person(a, NOW).await.unwrap();
-    let fa = f.face(a_face).await.unwrap();
+    let fa = f
+        .face(a_face, gallery_types::Visibility::All)
+        .await
+        .unwrap();
     assert_eq!((fa.state, fa.person_id), (FaceState::Detected, None));
     let links: i64 = env
         .query(|c| c.query_row("SELECT count(*) FROM person_links", [], |r| r.get(0)))
@@ -737,7 +866,10 @@ async fn covers_follow_faces_and_suggestion_pages_are_exact() {
     let a = env.person("A").await;
     let b = env.person("B").await;
     let faces = env.faces();
-    faces.assign(f1, a, NOW).await.unwrap();
+    faces
+        .assign(f1, a, gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap();
     faces
         .update_person(
             a,
@@ -745,11 +877,15 @@ async fn covers_follow_faces_and_suggestion_pages_are_exact() {
                 cover_face_id: Some(Some(f1)),
                 ..UpdatePersonRequest::default()
             },
+            gallery_types::Visibility::All,
             NOW,
         )
         .await
         .unwrap();
-    faces.assign(f1, b, NOW).await.unwrap();
+    faces
+        .assign(f1, b, gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap();
     assert_eq!(faces.person(a).await.unwrap().summary.cover_face_id, None);
     assert_eq!(
         faces.person(b).await.unwrap().summary.cover_face_id,
@@ -805,11 +941,18 @@ async fn changed_thresholds_re_evaluate_indexed_faces() {
     let env = Env::with(strict, Arc::new(FakeEngine::new())).await;
     let seed = one_face(&env, RED).await;
     let p = env.person("Ann").await;
-    env.faces().assign(seed, p, NOW).await.unwrap();
+    env.faces()
+        .assign(seed, p, gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap();
     let near = one_face(&env, [200, 60, 60]).await;
     env.index().await;
     assert_eq!(
-        env.faces().face(near).await.unwrap().state,
+        env.faces()
+            .face(near, gallery_types::Visibility::All)
+            .await
+            .unwrap()
+            .state,
         FaceState::Detected
     );
     // Same data, default thresholds: the next pass re-evaluates every face.
@@ -818,7 +961,11 @@ async fn changed_thresholds_re_evaluate_indexed_faces() {
         ..env
     };
     relaxed.index().await;
-    let f = relaxed.faces().face(near).await.unwrap();
+    let f = relaxed
+        .faces()
+        .face(near, gallery_types::Visibility::All)
+        .await
+        .unwrap();
     assert_eq!((f.state, f.person_id), (FaceState::Suggested, Some(p)));
 }
 
@@ -835,11 +982,18 @@ async fn disabling_auto_confirmation_revises_automatic_decisions() {
     let env = Env::with(auto.clone(), Arc::new(FakeEngine::new())).await;
     let seed = one_face(&env, RED).await;
     let p = env.person("Ann").await;
-    env.faces().assign(seed, p, NOW).await.unwrap();
+    env.faces()
+        .assign(seed, p, gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap();
     let same = one_face(&env, RED).await;
     env.index().await;
     assert_eq!(
-        env.faces().face(same).await.unwrap().state,
+        env.faces()
+            .face(same, gallery_types::Visibility::All)
+            .await
+            .unwrap()
+            .state,
         FaceState::Confirmed
     );
     let manual = Env {
@@ -853,11 +1007,20 @@ async fn disabling_auto_confirmation_revises_automatic_decisions() {
         ..env
     };
     manual.index().await;
-    let f = manual.faces().face(same).await.unwrap();
+    let f = manual
+        .faces()
+        .face(same, gallery_types::Visibility::All)
+        .await
+        .unwrap();
     assert_eq!((f.state, f.person_id), (FaceState::Suggested, Some(p)));
     // The human-confirmed seed is untouched.
     assert_eq!(
-        manual.faces().face(seed).await.unwrap().state,
+        manual
+            .faces()
+            .face(seed, gallery_types::Visibility::All)
+            .await
+            .unwrap()
+            .state,
         FaceState::Confirmed
     );
 }
@@ -875,10 +1038,17 @@ async fn confirming_an_automatic_decision_makes_it_permanent() {
     let env = Env::with(auto.clone(), Arc::new(FakeEngine::new())).await;
     let seed = one_face(&env, RED).await;
     let p = env.person("Ann").await;
-    env.faces().assign(seed, p, NOW).await.unwrap();
+    env.faces()
+        .assign(seed, p, gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap();
     let same = one_face(&env, RED).await;
     env.index().await;
-    let c = env.faces().confirm(same, None, NOW).await.unwrap();
+    let c = env
+        .faces()
+        .confirm(same, None, gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap();
     assert_eq!(c.state, FaceState::Confirmed);
     let auto_flag: bool = env
         .query(move |c| {
@@ -903,7 +1073,12 @@ async fn confirming_an_automatic_decision_makes_it_permanent() {
     };
     manual.index().await;
     assert_eq!(
-        manual.faces().face(same).await.unwrap().state,
+        manual
+            .faces()
+            .face(same, gallery_types::Visibility::All)
+            .await
+            .unwrap()
+            .state,
         FaceState::Confirmed
     );
 }
@@ -915,8 +1090,14 @@ async fn faces_of_hidden_media_leave_the_people_views_until_unhidden() {
     let cover = one_face(&env, RED).await;
     let other = one_face(&env, RED).await;
     let p = env.person("Ann").await;
-    faces.assign(cover, p, NOW).await.unwrap();
-    faces.assign(other, p, NOW).await.unwrap();
+    faces
+        .assign(cover, p, gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap();
+    faces
+        .assign(other, p, gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap();
     faces
         .update_person(
             p,
@@ -924,6 +1105,7 @@ async fn faces_of_hidden_media_leave_the_people_views_until_unhidden() {
                 cover_face_id: Some(Some(cover)),
                 ..UpdatePersonRequest::default()
             },
+            gallery_types::Visibility::All,
             NOW,
         )
         .await
@@ -934,7 +1116,10 @@ async fn faces_of_hidden_media_leave_the_people_views_until_unhidden() {
         blues.push(one_face(&env, BLUE).await);
     }
     env.index().await;
-    let f = faces.face(similar).await.unwrap();
+    let f = faces
+        .face(similar, gallery_types::Visibility::All)
+        .await
+        .unwrap();
     assert_eq!((f.state, f.person_id), (FaceState::Suggested, Some(p)));
     let set_hidden = |ids: Vec<FaceId>, hidden: bool| {
         env.db.write(move |c| {
@@ -1033,10 +1218,16 @@ async fn faces_of_hidden_media_leave_the_people_views_until_unhidden() {
     // A recognition pass while hidden changes nothing: the hidden confirmed face is
     // still a seed, the hidden suggestion stays.
     env.index().await;
-    let f = faces.face(similar).await.unwrap();
+    let f = faces
+        .face(similar, gallery_types::Visibility::All)
+        .await
+        .unwrap();
     assert_eq!((f.state, f.person_id), (FaceState::Suggested, Some(p)));
     // Operations by face id still see the faces.
-    let c = faces.face(cover).await.unwrap();
+    let c = faces
+        .face(cover, gallery_types::Visibility::All)
+        .await
+        .unwrap();
     assert_eq!((c.state, c.person_id), (FaceState::Confirmed, Some(p)));
     assert_eq!(
         shown().await,

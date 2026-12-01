@@ -3,6 +3,7 @@
 
 import { h, uid } from '../../core/dom.js';
 import { t } from '../../core/i18n.js';
+import { hasRole } from '../../core/session.js';
 import './strings.js';
 
 /** URL keys that are /media filters on the map (bbox/place are the map's own). */
@@ -18,12 +19,14 @@ export function dayToInstant(v, end = false) {
   return dt.toISOString().replace(/\.\d{3}Z$/, 'Z');
 }
 
-/** URL query → API filters ({} when none). */
+/** URL query → API filters ({} when none). `hidden` only for administrators (the
+ * server refuses it to anybody else; a stale URL must not break the map). */
 export function apiFilters(query) {
   const out = {};
   for (const k of FILTER_KEYS) {
     const v = query.get(k);
     if (v === null || v === '') continue;
+    if (k === 'hidden' && !hasRole('admin')) continue;
     if (k === 'from') out[k] = dayToInstant(v);
     else if (k === 'to') out[k] = dayToInstant(v, true);
     else out[k] = v;
@@ -75,7 +78,7 @@ export function filterBar(query, onChange) {
     if (v) chips.push([k, t(key, { id: v })]);
   }
   if (cur.get('q')) chips.push(['q', t('map.filter.q', { q: cur.get('q') })]);
-  if (cur.get('hidden') === 'true') chips.push(['hidden', t('map.filter.hidden')]);
+  if (cur.get('hidden') === 'true' && hasRole('admin')) chips.push(['hidden', t('map.filter.hidden')]);
 
   return h('div', { class: 'map-filters', role: 'group', 'aria-label': t('map.filters') },
     h('label', { class: 'visually-hidden', for: ratingId }, t('map.filter.rating')), rating,

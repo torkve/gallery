@@ -142,7 +142,8 @@ pub struct GeocodedPlace {
     pub lat: f64,
     /// Longitude of the locality centre.
     pub lon: f64,
-    /// The `places` row of this locality when media are (or were) attached to it.
+    /// The `places` row of this locality when `GET /places` lists it (visible media are
+    /// attached to it).
     pub place_id: Option<PlaceId>,
 }
 

@@ -22,7 +22,7 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use unicode_normalization::UnicodeNormalization;
 
-use gallery_db::changelog::record_change;
+use gallery_db::changelog::{self, ChangeScope, record_change};
 use gallery_db::jobs::{self, NewJob, priority};
 use gallery_types::api::faces::{AssignClusterResponse, ClusterDismissResponse, FaceInfo};
 use gallery_types::api::people::{
@@ -31,7 +31,7 @@ use gallery_types::api::people::{
 };
 use gallery_types::{
     ChangeEntity, ChangeOp, DeviceId, FaceBox, FaceClusterId, FaceId, FaceState, MediaId,
-    MediaKind, PersonId, Timestamp,
+    MediaKind, PersonId, Timestamp, Visibility,
 };
 
 use crate::error::{Error, Result};
@@ -105,6 +105,9 @@ pub fn schedule_index_if_dirty(conn: &Connection, now: Timestamp) -> Result<bool
     Ok(dirty)
 }
 
+/// Records a change: a face or media entry is restricted to administrators while its
+/// media is hidden (as it is now; deletions use [`change_as`]), anything else is
+/// public.
 fn change(
     conn: &Connection,
     entity: ChangeEntity,
@@ -112,8 +115,44 @@ fn change(
     op: ChangeOp,
     now: Timestamp,
 ) -> Result<()> {
-    record_change(conn, entity, id, op, now)?;
+    let scope = match entity {
+        ChangeEntity::Face => changelog::face_scope(conn, id)?,
+        ChangeEntity::Media => changelog::media_scope(conn, id)?,
+        _ => ChangeScope::Public,
+    };
+    change_as(conn, entity, id, op, scope, now)
+}
+
+/// Records a change with an explicit scope.
+fn change_as(
+    conn: &Connection,
+    entity: ChangeEntity,
+    id: i64,
+    op: ChangeOp,
+    scope: ChangeScope,
+    now: Timestamp,
+) -> Result<()> {
+    record_change(conn, entity, id, op, scope, now)?;
     Ok(())
+}
+
+/// A change of `person` caused only by a decision on `face`: restricted to
+/// administrators when the face's media is hidden.
+fn person_change_by_face(
+    conn: &Connection,
+    person: PersonId,
+    face: FaceId,
+    now: Timestamp,
+) -> Result<()> {
+    let scope = changelog::face_scope(conn, face.0)?;
+    change_as(
+        conn,
+        ChangeEntity::Person,
+        person.0,
+        ChangeOp::Update,
+        scope,
+        now,
+    )
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -172,7 +211,7 @@ fn assign_to(conn: &Connection, face: FaceRow, person: PersonId, now: Timestamp)
         reject_pair(conn, face.id, old, now)?;
         drop_cover(conn, old, face.id, now)?;
         mark_dirty(conn, old)?;
-        change(conn, ChangeEntity::Person, old.0, ChangeOp::Update, now)?;
+        person_change_by_face(conn, old, face.id, now)?;
     }
     let state = if face.state == FaceState::Manual {
         FaceState::Manual
@@ -193,10 +232,11 @@ fn assign_to(conn: &Connection, face: FaceRow, person: PersonId, now: Timestamp)
     change(conn, ChangeEntity::Face, face.id.0, ChangeOp::Update, now)
 }
 
-/// `POST /people`.
+/// `POST /people`. Faces of hidden media are missing unless `vis` sees them.
 pub fn create_person(
     conn: &Connection,
     req: &CreatePersonRequest,
+    vis: Visibility,
     now: Timestamp,
 ) -> Result<PersonDetail> {
     let name = person_name(&req.name)?;
@@ -205,6 +245,7 @@ pub fn create_person(
     }
     let mut faces = Vec::with_capacity(req.faces.len());
     for id in &req.faces {
+        store::require_face_visible(conn, *id, vis)?;
         faces.push(face_row(conn, *id)?);
     }
     if let Some(cluster) = req.cluster_id {
@@ -235,11 +276,13 @@ pub fn create_person(
     store::person_detail(conn, id)
 }
 
-/// `PATCH /people/{id}`.
+/// `PATCH /people/{id}`. A cover face of a hidden item does not exist unless `vis`
+/// sees it.
 pub fn update_person(
     conn: &Connection,
     id: PersonId,
     req: &UpdatePersonRequest,
+    vis: Visibility,
     now: Timestamp,
 ) -> Result<PersonDetail> {
     require_person(conn, id)?;
@@ -258,7 +301,8 @@ pub fn update_person(
     }
     if let Some(cover) = req.cover_face_id {
         if let Some(face) = cover {
-            let f = face_row(conn, face)
+            let f = store::require_face_visible(conn, face, vis)
+                .and_then(|()| face_row(conn, face))
                 .map_err(|_| Error::invalid("cover_face_id", "no such face"))?;
             let assigned =
                 f.person == Some(id) && matches!(f.state, FaceState::Confirmed | FaceState::Manual);
@@ -514,8 +558,10 @@ pub fn confirm_face(
     conn: &Connection,
     id: FaceId,
     person: Option<PersonId>,
+    vis: Visibility,
     now: Timestamp,
 ) -> Result<FaceInfo> {
+    store::require_face_visible(conn, id, vis)?;
     let f = face_row(conn, id)?;
     let target = match (person, f.state, f.person) {
         (Some(p), _, _) => p,
@@ -542,7 +588,7 @@ pub fn confirm_face(
     require_person(conn, target)?;
     assign_to(conn, f, target, now)?;
     // The person's counts and automatic cover change with it.
-    change(conn, ChangeEntity::Person, target.0, ChangeOp::Update, now)?;
+    person_change_by_face(conn, target, id, now)?;
     schedule_index(conn, now, INDEX_DELAY_MS)?;
     store::face(conn, id)
 }
@@ -552,18 +598,26 @@ pub fn assign_face(
     conn: &Connection,
     id: FaceId,
     person: PersonId,
+    vis: Visibility,
     now: Timestamp,
 ) -> Result<FaceInfo> {
+    store::require_face_visible(conn, id, vis)?;
     let f = face_row(conn, id)?;
     require_person(conn, person)?;
     assign_to(conn, f, person, now)?;
-    change(conn, ChangeEntity::Person, person.0, ChangeOp::Update, now)?;
+    person_change_by_face(conn, person, id, now)?;
     schedule_index(conn, now, INDEX_DELAY_MS)?;
     store::face(conn, id)
 }
 
 /// `POST /faces/{id}/reject`.
-pub fn reject_face(conn: &Connection, id: FaceId, now: Timestamp) -> Result<FaceInfo> {
+pub fn reject_face(
+    conn: &Connection,
+    id: FaceId,
+    vis: Visibility,
+    now: Timestamp,
+) -> Result<FaceInfo> {
+    store::require_face_visible(conn, id, vis)?;
     let f = face_row(conn, id)?;
     match (f.state, f.person) {
         (FaceState::Suggested | FaceState::Confirmed, Some(p)) => {
@@ -578,7 +632,7 @@ pub fn reject_face(conn: &Connection, id: FaceId, now: Timestamp) -> Result<Face
                   WHERE id = ?1",
                 params![id, now],
             )?;
-            change(conn, ChangeEntity::Person, p.0, ChangeOp::Update, now)?;
+            person_change_by_face(conn, p, id, now)?;
             schedule_index(conn, now, INDEX_DELAY_MS)?;
         }
         (FaceState::Manual, Some(p)) => {
@@ -589,7 +643,7 @@ pub fn reject_face(conn: &Connection, id: FaceId, now: Timestamp) -> Result<Face
                 "UPDATE faces SET person_id = NULL, score = NULL, updated_at = ?2 WHERE id = ?1",
                 params![id, now],
             )?;
-            change(conn, ChangeEntity::Person, p.0, ChangeOp::Update, now)?;
+            person_change_by_face(conn, p, id, now)?;
             schedule_index(conn, now, INDEX_DELAY_MS)?;
         }
         (FaceState::Rejected, _) => return store::face(conn, id),
@@ -607,24 +661,34 @@ pub fn reject_face(conn: &Connection, id: FaceId, now: Timestamp) -> Result<Face
 }
 
 /// `DELETE /faces/{id}`.
-pub fn delete_face(conn: &Connection, id: FaceId, now: Timestamp) -> Result<()> {
+pub fn delete_face(conn: &Connection, id: FaceId, vis: Visibility, now: Timestamp) -> Result<()> {
+    store::require_face_visible(conn, id, vis)?;
     let f = face_row(conn, id)?;
     let covers: Vec<i64> = conn
         .prepare_cached("SELECT id FROM persons WHERE cover_face_id = ?1")?
         .query_map([id], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
+    // Read before the row goes.
+    let scope = changelog::face_scope(conn, id.0)?;
     conn.execute("DELETE FROM faces WHERE id = ?1", [id])?;
     if let Some(p) = f.person {
         if matches!(f.state, FaceState::Confirmed | FaceState::Manual) {
             mark_dirty(conn, p)?;
             schedule_index(conn, now, INDEX_DELAY_MS)?;
         }
-        change(conn, ChangeEntity::Person, p.0, ChangeOp::Update, now)?;
+        change_as(
+            conn,
+            ChangeEntity::Person,
+            p.0,
+            ChangeOp::Update,
+            scope,
+            now,
+        )?;
     }
     for p in covers {
-        change(conn, ChangeEntity::Person, p, ChangeOp::Update, now)?;
+        change_as(conn, ChangeEntity::Person, p, ChangeOp::Update, scope, now)?;
     }
-    change(conn, ChangeEntity::Face, id.0, ChangeOp::Delete, now)
+    change_as(conn, ChangeEntity::Face, id.0, ChangeOp::Delete, scope, now)
 }
 
 /// `POST /media/{id}/faces`: a box drawn by a user (in the item's current display
@@ -635,14 +699,18 @@ pub fn create_manual_face(
     media: MediaId,
     bbox: &FaceBox,
     person: Option<PersonId>,
+    vis: Visibility,
     now: Timestamp,
 ) -> Result<FaceInfo> {
     bbox.validate()
         .map_err(|e| Error::invalid("box", e.to_string()))?;
+    // A hidden item does not exist unless `vis` sees it.
     let kind: MediaKind = conn
-        .query_row("SELECT kind FROM media WHERE id = ?1", [media], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT kind FROM media WHERE id = ?1 AND (?2 OR hidden = 0)",
+            params![media, vis.sees_hidden()],
+            |r| r.get(0),
+        )
         .optional()?
         .ok_or(Error::NotFound("media"))?;
     if kind != MediaKind::Photo {
@@ -662,7 +730,7 @@ pub fn create_manual_face(
     change(conn, ChangeEntity::Media, media.0, ChangeOp::Update, now)?;
     if let Some(p) = person {
         mark_dirty(conn, p)?;
-        change(conn, ChangeEntity::Person, p.0, ChangeOp::Update, now)?;
+        person_change_by_face(conn, p, id, now)?;
     }
     let job = media_job::<FacesJob>(media).with_priority(priority::INTERACTIVE);
     jobs::enqueue(conn, &job, now)?;
@@ -765,8 +833,13 @@ pub fn restore_cluster(
     cluster: FaceClusterId,
     now: Timestamp,
 ) -> Result<ClusterDismissResponse> {
+    // As for the members (`cluster_members`): faces of trashed or hidden media stay out.
     let ids: Vec<(FaceId, FaceState)> = conn
-        .prepare_cached("SELECT id, state FROM faces WHERE dismissed_cluster = ?1 ORDER BY id")?
+        .prepare_cached(&format!(
+            "SELECT f.id, f.state FROM faces f WHERE f.dismissed_cluster = ?1 AND {} \
+             ORDER BY f.id",
+            store::MEDIA_VISIBLE
+        ))?
         .query_map([cluster.0], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     if ids.is_empty() {

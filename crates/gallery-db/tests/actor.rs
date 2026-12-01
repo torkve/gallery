@@ -20,7 +20,16 @@ async fn write_commits_and_readers_see_it() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir);
     let seq = db
-        .write(|tx| changelog::record_change(tx, ChangeEntity::Media, 1, ChangeOp::Insert, now()))
+        .write(|tx| {
+            changelog::record_change(
+                tx,
+                ChangeEntity::Media,
+                1,
+                ChangeOp::Insert,
+                changelog::ChangeScope::Public,
+                now(),
+            )
+        })
         .await
         .unwrap();
     assert_eq!(seq, ChangeSeq(1));
@@ -44,7 +53,14 @@ async fn failed_write_rolls_back() {
     let db = open(&dir);
     let r: Result<(), AppError> = db
         .write(|tx| {
-            changelog::record_change(tx, ChangeEntity::Media, 1, ChangeOp::Insert, now())?;
+            changelog::record_change(
+                tx,
+                ChangeEntity::Media,
+                1,
+                ChangeOp::Insert,
+                changelog::ChangeScope::Public,
+                now(),
+            )?;
             Err(AppError::Rejected)
         })
         .await;
@@ -59,14 +75,30 @@ async fn panicking_write_is_contained() {
     let db = open(&dir);
     let r: Result<(), Error> = db
         .write(|tx| {
-            changelog::record_change(tx, ChangeEntity::Media, 1, ChangeOp::Insert, now())?;
+            changelog::record_change(
+                tx,
+                ChangeEntity::Media,
+                1,
+                ChangeOp::Insert,
+                changelog::ChangeScope::Public,
+                now(),
+            )?;
             panic!("handler bug");
         })
         .await;
     assert!(matches!(r, Err(Error::Panicked)));
     // The writer thread survives and the partial write was rolled back.
     let seq = db
-        .write(|tx| changelog::record_change(tx, ChangeEntity::Media, 2, ChangeOp::Insert, now()))
+        .write(|tx| {
+            changelog::record_change(
+                tx,
+                ChangeEntity::Media,
+                2,
+                ChangeOp::Insert,
+                changelog::ChangeScope::Public,
+                now(),
+            )
+        })
         .await
         .unwrap();
     assert_eq!(seq, ChangeSeq(1));
@@ -117,7 +149,14 @@ fn blocking_write_outside_runtime() {
     let db = open(&dir);
     let seq = db
         .write_blocking(|tx| {
-            changelog::record_change(tx, ChangeEntity::Tag, 3, ChangeOp::Update, now())
+            changelog::record_change(
+                tx,
+                ChangeEntity::Tag,
+                3,
+                ChangeOp::Update,
+                changelog::ChangeScope::Public,
+                now(),
+            )
         })
         .unwrap();
     assert_eq!(seq, ChangeSeq(1));
@@ -131,5 +170,5 @@ fn reopen_keeps_schema() {
     let v = db
         .write_blocking(|tx| gallery_db::migrate::applied_versions(tx))
         .unwrap();
-    assert_eq!(v, vec![("core".to_owned(), 2)]);
+    assert_eq!(v, vec![("core".to_owned(), 3)]);
 }

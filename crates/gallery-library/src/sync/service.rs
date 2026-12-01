@@ -19,7 +19,7 @@ use gallery_types::api::sync::{
     AssetOutcome, AssetRejection, AssetResult, MAX_SYNC_ASSETS, SyncAssetsRequest,
     SyncAssetsResponse,
 };
-use gallery_types::{DeviceId, Timestamp};
+use gallery_types::{DeviceId, Timestamp, Visibility};
 
 use super::Rules;
 use super::delta::{self, Ctx};
@@ -104,11 +104,13 @@ impl SyncService {
         l
     }
 
-    /// `POST /sync/assets` for `device`.
+    /// `POST /sync/assets` for `device`, whose user sees `vis` (only an administrator's
+    /// device may unhide an item).
     pub async fn apply(
         &self,
         device: DeviceId,
         req: SyncAssetsRequest,
+        vis: Visibility,
         now: Timestamp,
     ) -> Result<SyncAssetsResponse> {
         if req.assets.len() > MAX_SYNC_ASSETS {
@@ -181,6 +183,7 @@ impl SyncService {
                         events: &events,
                         tz: &tz,
                         device,
+                        vis,
                     };
                     let mut out = Vec::with_capacity(chunk.len());
                     for (item, pre, allowed) in &chunk {

@@ -59,7 +59,7 @@ fn patch_updates_fields_and_logs_once() {
         developer: None,
         current_file: None,
     };
-    media::update(&conn, id, &r, &tz(), NOW).unwrap();
+    media::update(&conn, id, &r, &tz(), gallery_types::Visibility::All, NOW).unwrap();
     let d = media::detail(&conn, id).unwrap();
     assert_eq!(d.summary.title.as_deref(), Some("Белые ночи"));
     assert_eq!(d.comment.as_deref(), Some("line1\nline2"));
@@ -94,7 +94,7 @@ fn patch_updates_fields_and_logs_once() {
 
     // Repeating the same PATCH changes nothing and logs nothing.
     let seq = last_seq(&conn);
-    media::update(&conn, id, &r, &tz(), NOW).unwrap();
+    media::update(&conn, id, &r, &tz(), gallery_types::Visibility::All, NOW).unwrap();
     assert!(changes_after(&conn, seq).is_empty());
 
     // null clears.
@@ -105,13 +105,28 @@ fn patch_updates_fields_and_logs_once() {
         location: Some(None),
         ..Default::default()
     };
-    media::update(&conn, id, &clear, &tz(), NOW).unwrap();
+    media::update(
+        &conn,
+        id,
+        &clear,
+        &tz(),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .unwrap();
     let d = media::detail(&conn, id).unwrap();
     assert!(d.summary.title.is_none() && d.comment.is_none() && d.location.is_none());
     assert!(d.summary.taken_at.is_none());
 
     assert!(matches!(
-        media::update(&conn, MediaId(999), &clear, &tz(), NOW),
+        media::update(
+            &conn,
+            MediaId(999),
+            &clear,
+            &tz(),
+            gallery_types::Visibility::All,
+            NOW
+        ),
         Err(Error::NotFound(_))
     ));
     let bad = UpdateMediaRequest {
@@ -119,7 +134,7 @@ fn patch_updates_fields_and_logs_once() {
         ..Default::default()
     };
     assert!(matches!(
-        media::update(&conn, id, &bad, &tz(), NOW),
+        media::update(&conn, id, &bad, &tz(), gallery_types::Visibility::All, NOW),
         Err(Error::Invalid { field: "title", .. })
     ));
     let bad = UpdateMediaRequest {
@@ -131,7 +146,7 @@ fn patch_updates_fields_and_logs_once() {
         ..Default::default()
     };
     assert!(matches!(
-        media::update(&conn, id, &bad, &tz(), NOW),
+        media::update(&conn, id, &bad, &tz(), gallery_types::Visibility::All, NOW),
         Err(Error::Invalid {
             field: "location",
             ..
@@ -157,20 +172,42 @@ fn raw_developer_selects_the_development_file() {
         ..Default::default()
     };
     assert!(matches!(
-        media::update(&conn, jpeg, &dev(RawDeveloper::Camera), &tz(), NOW),
+        media::update(
+            &conn,
+            jpeg,
+            &dev(RawDeveloper::Camera),
+            &tz(),
+            gallery_types::Visibility::All,
+            NOW
+        ),
         Err(Error::Invalid {
             field: "developer",
             ..
         })
     ));
     assert!(matches!(
-        media::update(&conn, raw, &dev(RawDeveloper::Shotwell), &tz(), NOW),
+        media::update(
+            &conn,
+            raw,
+            &dev(RawDeveloper::Shotwell),
+            &tz(),
+            gallery_types::Visibility::All,
+            NOW
+        ),
         Err(Error::Invalid {
             field: "developer",
             ..
         })
     ));
-    media::update(&conn, raw, &dev(RawDeveloper::Camera), &tz(), NOW).unwrap();
+    media::update(
+        &conn,
+        raw,
+        &dev(RawDeveloper::Camera),
+        &tz(),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .unwrap();
     let d = media::detail(&conn, raw).unwrap();
     assert_eq!(d.developer, Some(RawDeveloper::Camera));
     assert_eq!(d.summary.edits_rev, 1);
@@ -179,7 +216,15 @@ fn raw_developer_selects_the_development_file() {
         CurrentFile::Stored(s) => assert_eq!(s.location.rel_path, "b.JPG"),
         other => panic!("{other:?}"),
     }
-    media::update(&conn, raw, &dev(RawDeveloper::Embedded), &tz(), NOW).unwrap();
+    media::update(
+        &conn,
+        raw,
+        &dev(RawDeveloper::Embedded),
+        &tz(),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .unwrap();
     assert!(media::detail(&conn, raw).unwrap().files[0].current);
 }
 
@@ -200,19 +245,34 @@ fn edits_are_validated_versioned_and_reverted() {
         }),
         ..Edits::default()
     };
-    let r = media::put_edits(&conn, id, &crop, Some(0), NOW).unwrap();
+    let r = media::put_edits(
+        &conn,
+        id,
+        &crop,
+        Some(0),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .unwrap();
     assert_eq!(r.edits_rev, 1);
     let s = media::detail(&conn, id).unwrap().summary;
     assert_eq!((s.width, s.height), (Some(1000), Some(500)));
     // Same document again: no new revision.
     assert_eq!(
-        media::put_edits(&conn, id, &crop, None, NOW)
+        media::put_edits(&conn, id, &crop, None, gallery_types::Visibility::All, NOW)
             .unwrap()
             .edits_rev,
         1
     );
     assert!(matches!(
-        media::put_edits(&conn, id, &crop, Some(0), NOW),
+        media::put_edits(
+            &conn,
+            id,
+            &crop,
+            Some(0),
+            gallery_types::Visibility::All,
+            NOW
+        ),
         Err(Error::EditConflict {
             current: 1,
             expected: 0
@@ -221,19 +281,27 @@ fn edits_are_validated_versioned_and_reverted() {
     let mut bad = crop.clone();
     bad.basis = None;
     assert!(matches!(
-        media::put_edits(&conn, id, &bad, None, NOW),
+        media::put_edits(&conn, id, &bad, None, gallery_types::Visibility::All, NOW),
         Err(Error::Invalid { field: "edits", .. })
     ));
     // An identity document is stored as NULL.
-    let r = media::put_edits(&conn, id, &Edits::default(), None, NOW).unwrap();
+    let r = media::put_edits(
+        &conn,
+        id,
+        &Edits::default(),
+        None,
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .unwrap();
     assert_eq!((r.edits, r.edits_rev), (None, 2));
     let json: Option<String> = scalar(&conn, "SELECT edits_json FROM media WHERE id = ?1", id);
     assert!(json.is_none());
-    media::put_edits(&conn, id, &crop, None, NOW).unwrap();
-    let r = media::revert_edits(&conn, id, NOW).unwrap();
+    media::put_edits(&conn, id, &crop, None, gallery_types::Visibility::All, NOW).unwrap();
+    let r = media::revert_edits(&conn, id, gallery_types::Visibility::All, NOW).unwrap();
     assert_eq!((r.edits, r.edits_rev), (None, 4));
     assert!(matches!(
-        media::revert_edits(&conn, MediaId(77), NOW),
+        media::revert_edits(&conn, MediaId(77), gallery_types::Visibility::All, NOW),
         Err(Error::NotFound(_))
     ));
 }
@@ -244,7 +312,9 @@ fn bulk_operations() {
     let a = photo(&conn, root, "a.jpg", Some("2024-05-17T12:00:00"));
     let b = photo(&conn, root, "b.jpg", None);
     let missing = MediaId(9999);
-    let run = |op: BulkOp, ids: &[MediaId]| media::bulk(&conn, ids, &op, &tz(), NOW).unwrap();
+    let run = |op: BulkOp, ids: &[MediaId]| {
+        media::bulk(&conn, ids, &op, &tz(), gallery_types::Visibility::All, NOW).unwrap()
+    };
 
     let o = run(
         BulkOp::SetRating {
@@ -331,7 +401,8 @@ fn bulk_operations() {
                 tags: vec![TagId(5)]
             },
             &tz(),
-            NOW
+            gallery_types::Visibility::All,
+            NOW,
         ),
         Err(Error::Invalid { field: "tags", .. })
     ));
@@ -372,7 +443,8 @@ fn bulk_operations() {
             &[a],
             &BulkOp::ShiftTakenAt { seconds: i64::MAX },
             &tz(),
-            NOW
+            gallery_types::Visibility::All,
+            NOW,
         ),
         Err(Error::Invalid { .. })
     ));
@@ -386,7 +458,17 @@ fn rotate_and_flip_skip_videos_and_videos_are_delivered_as_stored() {
     f.kind = MediaKind::Video;
     f.format = MediaFormat::Mp4;
     let v = f.insert(&conn, NOW).unwrap();
-    let run = |op: BulkOp| media::bulk(&conn, &[a, v], &op, &tz(), NOW).unwrap();
+    let run = |op: BulkOp| {
+        media::bulk(
+            &conn,
+            &[a, v],
+            &op,
+            &tz(),
+            gallery_types::Visibility::All,
+            NOW,
+        )
+        .unwrap()
+    };
     let o = run(BulkOp::Rotate {
         direction: RotateDirection::Cw,
     });
@@ -405,6 +487,7 @@ fn rotate_and_flip_skip_videos_and_videos_are_delivered_as_stored() {
             ..Edits::default()
         },
         None,
+        gallery_types::Visibility::All,
         NOW,
     )
     .unwrap();
@@ -446,7 +529,15 @@ fn bulk_set_adjustments() {
         orientation: Some(Orientation::RightTop),
         ..Edits::default()
     };
-    media::put_edits(&conn, a, &geometry, None, NOW).unwrap();
+    media::put_edits(
+        &conn,
+        a,
+        &geometry,
+        None,
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .unwrap();
     let adj = Adjustments {
         exposure: 1.5,
         saturation: -2.0,
@@ -456,7 +547,15 @@ fn bulk_set_adjustments() {
     let rev = |id| media::detail(&conn, id).unwrap().summary.edits_rev;
 
     let seq = last_seq(&conn);
-    let o = media::bulk(&conn, &[a, b, v, missing], &paste(Some(adj)), &tz(), NOW).unwrap();
+    let o = media::bulk(
+        &conn,
+        &[a, b, v, missing],
+        &paste(Some(adj)),
+        &tz(),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .unwrap();
     assert_eq!(o.changed, vec![a, b]);
     assert_eq!(
         o.skipped,
@@ -477,7 +576,15 @@ fn bulk_set_adjustments() {
     assert!(media::detail(&conn, v).unwrap().edits.is_none());
 
     // The same adjustments again: nothing changes, no new revision.
-    let o = media::bulk(&conn, &[a, b], &paste(Some(adj)), &tz(), NOW).unwrap();
+    let o = media::bulk(
+        &conn,
+        &[a, b],
+        &paste(Some(adj)),
+        &tz(),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .unwrap();
     assert!(o.changed.is_empty() && o.skipped.is_empty());
     assert_eq!((rev(a), rev(b)), (2, 1));
 
@@ -487,6 +594,7 @@ fn bulk_set_adjustments() {
         &[a, b],
         &paste(Some(Adjustments::default())),
         &tz(),
+        gallery_types::Visibility::All,
         NOW,
     )
     .unwrap();
@@ -494,7 +602,15 @@ fn bulk_set_adjustments() {
     let e = media::detail(&conn, a).unwrap().edits.unwrap();
     assert_eq!((e.adjustments, e.crop), (None, geometry.crop));
     assert!(media::detail(&conn, b).unwrap().edits.is_none());
-    let o = media::bulk(&conn, &[a, b], &paste(None), &tz(), NOW).unwrap();
+    let o = media::bulk(
+        &conn,
+        &[a, b],
+        &paste(None),
+        &tz(),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .unwrap();
     assert!(o.changed.is_empty());
 
     // Out of range: the whole request is refused, nothing is written.
@@ -504,7 +620,14 @@ fn bulk_set_adjustments() {
     };
     let before = last_seq(&conn);
     assert!(matches!(
-        media::bulk(&conn, &[a, b], &paste(Some(bad)), &tz(), NOW),
+        media::bulk(
+            &conn,
+            &[a, b],
+            &paste(Some(bad)),
+            &tz(),
+            gallery_types::Visibility::All,
+            NOW
+        ),
         Err(Error::Invalid {
             field: "adjustments",
             ..
@@ -538,6 +661,7 @@ fn bulk_enhance_queues_one_job_per_photo() {
         &[a, v, b, MediaId(9999)],
         &BulkOp::Enhance,
         &tz(),
+        gallery_types::Visibility::All,
         NOW,
     )
     .unwrap();
@@ -566,7 +690,15 @@ fn bulk_enhance_queues_one_job_per_photo() {
         "nothing changes until a job ran"
     );
     // Queuing again reuses the items' jobs.
-    let o = media::bulk(&conn, &[a, b], &BulkOp::Enhance, &tz(), NOW).unwrap();
+    let o = media::bulk(
+        &conn,
+        &[a, b],
+        &BulkOp::Enhance,
+        &tz(),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .unwrap();
     assert_eq!(o.changed, vec![a, b]);
     assert_eq!(jobs(&conn).len(), 2);
 }
@@ -581,7 +713,15 @@ fn enhance_results_are_applied_only_to_an_unchanged_source() {
         straighten_deg: Some(3.0),
         ..Edits::default()
     };
-    media::put_edits(&conn, a, &geometry, None, NOW).unwrap();
+    media::put_edits(
+        &conn,
+        a,
+        &geometry,
+        None,
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .unwrap();
     let adj = Adjustments {
         exposure: 0.5,
         shadows: 4.0,
@@ -680,13 +820,24 @@ fn trash_and_restore() {
     let (conn, root) = conn();
     let a = photo(&conn, root, "a.jpg", None);
     let seq = last_seq(&conn);
-    let o = media::trash(&conn, &[a, MediaId(50)], NOW).unwrap();
+    let o = media::trash(
+        &conn,
+        &[a, MediaId(50)],
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .unwrap();
     assert_eq!((o.changed, o.skipped), (vec![a], vec![MediaId(50)]));
     assert_eq!(
         changes_after(&conn, seq),
         vec![("media".into(), a.0, "update".into())]
     );
-    assert!(media::trash(&conn, &[a], NOW).unwrap().changed.is_empty());
+    assert!(
+        media::trash(&conn, &[a], gallery_types::Visibility::All, NOW)
+            .unwrap()
+            .changed
+            .is_empty()
+    );
     assert!(
         media::detail(&conn, a)
             .unwrap()
@@ -694,7 +845,12 @@ fn trash_and_restore() {
             .trashed_at
             .is_some()
     );
-    assert_eq!(media::restore(&conn, &[a], NOW).unwrap().changed, vec![a]);
+    assert_eq!(
+        media::restore(&conn, &[a], gallery_types::Visibility::All, NOW)
+            .unwrap()
+            .changed,
+        vec![a]
+    );
     assert!(
         media::detail(&conn, a)
             .unwrap()
@@ -770,14 +926,22 @@ async fn an_item_whose_file_cannot_be_moved_stays_in_the_library() {
     let a = f.add("a.jpg", 1, false).await;
     // The trash directory cannot be created: a regular file is in its place.
     std::fs::write(&f.trash, b"not a directory").unwrap();
-    let r = f.lib.remove(vec![a], true, NOW).await.unwrap();
+    let r = f
+        .lib
+        .remove(vec![a], true, gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap();
     assert_eq!((r.affected, r.skipped), (0, vec![a]));
     assert!(f.root_path.join("2024/a.jpg").exists());
     assert_eq!(f.count("SELECT count(*) FROM media").await, 1);
     assert_eq!(f.count("SELECT count(*) FROM ignored_hashes").await, 0);
     // Once the trash directory is usable, a retry removes it.
     std::fs::remove_file(&f.trash).unwrap();
-    let r = f.lib.remove(vec![a], true, NOW).await.unwrap();
+    let r = f
+        .lib
+        .remove(vec![a], true, gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap();
     assert_eq!(r.affected, 1);
     assert_eq!(std::fs::read(f.trash.join("2024/a.jpg")).unwrap(), b"a.jpg");
     // A file already gone does not block the removal of its row.
@@ -785,7 +949,11 @@ async fn an_item_whose_file_cannot_be_moved_stays_in_the_library() {
     std::fs::remove_file(f.root_path.join("2024/b.jpg")).unwrap();
     let r = f
         .lib
-        .purge(gallery_types::api::MediaSelection { media: vec![b] }, NOW)
+        .purge(
+            gallery_types::api::MediaSelection { media: vec![b] },
+            gallery_types::Visibility::All,
+            NOW,
+        )
         .await
         .unwrap();
     assert_eq!(r.affected, 1);
@@ -814,7 +982,11 @@ async fn a_partly_moved_item_is_put_back() {
     // The master moves, the sidecar cannot (a file blocks its trash directory).
     std::fs::create_dir_all(&f.trash).unwrap();
     std::fs::write(f.trash.join("side"), b"blocker").unwrap();
-    let r = f.lib.remove(vec![a], true, NOW).await.unwrap();
+    let r = f
+        .lib
+        .remove(vec![a], true, gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap();
     assert_eq!((r.affected, r.skipped), (0, vec![a]));
     assert_eq!(
         std::fs::read(f.root_path.join("2024/a.jpg")).unwrap(),
@@ -824,7 +996,11 @@ async fn a_partly_moved_item_is_put_back() {
     assert!(f.root_path.join("side/a.xmp").exists());
     assert_eq!(f.count("SELECT count(*) FROM media").await, 1);
     std::fs::remove_file(f.trash.join("side")).unwrap();
-    let r = f.lib.remove(vec![a], true, NOW).await.unwrap();
+    let r = f
+        .lib
+        .remove(vec![a], true, gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap();
     assert_eq!(r.affected, 1);
     assert!(f.trash.join("side/a.xmp").exists() && f.trash.join("2024/a.jpg").exists());
 }
@@ -836,12 +1012,21 @@ async fn remove_keeps_or_trashes_files_and_ignores_hashes() {
     let gone = f.add("gone.jpg", 2, false).await;
     let r = f
         .lib
-        .remove(vec![keep, MediaId(77)], false, NOW)
+        .remove(
+            vec![keep, MediaId(77)],
+            false,
+            gallery_types::Visibility::All,
+            NOW,
+        )
         .await
         .unwrap();
     assert_eq!((r.affected, r.skipped), (1, vec![MediaId(77)]));
     assert!(f.root_path.join("2024/keep.jpg").exists(), "files stay");
-    let r = f.lib.remove(vec![gone], true, NOW).await.unwrap();
+    let r = f
+        .lib
+        .remove(vec![gone], true, gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap();
     assert_eq!(r.affected, 1);
     assert!(!f.root_path.join("2024/gone.jpg").exists());
     assert_eq!(
@@ -872,6 +1057,7 @@ async fn purge_only_touches_trashed_items() {
             MediaSelection {
                 media: vec![live, dead],
             },
+            gallery_types::Visibility::All,
             NOW,
         )
         .await
@@ -905,7 +1091,11 @@ async fn duplicate_copies_file_metadata_and_tags() {
         })
         .await
         .unwrap();
-    let d = f.lib.duplicate(a, NOW).await.unwrap();
+    let d = f
+        .lib
+        .duplicate(a, gallery_types::Visibility::All, NOW)
+        .await
+        .unwrap();
     assert_ne!(d.summary.id, a);
     assert_eq!(d.file_name, "a_1.jpg");
     assert_eq!(d.summary.title.as_deref(), Some("Копия"));
@@ -917,9 +1107,16 @@ async fn duplicate_copies_file_metadata_and_tags() {
     );
     // An offline master cannot be duplicated.
     std::fs::remove_file(f.root_path.join("2024/a.jpg")).unwrap();
-    assert!(matches!(f.lib.duplicate(a, NOW).await, Err(Error::Offline)));
     assert!(matches!(
-        f.lib.duplicate(MediaId(99), NOW).await,
+        f.lib
+            .duplicate(a, gallery_types::Visibility::All, NOW)
+            .await,
+        Err(Error::Offline)
+    ));
+    assert!(matches!(
+        f.lib
+            .duplicate(MediaId(99), gallery_types::Visibility::All, NOW)
+            .await,
         Err(Error::NotFound(_))
     ));
 }
@@ -940,7 +1137,12 @@ async fn failed_duplicate_keeps_a_copy_another_row_adopted() {
         })
         .await
         .unwrap();
-    assert!(f.lib.duplicate(a, NOW).await.is_err());
+    assert!(
+        f.lib
+            .duplicate(a, gallery_types::Visibility::All, NOW)
+            .await
+            .is_err()
+    );
     assert_eq!(
         std::fs::read(f.root_path.join("2024/a_1.jpg")).unwrap(),
         b"a.jpg",
@@ -958,7 +1160,12 @@ async fn failed_duplicate_keeps_a_copy_another_row_adopted() {
         })
         .await
         .unwrap();
-    assert!(f.lib.duplicate(b, NOW).await.is_err());
+    assert!(
+        f.lib
+            .duplicate(b, gallery_types::Visibility::All, NOW)
+            .await
+            .is_err()
+    );
     assert!(!f.root_path.join("2024/b_1.jpg").exists());
 }
 
@@ -978,13 +1185,94 @@ async fn bulk_is_chunked_and_rejects_oversized_selections() {
         .unwrap();
     let r = f
         .lib
-        .bulk(ids.clone(), BulkOp::SetFlagged { flagged: true }, NOW)
+        .bulk(
+            ids.clone(),
+            BulkOp::SetFlagged { flagged: true },
+            gallery_types::Visibility::All,
+            NOW,
+        )
         .await
         .unwrap();
     assert_eq!(r.affected, 1203);
     let too_many = vec![ids[0]; gallery_types::api::common::MAX_SELECTION + 1];
     assert!(matches!(
-        f.lib.bulk(too_many, BulkOp::RevertEdits, NOW).await,
+        f.lib
+            .bulk(
+                too_many,
+                BulkOp::RevertEdits,
+                gallery_types::Visibility::All,
+                NOW
+            )
+            .await,
         Err(Error::Invalid { field: "media", .. })
     ));
+}
+
+/// Local files whose first move to the trash also hides `media` (an admin hiding the
+/// item between the removal plan and the deletion of its row).
+struct HidingFiles {
+    inner: LocalFiles,
+    db_path: std::path::PathBuf,
+    media: MediaId,
+    done: std::sync::atomic::AtomicBool,
+}
+
+impl gallery_library::files::LibraryFiles for HidingFiles {
+    fn open(&self, loc: &gallery_library::files::FileLocation) -> std::io::Result<std::fs::File> {
+        self.inner.open(loc)
+    }
+    fn move_to_trash(&self, loc: &gallery_library::files::FileLocation) -> std::io::Result<String> {
+        if !self.done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let conn = gallery_db::open_connection(
+                &self.db_path,
+                gallery_db::Access::ReadWrite,
+                std::time::Duration::from_secs(5),
+            )
+            .unwrap();
+            conn.execute("UPDATE media SET hidden = 1 WHERE id = ?1", [self.media])
+                .unwrap();
+        }
+        self.inner.move_to_trash(loc)
+    }
+    fn restore_from_trash(
+        &self,
+        trash_rel: &str,
+        loc: &gallery_library::files::FileLocation,
+    ) -> std::io::Result<()> {
+        self.inner.restore_from_trash(trash_rel, loc)
+    }
+    fn copy_beside(&self, loc: &gallery_library::files::FileLocation) -> std::io::Result<String> {
+        self.inner.copy_beside(loc)
+    }
+    fn remove(&self, loc: &gallery_library::files::FileLocation) -> std::io::Result<()> {
+        self.inner.remove(loc)
+    }
+}
+
+/// A removal with `delete_files` deletes exactly the items its plan authorised: one
+/// hidden between the plan and the deletion of its row is still removed (its files were
+/// moved already), not reported skipped with its files left in the trash directory.
+#[tokio::test]
+async fn an_item_hidden_while_its_files_move_is_still_removed() {
+    let f = file_library().await;
+    let a = f.add("a.jpg", 1, false).await;
+    let lib = Library::new(
+        f.lib.db().clone(),
+        LibrarySettings::for_tests(&f.trash),
+        Arc::new(HidingFiles {
+            inner: LocalFiles::new(&f.trash),
+            db_path: f._dir.path().join("gallery.db"),
+            media: a,
+            done: false.into(),
+        }),
+        Arc::new(NoDerivatives),
+    );
+    let r = lib
+        .remove(vec![a], true, gallery_types::Visibility::NotHidden, NOW)
+        .await
+        .unwrap();
+    assert_eq!((r.affected, r.skipped), (1, vec![]));
+    assert_eq!(f.count("SELECT count(*) FROM media").await, 0);
+    assert!(!f.root_path.join("2024/a.jpg").exists());
+    assert_eq!(std::fs::read(f.trash.join("2024/a.jpg")).unwrap(), b"a.jpg");
 }

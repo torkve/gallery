@@ -19,8 +19,10 @@ use gallery_types::api::events::{EventInfo, UpdateEventRequest};
 use gallery_types::api::media::SortOrder;
 use gallery_types::tags::name_key;
 use gallery_types::{
-    ChangeEntity, ChangeOp, EventId, LocalDate, LocalDateTime, MediaId, Timestamp,
+    ChangeEntity, ChangeOp, EventId, LocalDate, LocalDateTime, MediaId, Timestamp, Visibility,
 };
+
+use gallery_db::changelog::ChangeScope;
 
 use crate::error::{Error, Result};
 use crate::rows::{dedup_ids, placeholders};
@@ -44,12 +46,19 @@ pub fn event_day(local: LocalDateTime) -> Option<LocalDate> {
         .map(|t| LocalDate(t.date()))
 }
 
+/// Event columns. Hidden media never count, for administrators too: they are left out
+/// of the counts, the time span and the cover (an explicit cover that is hidden gives
+/// way to the automatic choice).
 const INFO_COLS: &str = "e.id, e.name, e.comment, \
-    coalesce(e.primary_media_id, (SELECT c.id FROM media c WHERE c.event_id = e.id \
-        AND c.trashed_at IS NULL ORDER BY c.taken_utc IS NULL, c.taken_utc, c.id LIMIT 1)), \
-    (SELECT min(s.taken_utc) FROM media s WHERE s.event_id = e.id AND s.trashed_at IS NULL), \
-    (SELECT max(s.taken_utc) FROM media s WHERE s.event_id = e.id AND s.trashed_at IS NULL), \
-    (SELECT count(*) FROM media s WHERE s.event_id = e.id AND s.trashed_at IS NULL), \
+    coalesce((SELECT p.id FROM media p WHERE p.id = e.primary_media_id AND p.hidden = 0), \
+        (SELECT c.id FROM media c WHERE c.event_id = e.id AND c.trashed_at IS NULL \
+        AND c.hidden = 0 ORDER BY c.taken_utc IS NULL, c.taken_utc, c.id LIMIT 1)), \
+    (SELECT min(s.taken_utc) FROM media s WHERE s.event_id = e.id AND s.trashed_at IS NULL \
+        AND s.hidden = 0), \
+    (SELECT max(s.taken_utc) FROM media s WHERE s.event_id = e.id AND s.trashed_at IS NULL \
+        AND s.hidden = 0), \
+    (SELECT count(*) FROM media s WHERE s.event_id = e.id AND s.trashed_at IS NULL \
+        AND s.hidden = 0), \
     e.auto, e.created_at";
 
 fn info_from_row(r: &Row<'_>) -> rusqlite::Result<EventInfo> {
@@ -122,7 +131,8 @@ pub fn list(
     };
     let mut sql = String::from(
         "WITH ev AS (SELECT e.id AS id, (SELECT min(s.taken_utc) FROM media s \
-             WHERE s.event_id = e.id AND s.trashed_at IS NULL) AS start FROM events e WHERE 1",
+             WHERE s.event_id = e.id AND s.trashed_at IS NULL AND s.hidden = 0) AS start \
+             FROM events e WHERE 1",
     );
     let mut params: Vec<rusqlite::types::Value> = Vec::new();
     if let Some(q) = q.map(str::trim).filter(|q| !q.is_empty()) {
@@ -198,6 +208,7 @@ fn insert_event(
     name: Option<&str>,
     comment: Option<&str>,
     auto_day: Option<LocalDate>,
+    scope: ChangeScope,
     now: Timestamp,
 ) -> Result<EventId> {
     conn.execute(
@@ -206,24 +217,39 @@ fn insert_event(
         params![name, comment, auto_day.is_some(), auto_day, now],
     )?;
     let id = EventId(conn.last_insert_rowid());
-    gallery_db::changelog::record_change(conn, ChangeEntity::Event, id.0, ChangeOp::Insert, now)?;
+    gallery_db::changelog::record_change(
+        conn,
+        ChangeEntity::Event,
+        id.0,
+        ChangeOp::Insert,
+        scope,
+        now,
+    )?;
     Ok(id)
 }
 
-fn touch(conn: &Connection, id: EventId, now: Timestamp) -> Result<()> {
+fn touch(conn: &Connection, id: EventId, scope: ChangeScope, now: Timestamp) -> Result<()> {
     conn.execute(
         "UPDATE events SET updated_at = ?2 WHERE id = ?1",
         params![id, now],
     )?;
-    gallery_db::changelog::record_change(conn, ChangeEntity::Event, id.0, ChangeOp::Update, now)?;
+    gallery_db::changelog::record_change(
+        conn,
+        ChangeEntity::Event,
+        id.0,
+        ChangeOp::Update,
+        scope,
+        now,
+    )?;
     Ok(())
 }
 
 /// Deletes those of `candidates` that have no media rows left (trashed members count
-/// as members). Returns the deleted ids.
+/// as members). Returns the deleted ids. `scope`: of the change that emptied them.
 pub fn delete_if_empty(
     conn: &Connection,
     candidates: impl IntoIterator<Item = EventId>,
+    scope: ChangeScope,
     now: Timestamp,
 ) -> Result<Vec<EventId>> {
     let mut deleted = Vec::new();
@@ -237,6 +263,7 @@ pub fn delete_if_empty(
                 ChangeEntity::Event,
                 id.0,
                 ChangeOp::Delete,
+                scope,
                 now,
             )?;
             deleted.push(id);
@@ -246,11 +273,26 @@ pub fn delete_if_empty(
 }
 
 /// Moves media into `event` (or out of any event). Events left empty are deleted and a
-/// primary that left its event is cleared. Returns `(moved, missing)`.
+/// primary that left its event is cleared. Returns `(moved, missing)`; hidden items
+/// count as missing unless `vis` sees them. The events' change entries are restricted
+/// to administrators when only hidden media moved.
 pub fn move_media(
     conn: &Connection,
     media: &[MediaId],
     event: Option<EventId>,
+    vis: Visibility,
+    now: Timestamp,
+) -> Result<(Vec<MediaId>, Vec<MediaId>)> {
+    move_media_as(conn, media, event, vis, None, now)
+}
+
+/// [`move_media`], recording the events' changes with `scope` when given.
+fn move_media_as(
+    conn: &Connection,
+    media: &[MediaId],
+    event: Option<EventId>,
+    vis: Visibility,
+    scope: Option<ChangeScope>,
     now: Timestamp,
 ) -> Result<(Vec<MediaId>, Vec<MediaId>)> {
     if let Some(e) = event
@@ -258,7 +300,7 @@ pub fn move_media(
     {
         return Err(Error::invalid("event", format!("no event {e}")));
     }
-    let (present, missing) = split_existing(conn, media)?;
+    let (present, missing) = split_existing(conn, media, vis)?;
     let mut sources = BTreeSet::new();
     let mut moved = Vec::new();
     {
@@ -279,13 +321,17 @@ pub fn move_media(
     if moved.is_empty() {
         return Ok((moved, missing));
     }
-    gallery_db::changelog::record_changes(
+    gallery_db::changelog::record_media_changes(
         conn,
-        ChangeEntity::Media,
         moved.iter().map(|m| m.0),
         ChangeOp::Update,
         now,
     )?;
+    let ids: Vec<i64> = moved.iter().map(|m| m.0).collect();
+    let scope = match scope {
+        Some(s) => s,
+        None => gallery_db::changelog::caused_by_media(conn, &ids)?,
+    };
     // Clear primaries that are no longer members of their event.
     for chunk in moved.chunks(500) {
         let sql = format!(
@@ -305,12 +351,12 @@ pub fn move_media(
             sources.insert(e);
         }
     }
-    let deleted = delete_if_empty(conn, sources.iter().copied(), now)?;
+    let deleted = delete_if_empty(conn, sources.iter().copied(), scope, now)?;
     for e in sources.into_iter().filter(|e| !deleted.contains(e)) {
-        touch(conn, e, now)?;
+        touch(conn, e, scope, now)?;
     }
     if let Some(e) = event {
-        touch(conn, e, now)?;
+        touch(conn, e, scope, now)?;
     }
     Ok((moved, missing))
 }
@@ -321,16 +367,24 @@ pub fn create(
     name: Option<&str>,
     comment: Option<&str>,
     media: &[MediaId],
+    vis: Visibility,
     now: Timestamp,
 ) -> Result<EventId> {
     let name = normalize_name(name)?;
     let comment = normalize_text("comment", comment, MAX_COMMENT_CHARS)?;
-    let (_, missing) = split_existing(conn, media)?;
+    let (_, missing) = split_existing(conn, media, vis)?;
     if let Some(m) = missing.first() {
         return Err(Error::invalid("media", format!("no media {m}")));
     }
-    let id = insert_event(conn, name.as_deref(), comment.as_deref(), None, now)?;
-    move_media(conn, media, Some(id), now)?;
+    let id = insert_event(
+        conn,
+        name.as_deref(),
+        comment.as_deref(),
+        None,
+        ChangeScope::Public,
+        now,
+    )?;
+    move_media(conn, media, Some(id), vis, now)?;
     Ok(id)
 }
 
@@ -358,7 +412,7 @@ pub fn update(
             params![id, comment],
         )?;
     }
-    touch(conn, id, now)
+    touch(conn, id, ChangeScope::Public, now)
 }
 
 /// `DELETE /events/{id}`: its media become event-less.
@@ -372,14 +426,15 @@ pub fn delete(conn: &Connection, id: EventId, now: Timestamp) -> Result<()> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     // `media.event_id` is `ON DELETE SET NULL`.
     conn.execute("DELETE FROM events WHERE id = ?1", [id])?;
-    gallery_db::changelog::record_change(conn, ChangeEntity::Event, id.0, ChangeOp::Delete, now)?;
-    gallery_db::changelog::record_changes(
+    gallery_db::changelog::record_change(
         conn,
-        ChangeEntity::Media,
-        members,
-        ChangeOp::Update,
+        ChangeEntity::Event,
+        id.0,
+        ChangeOp::Delete,
+        ChangeScope::Public,
         now,
     )?;
+    gallery_db::changelog::record_media_changes(conn, members, ChangeOp::Update, now)?;
     Ok(())
 }
 
@@ -404,8 +459,17 @@ pub fn merge(conn: &Connection, events: &[EventId], into: EventId, now: Timestam
         }
     }
     for e in events.into_iter().filter(|e| *e != into) {
+        // Hidden members go along with their event, whoever merges it.
+        // The merge is a change of the events themselves: everybody sees it.
         let m = members(conn, e)?;
-        move_media(conn, &m, Some(into), now)?;
+        move_media_as(
+            conn,
+            &m,
+            Some(into),
+            Visibility::All,
+            Some(ChangeScope::Public),
+            now,
+        )?;
         // `move_media` deletes only events that lost members; a source without media is
         // deleted here.
         if exists(conn, e)? {
@@ -415,6 +479,7 @@ pub fn merge(conn: &Connection, events: &[EventId], into: EventId, now: Timestam
                 ChangeEntity::Event,
                 e.0,
                 ChangeOp::Delete,
+                ChangeScope::Public,
                 now,
             )?;
         }
@@ -422,12 +487,14 @@ pub fn merge(conn: &Connection, events: &[EventId], into: EventId, now: Timestam
     Ok(())
 }
 
-/// `POST /events/{id}/split`: moves members `media` into a new manual event.
+/// `POST /events/{id}/split`: moves members `media` into a new manual event. A hidden
+/// member is no member unless `vis` sees hidden items.
 pub fn split(
     conn: &Connection,
     id: EventId,
     media: &[MediaId],
     name: Option<&str>,
+    vis: Visibility,
     now: Timestamp,
 ) -> Result<EventId> {
     if !exists(conn, id)? {
@@ -436,7 +503,8 @@ pub fn split(
     if media.is_empty() {
         return Err(Error::invalid("media", "select at least one member"));
     }
-    let current: BTreeSet<MediaId> = members(conn, id)?.into_iter().collect();
+    let (visible, _) = split_existing(conn, &members(conn, id)?, vis)?;
+    let current: BTreeSet<MediaId> = visible.into_iter().collect();
     if let Some(m) = media.iter().find(|m| !current.contains(m)) {
         return Err(Error::invalid(
             "media",
@@ -444,20 +512,29 @@ pub fn split(
         ));
     }
     let name = normalize_name(name)?;
-    let new = insert_event(conn, name.as_deref(), None, None, now)?;
-    move_media(conn, media, Some(new), now)?;
+    let new = insert_event(conn, name.as_deref(), None, None, ChangeScope::Public, now)?;
+    move_media(conn, media, Some(new), vis, now)?;
     Ok(new)
 }
 
-/// `POST /events/{id}/primary`.
-pub fn set_primary(conn: &Connection, id: EventId, media: MediaId, now: Timestamp) -> Result<()> {
+/// `POST /events/{id}/primary`. A hidden item is no member unless `vis` sees hidden
+/// items.
+pub fn set_primary(
+    conn: &Connection,
+    id: EventId,
+    media: MediaId,
+    vis: Visibility,
+    now: Timestamp,
+) -> Result<()> {
     if !exists(conn, id)? {
         return Err(Error::NotFound("event"));
     }
     let member: Option<Option<EventId>> = conn
-        .query_row("SELECT event_id FROM media WHERE id = ?1", [media], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT event_id FROM media WHERE id = ?1 AND (?2 OR hidden = 0)",
+            params![media, vis.sees_hidden()],
+            |r| r.get(0),
+        )
         .optional()?;
     if member != Some(Some(id)) {
         return Err(Error::invalid(
@@ -469,7 +546,9 @@ pub fn set_primary(conn: &Connection, id: EventId, media: MediaId, now: Timestam
         "UPDATE events SET primary_media_id = ?2 WHERE id = ?1",
         params![id, media],
     )?;
-    touch(conn, id, now)
+    // The event's own field: the shown cover may change (a hidden one gives way to the
+    // automatic choice).
+    touch(conn, id, ChangeScope::Public, now)
 }
 
 /// Great-circle distance in km.
@@ -565,9 +644,11 @@ pub fn assign_auto_event(
             break;
         }
     }
+    // The automatic event of a hidden item alone is the administrators' business.
+    let scope = gallery_db::changelog::caused_by_media(conn, &[media.0])?;
     let event = match chosen {
         Some(e) => e,
-        None => insert_event(conn, None, None, Some(day), now)?,
+        None => insert_event(conn, None, None, Some(day), scope, now)?,
     };
     conn.execute(
         "UPDATE media SET event_id = ?2 WHERE id = ?1",
@@ -578,9 +659,10 @@ pub fn assign_auto_event(
         ChangeEntity::Media,
         media.0,
         ChangeOp::Update,
+        scope,
         now,
     )?;
-    touch(conn, event, now)?;
+    touch(conn, event, scope, now)?;
     Ok(Some(event))
 }
 

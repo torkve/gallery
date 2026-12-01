@@ -29,7 +29,7 @@ use gallery_types::search::{Cmp, DateCmp, KindFilter, ModifiedChange, TextField,
 use gallery_types::tags::name_key;
 use gallery_types::{
     BBox, EventId, ImportRollId, LocalDate, PersonId, PlaceId, Rating, RootId, SavedSearchId,
-    SearchQuery, TagId, Timestamp,
+    SearchQuery, TagId, Timestamp, Visibility,
 };
 
 use crate::error::{Error, Result};
@@ -197,7 +197,12 @@ impl MediaFilter {
     }
 
     /// Translates request parameters, loading the saved search when `search` is given.
-    pub fn resolve(conn: &Connection, p: &FilterParams) -> Result<MediaFilter> {
+    /// `hidden=true|only` is [`Error::Forbidden`] unless `vis` sees hidden items.
+    pub fn resolve(conn: &Connection, p: &FilterParams, vis: Visibility) -> Result<MediaFilter> {
+        let hidden = p.hidden.unwrap_or(HiddenFilter::Exclude);
+        if hidden != HiddenFilter::Exclude && !vis.sees_hidden() {
+            return Err(Error::Forbidden("hidden"));
+        }
         let mut of = Vec::new();
         if let Some(event) = p.event {
             of.push(SearchQuery::Event { event });
@@ -294,7 +299,7 @@ impl MediaFilter {
             local_from: p.local_from,
             local_to: p.local_to,
             trash: p.trash.unwrap_or(false),
-            hidden: p.hidden.unwrap_or(HiddenFilter::Exclude),
+            hidden,
         })
     }
 
@@ -975,8 +980,12 @@ pub fn list(
 }
 
 /// `GET /media`: resolves the parameters and lists one page.
-pub fn list_media(conn: &Connection, q: &MediaListQuery) -> Result<Page<MediaSummary>> {
-    let filter = MediaFilter::resolve(conn, &FilterParams::from(q))?;
+pub fn list_media(
+    conn: &Connection,
+    q: &MediaListQuery,
+    vis: Visibility,
+) -> Result<Page<MediaSummary>> {
+    let filter = MediaFilter::resolve(conn, &FilterParams::from(q), vis)?;
     let sort = q.sort.unwrap_or(MediaSort::Taken);
     let order = q.order.unwrap_or_else(|| default_order(sort));
     list(
@@ -991,9 +1000,9 @@ pub fn list_media(conn: &Connection, q: &MediaListQuery) -> Result<Page<MediaSum
 
 /// `GET /media/buckets`: item counts per capture month or day, newest first; items
 /// without capture time form the last bucket (`key: null`).
-pub fn buckets(conn: &Connection, q: &BucketsQuery) -> Result<BucketsResponse> {
+pub fn buckets(conn: &Connection, q: &BucketsQuery, vis: Visibility) -> Result<BucketsResponse> {
     sqlfn::register(conn)?;
-    let filter = MediaFilter::resolve(conn, &FilterParams::from(q))?;
+    let filter = MediaFilter::resolve(conn, &FilterParams::from(q), vis)?;
     let by = q.by.unwrap_or(BucketBy::Month);
     let len = match by {
         BucketBy::Month => 7,
@@ -1020,9 +1029,9 @@ pub fn buckets(conn: &Connection, q: &BucketsQuery) -> Result<BucketsResponse> {
 /// `GET /media/folders`: the directories holding media that match the filters, with
 /// direct and subtree counts, their ancestors and one `""` entry per root, in tree
 /// pre-order.
-pub fn folders(conn: &Connection, q: &FoldersQuery) -> Result<FoldersResponse> {
+pub fn folders(conn: &Connection, q: &FoldersQuery, vis: Visibility) -> Result<FoldersResponse> {
     sqlfn::register(conn)?;
-    let filter = MediaFilter::resolve(conn, &FilterParams::from(q))?;
+    let filter = MediaFilter::resolve(conn, &FilterParams::from(q), vis)?;
     let mut sql = SqlBuf::default();
     // `rtrim` with every non-`/` character of the path strips the file name.
     sql.push(
@@ -1107,10 +1116,19 @@ pub fn explain_list(
     Ok(lines)
 }
 
-/// Whether a media row exists.
-pub(crate) fn media_exists(conn: &Connection, id: gallery_types::MediaId) -> Result<bool> {
+/// Whether a media row exists and `vis` may see it (a hidden item does not exist for
+/// [`Visibility::NotHidden`]).
+pub(crate) fn media_exists(
+    conn: &Connection,
+    id: gallery_types::MediaId,
+    vis: Visibility,
+) -> Result<bool> {
     Ok(conn
-        .query_row("SELECT 1 FROM media WHERE id = ?1", [id], |_| Ok(()))
+        .query_row(
+            "SELECT 1 FROM media WHERE id = ?1 AND (?2 OR hidden = 0)",
+            rusqlite::params![id, vis.sees_hidden()],
+            |_| Ok(()),
+        )
         .optional()?
         .is_some())
 }

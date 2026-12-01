@@ -9,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use gallery_types::api::sync::{AssetDelta, AssetOutcome, AssetRejection, AssetResult};
 use gallery_types::time::LocalDateTime;
-use gallery_types::{ChangeEntity, ChangeOp, DeviceId, MediaId, Timestamp};
+use gallery_types::{ChangeEntity, ChangeOp, DeviceId, MediaId, Timestamp, Visibility};
 
 use super::albums::{self, Album};
 use super::authority;
@@ -33,6 +33,8 @@ pub struct Ctx<'a> {
     pub tz: &'a TimeZone,
     /// Calling device.
     pub device: DeviceId,
+    /// What the device's user may see: only a device of an administrator may unhide.
+    pub vis: Visibility,
 }
 
 /// Checks an item without touching the database; `Some(Invalid)` when malformed.
@@ -247,7 +249,7 @@ pub fn apply(
         if !authority::may_propagate_deletion(conn, device, media)? {
             return Ok(result(item, AssetOutcome::Ignored, shown));
         }
-        let out = crate::media::trash(conn, &[media], now)?;
+        let out = crate::media::trash(conn, &[media], gallery_types::Visibility::All, now)?;
         if out.changed.is_empty() {
             return Ok(result(item, AssetOutcome::Unchanged, shown));
         }
@@ -259,6 +261,7 @@ pub fn apply(
     let not_owner = !owner && creator_fields(item);
 
     let mut dirty = false; // direct media column updates (one change_log row)
+    let was_hidden = gallery_db::changelog::media_hidden(conn, media.0)?;
     let fav_map = ctx.rules.mapping.favorite;
     let mut st: LinkState = links::state(conn, device, &item.local_id)?;
     let st_before = st.clone();
@@ -305,7 +308,12 @@ pub fn apply(
         }
         Some(false) | None => {}
     }
-    if let Some(h) = item.hidden.filter(|_| owner) {
+    // Hiding its own item is the device's call; unhiding is an administrator's (a
+    // non-admin's `hidden: false` is not applied — the outcome follows the other fields).
+    if let Some(h) = item
+        .hidden
+        .filter(|h| owner && (*h || ctx.vis.sees_hidden()))
+    {
         dirty |= conn.execute(
             "UPDATE media SET hidden = ?2 WHERE id = ?1 AND hidden <> ?2",
             params![media, h],
@@ -395,13 +403,8 @@ pub fn apply(
         changed = true;
     }
     if dirty {
-        gallery_db::changelog::record_change(
-            conn,
-            ChangeEntity::Media,
-            media.0,
-            ChangeOp::Update,
-            now,
-        )?;
+        // Hiding by the phone shows in the change feed as that transition.
+        gallery_db::changelog::record_media_update(conn, media.0, was_hidden, now)?;
     }
     if not_owner {
         return Ok(AssetResult {
@@ -518,7 +521,8 @@ fn rederive_auto_event(
     conn.execute("UPDATE media SET event_id = NULL WHERE id = ?1", [media])?;
     crate::events::assign_auto_event(conn, media, rules, now)?;
     if let Some(e) = current {
-        crate::events::delete_if_empty(conn, [e], now)?;
+        let scope = gallery_db::changelog::caused_by_media(conn, &[media.0])?;
+        crate::events::delete_if_empty(conn, [e], scope, now)?;
     }
     Ok(())
 }
@@ -546,6 +550,7 @@ fn set_device_location(
         ChangeEntity::Media,
         media.0,
         ChangeOp::Update,
+        gallery_db::changelog::media_scope(conn, media.0)?,
         now,
     )?;
     Ok(true)

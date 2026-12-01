@@ -159,6 +159,12 @@ pub struct ImportReport {
     /// `backfill` jobs enqueued (SHA-256 and metadata of newly imported or changed
     /// media).
     pub jobs_enqueued: usize,
+    /// Media this run made hidden because Shotwell shows them as rejected (rating −1):
+    /// new rejected items and re-imported ones rejected in Shotwell since the last run.
+    pub rejected_hidden: usize,
+    /// Media this run made visible again because Shotwell no longer shows them as
+    /// rejected.
+    pub rejected_unhidden: usize,
     /// The reader's own validation report (every decoding finding).
     pub reader: shotwell_import::Report,
 }
@@ -237,6 +243,11 @@ impl ImportReport {
                 let _ = writeln!(out, "  {r}");
             }
         }
+        let _ = writeln!(
+            out,
+            "rejected in Shotwell: {} hidden, {} unhidden",
+            self.rejected_hidden, self.rejected_unhidden
+        );
         let _ = writeln!(out, "backfill jobs enqueued: {}", self.jobs_enqueued);
         let _ = writeln!(
             out,

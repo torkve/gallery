@@ -28,7 +28,7 @@ export const ROUTES = [
 
   // Library — 8b: timeline, grid, viewer
   route('/', () => import('./views/library/timeline.js'), { title: 'nav.timeline', nav: 'timeline' }),
-  route('/hidden', () => import('./views/library/hidden.js'), { title: 'library.hidden.title', nav: 'timeline' }),
+  route('/hidden', () => import('./views/library/hidden.js'), { title: 'library.hidden.title', nav: 'timeline', role: 'admin' }),
   // Library — 8c: events, tags, search, flagged, last import, duplicates, trash, upload
   route('/events', () => import('./views/events/list.js'), { title: 'nav.events', nav: 'events' }),
   route('/events/:id', () => import('./views/events/detail.js'), { title: 'nav.events', nav: 'events' }),

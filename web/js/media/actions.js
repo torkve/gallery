@@ -479,6 +479,7 @@ registerBulkAction({
   order: 10,
   label: 'media.bulk.hide',
   icon: 'eyeOff',
+  role: 'admin', // hiding and unhiding: administrators only
   available: ({ context }) => context === 'library',
   run: async ({ ids, api }) => {
     const r = await setHidden(api, ids, true);
@@ -493,6 +494,7 @@ registerBulkAction({
   order: 11,
   label: 'media.bulk.unhide',
   icon: 'eye',
+  role: 'admin',
   available: ({ context }) => context === 'hidden',
   run: ({ ids, api }) => setHidden(api, ids, false),
 });

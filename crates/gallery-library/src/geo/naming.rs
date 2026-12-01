@@ -33,7 +33,8 @@ pub fn name_events(conn: &Connection, limit: i64, now: Timestamp) -> Result<Vec<
              WHERE e.auto = 1 AND e.name IS NULL \
                AND NOT EXISTS (SELECT 1 FROM geo_event_names n WHERE n.event_id = e.id) \
                AND EXISTS (SELECT 1 FROM media m WHERE m.event_id = e.id \
-                           AND m.place_id IS NOT NULL AND m.trashed_at IS NULL) \
+                           AND m.place_id IS NOT NULL AND m.trashed_at IS NULL \
+                           AND m.hidden = 0) \
              ORDER BY e.id LIMIT ?1",
         )?
         .query_map([limit], |r| r.get(0))?
@@ -41,7 +42,9 @@ pub fn name_events(conn: &Connection, limit: i64, now: Timestamp) -> Result<Vec<
     let mut named = Vec::with_capacity(candidates.len());
     for event in candidates {
         let media: Vec<MediaId> = conn
-            .prepare_cached("SELECT id FROM media WHERE event_id = ?1 AND trashed_at IS NULL")?
+            .prepare_cached(
+                "SELECT id FROM media WHERE event_id = ?1 AND trashed_at IS NULL AND hidden = 0",
+            )?
             .query_map([event], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         let Some(place) = super::places::dominant_place(conn, &media)? else {
@@ -62,6 +65,7 @@ pub fn name_events(conn: &Connection, limit: i64, now: Timestamp) -> Result<Vec<
                 ChangeEntity::Event,
                 event.0,
                 ChangeOp::Update,
+                gallery_db::changelog::ChangeScope::Public,
                 now,
             )?;
             named.push(event);

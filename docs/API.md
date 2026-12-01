@@ -98,7 +98,7 @@ sync — are specified in [PROTOCOL.md](PROTOCOL.md). JSON Schemas of every type
 | `GET` | [`/media/folders`](#route-get-media-folders) | role ≥ viewer | Directory tree of the library roots with item counts |
 | `GET` | [`/media/tags`](#route-get-media-tags) | role ≥ viewer | Explicitly attached tags of many media at once |
 | `GET` | [`/media/{id}`](#route-get-media-id) | role ≥ viewer | Media detail |
-| `PATCH` | [`/media/{id}`](#route-patch-media-id) | role ≥ editor | Update title, comment, rating, flag, hidden, time, location, developer, current file |
+| `PATCH` | [`/media/{id}`](#route-patch-media-id) | role ≥ editor | Update title, comment, rating, flag, hidden (admin only), time, location, developer, current file |
 | `POST` | [`/media/bulk`](#route-post-media-bulk) | role ≥ editor | Apply one operation to many media |
 | `PUT` | [`/media/{id}/edits`](#route-put-media-id-edits) | role ≥ editor | Replace the edit state |
 | `DELETE` | [`/media/{id}/edits`](#route-delete-media-id-edits) | role ≥ editor | Revert all edits |
@@ -1469,6 +1469,7 @@ List media (filters, sort, keyset pagination)
 - **Auth:** role ≥ viewer
 - **Query:** [`MediaListQuery`](#type-medialistquery)
 - **Response:** `200`, `application/json` [`PageOfMediaSummary`](#type-pageofmediasummary)
+- **Notes:** Hidden items exist only for administrators: `hidden=true|only` is `403 forbidden` for anybody else (here and on `/media/buckets`, `/media/folders`, `/map/clusters`), and every route addressing a hidden item by id answers them exactly as for an id that does not exist.
 
 Example request:
 
@@ -1631,6 +1632,7 @@ Media detail
 
 - **Auth:** role ≥ viewer
 - **Response:** `200`, `application/json` [`MediaDetail`](#type-mediadetail)
+- **Notes:** A hidden item is `404 not_found` for anybody but an administrator.
 
 Example request:
 
@@ -1785,11 +1787,12 @@ Example response (`200`):
 <a id="route-patch-media-id"></a>
 ### `PATCH /api/v1/media/{id}`
 
-Update title, comment, rating, flag, hidden, time, location, developer, current file
+Update title, comment, rating, flag, hidden (admin only), time, location, developer, current file
 
 - **Auth:** role ≥ editor
 - **Request:** `application/json` [`UpdateMediaRequest`](#type-updatemediarequest)
 - **Response:** `200`, `application/json` [`MediaDetail`](#type-mediadetail)
+- **Notes:** `hidden` is for administrators only: `403 forbidden` (`details.field = "hidden"`) for anybody else.
 
 Example request:
 
@@ -1957,6 +1960,7 @@ Apply one operation to many media
 - **Auth:** role ≥ editor
 - **Request:** `application/json` [`BulkRequest`](#type-bulkrequest)
 - **Response:** `200`, `application/json` [`BulkResult`](#type-bulkresult)
+- **Notes:** `set_hidden` is for administrators only: `403 forbidden` (`details.field = "op"`) for anybody else. For them hidden items are `skipped`, like ids that do not exist (as in every selection).
 
 Example request:
 
@@ -4484,6 +4488,7 @@ Get a place
 
 - **Auth:** role ≥ viewer
 - **Response:** `200`, `application/json` [`PlaceInfo`](#type-placeinfo)
+- **Notes:** `404 not_found` for a place no visible media are at (as `GET /places` leaves it out).
 
 Example request:
 
@@ -4831,6 +4836,7 @@ Change-log feed for incremental refresh
 - **Auth:** role ≥ viewer
 - **Query:** [`ChangesQuery`](#type-changesquery)
 - **Response:** `200`, `application/json` [`ChangesResponse`](#type-changesresponse)
+- **Notes:** For anybody but an administrator, changes that concern only hidden media (of a hidden item, a face on one, and event, person or place changes caused only by hidden media) are left out, an item (and its faces) becoming hidden reads as `delete` and becoming visible again as `insert` (with an `update` of its event, exactly as for a deleted or a new item); `cursor` still advances past what is left out.
 
 Example request:
 
@@ -5185,7 +5191,7 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
         "boolean",
         "null"
       ],
-      "description": "Hidden state."
+      "description": "Hidden state. Only on items the device created; `false` (unhide) applies only\nwhen the device's user is an administrator, otherwise it is ignored and the\noutcome follows the item's other fields."
     },
     "albums": {
       "type": [
@@ -5791,7 +5797,7 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
           "type": "null"
         }
       ],
-      "description": "`true` includes hidden items, `only` lists only hidden items; default\n(`false`) excludes them."
+      "description": "`true` includes hidden items, `only` lists only hidden items; default\n(`false`) excludes them. `true` and `only` are for administrators: anybody\nelse gets `403 forbidden` (`details.field = \"hidden\"`)."
     },
     "roll": {
       "type": [
@@ -5995,7 +6001,7 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
         "op",
         "args"
       ],
-      "description": "Set hidden."
+      "description": "Set hidden. Administrators only: `403 forbidden` (`details.field = \"op\"`) for\nanybody else, before anything is read."
     },
     {
       "type": "object",
@@ -9295,7 +9301,7 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
           "type": "null"
         }
       ],
-      "description": "`true` includes hidden items, `only` lists only hidden items; default\n(`false`) excludes them."
+      "description": "`true` includes hidden items, `only` lists only hidden items; default\n(`false`) excludes them. `true` and `only` are for administrators: anybody\nelse gets `403 forbidden` (`details.field = \"hidden\"`)."
     },
     "roll": {
       "type": [
@@ -9478,7 +9484,7 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
       ],
       "format": "int64",
       "minimum": 1,
-      "description": "The `places` row of this locality when media are (or were) attached to it."
+      "description": "The `places` row of this locality when `GET /places` lists it (visible media are\nattached to it)."
     }
   },
   "required": [
@@ -9537,15 +9543,15 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
     {
       "type": "string",
       "const": "true",
-      "description": "Include hidden items."
+      "description": "Include hidden items (administrators only)."
     },
     {
       "type": "string",
       "const": "only",
-      "description": "Only hidden items."
+      "description": "Only hidden items (administrators only)."
     }
   ],
-  "description": "Visibility of hidden items in `/media` listings (`hidden=`)."
+  "description": "Visibility of hidden items in `/media` listings (`hidden=`). Hidden items exist\nonly for administrators: `true` and `only` are `403 forbidden` for anybody else."
 }
 ```
 
@@ -10192,7 +10198,7 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
           "type": "null"
         }
       ],
-      "description": "`true` includes hidden items, `only` lists only hidden items; default\n(`false`) excludes them."
+      "description": "`true` includes hidden items, `only` lists only hidden items; default\n(`false`) excludes them. `true` and `only` are for administrators: anybody\nelse gets `403 forbidden` (`details.field = \"hidden\"`)."
     },
     "roll": {
       "type": [
@@ -10954,7 +10960,7 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
           "type": "null"
         }
       ],
-      "description": "`true` includes hidden items, `only` lists only hidden items; default\n(`false`) excludes them."
+      "description": "`true` includes hidden items, `only` lists only hidden items; default\n(`false`) excludes them. `true` and `only` are for administrators: anybody\nelse gets `403 forbidden` (`details.field = \"hidden\"`)."
     },
     "roll": {
       "type": [
@@ -14621,7 +14627,7 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
         "boolean",
         "null"
       ],
-      "description": "Hidden."
+      "description": "Hidden. Administrators only: the request is `403 forbidden`\n(`details.field = \"hidden\"`) for anybody else, whatever else it changes."
     },
     "taken_at": {
       "anyOf": [

@@ -103,6 +103,7 @@ pub fn create(conn: &Connection, r: &CreateSearchRequest, now: Timestamp) -> Res
         ChangeEntity::SavedSearch,
         id.0,
         ChangeOp::Insert,
+        gallery_db::changelog::ChangeScope::Public,
         now,
     )?;
     get(conn, id)
@@ -133,6 +134,7 @@ pub fn update(
         ChangeEntity::SavedSearch,
         id.0,
         ChangeOp::Update,
+        gallery_db::changelog::ChangeScope::Public,
         now,
     )?;
     get(conn, id)
@@ -148,6 +150,7 @@ pub fn delete(conn: &Connection, id: SavedSearchId, now: Timestamp) -> Result<()
         ChangeEntity::SavedSearch,
         id.0,
         ChangeOp::Delete,
+        gallery_db::changelog::ChangeScope::Public,
         now,
     )?;
     Ok(())

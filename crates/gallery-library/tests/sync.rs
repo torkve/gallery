@@ -248,6 +248,7 @@ async fn device_scope_and_outcomes() {
                     },
                 ],
             ),
+            gallery_types::Visibility::All,
             NOW,
         )
         .await
@@ -274,6 +275,7 @@ async fn device_scope_and_outcomes() {
                     ..AssetDelta::default()
                 }],
             ),
+            gallery_types::Visibility::All,
             NOW,
         )
         .await
@@ -297,16 +299,44 @@ async fn favorite_false_only_undoes_own_change() {
         favorite: Some(v),
         ..AssetDelta::default()
     };
-    s.apply(A, req(None, vec![fav(true)]), NOW).await.unwrap();
-    s.apply(A, req(None, vec![fav(false)]), NOW).await.unwrap();
+    s.apply(
+        A,
+        req(None, vec![fav(true)]),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
+    s.apply(
+        A,
+        req(None, vec![fav(false)]),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
     assert_eq!(e.col(m, "rating"), Some(5), "the web's rating 5 stays");
     e.with(move |c| {
         c.execute("UPDATE media SET rating = 2 WHERE id = ?1", [m])
             .unwrap()
     });
-    s.apply(A, req(None, vec![fav(true)]), NOW).await.unwrap();
+    s.apply(
+        A,
+        req(None, vec![fav(true)]),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
     assert_eq!(e.col(m, "rating"), Some(5));
-    s.apply(A, req(None, vec![fav(false)]), NOW).await.unwrap();
+    s.apply(
+        A,
+        req(None, vec![fav(false)]),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         e.col(m, "rating"),
         Some(0),
@@ -320,7 +350,14 @@ async fn favorite_false_only_undoes_own_change() {
         ..rules()
     };
     let s = e.service(flagged);
-    s.apply(A, req(None, vec![fav(true)]), NOW).await.unwrap();
+    s.apply(
+        A,
+        req(None, vec![fav(true)]),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
     assert_eq!(e.col(m, "flagged"), Some(1));
 }
 
@@ -333,47 +370,106 @@ async fn album_claims_never_detach_foreign_attachments() {
     // The web UI attached Albums/Web before any phone reported it.
     e.with(move |c| {
         let (t, _) = gallery_library::tags::ensure_path(c, "Albums/Web", NOW).unwrap();
-        gallery_library::tags::set_attached(c, &[t], &[m], true, NOW).unwrap();
-    });
-    s.apply(A, req(None, vec![albums("1", &["Дача", "Web"])]), NOW)
-        .await
+        gallery_library::tags::set_attached(
+            c,
+            &[t],
+            &[m],
+            true,
+            gallery_types::Visibility::All,
+            NOW,
+        )
         .unwrap();
+    });
+    s.apply(
+        A,
+        req(None, vec![albums("1", &["Дача", "Web"])]),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
     assert_eq!(e.tags_of(m), vec!["Web", "Дача"]);
     // Device B also has the item in Дача.
-    s.apply(B, req(None, vec![albums("x", &["Дача"])]), NOW)
-        .await
-        .unwrap();
+    s.apply(
+        B,
+        req(None, vec![albums("x", &["Дача"])]),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
     // A leaves both albums: Web (web-owned) stays, Дача stays while B reports it.
     let r = s
-        .apply(A, req(None, vec![albums("1", &[])]), NOW)
+        .apply(
+            A,
+            req(None, vec![albums("1", &[])]),
+            gallery_types::Visibility::All,
+            NOW,
+        )
         .await
         .unwrap();
     assert_eq!(r.results[0].outcome, AssetOutcome::Applied);
     assert_eq!(e.tags_of(m), vec!["Web", "Дача"]);
     // B leaves Дача: the sync-created attachment goes.
-    s.apply(B, req(None, vec![albums("x", &[])]), NOW)
-        .await
-        .unwrap();
+    s.apply(
+        B,
+        req(None, vec![albums("x", &[])]),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
     assert_eq!(e.tags_of(m), vec!["Web"]);
     // A web detach of an album the phone still reports is not undone.
-    s.apply(A, req(None, vec![albums("1", &["Лето"])]), NOW)
-        .await
-        .unwrap();
+    s.apply(
+        A,
+        req(None, vec![albums("1", &["Лето"])]),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
     assert_eq!(e.tags_of(m), vec!["Web", "Лето"]);
     e.with(move |c| {
         let (t, _) = gallery_library::tags::ensure_path(c, "Albums/Лето", NOW).unwrap();
-        gallery_library::tags::set_attached(c, &[t], &[m], false, NOW).unwrap();
+        gallery_library::tags::set_attached(
+            c,
+            &[t],
+            &[m],
+            false,
+            gallery_types::Visibility::All,
+            NOW,
+        )
+        .unwrap();
         // ... and re-attached by the user: now the user's.
-        gallery_library::tags::set_attached(c, &[t], &[m], true, NOW).unwrap();
+        gallery_library::tags::set_attached(
+            c,
+            &[t],
+            &[m],
+            true,
+            gallery_types::Visibility::All,
+            NOW,
+        )
+        .unwrap();
     });
     let r = s
-        .apply(A, req(None, vec![albums("1", &["Лето"])]), NOW)
+        .apply(
+            A,
+            req(None, vec![albums("1", &["Лето"])]),
+            gallery_types::Visibility::All,
+            NOW,
+        )
         .await
         .unwrap();
     assert_eq!(r.results[0].outcome, AssetOutcome::Unchanged);
-    s.apply(A, req(None, vec![albums("1", &[])]), NOW)
-        .await
-        .unwrap();
+    s.apply(
+        A,
+        req(None, vec![albums("1", &[])]),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         e.tags_of(m),
         vec!["Web", "Лето"],
@@ -394,6 +490,7 @@ async fn album_ids_and_renamed_tags() {
     s.apply(
         A,
         req(None, vec![with_ids("1", &["Trip"], &["ALB-1"])]),
+        gallery_types::Visibility::All,
         NOW,
     )
     .await
@@ -409,6 +506,7 @@ async fn album_ids_and_renamed_tags() {
     s.apply(
         A,
         req(None, vec![with_ids("2", &["Trip"], &["ALB-1"])]),
+        gallery_types::Visibility::All,
         NOW,
     )
     .await
@@ -420,6 +518,7 @@ async fn album_ids_and_renamed_tags() {
         .apply(
             A,
             req(Some("c2"), vec![with_ids("1", &["A", "B"], &["x"])]),
+            gallery_types::Visibility::All,
             NOW,
         )
         .await
@@ -451,7 +550,15 @@ async fn deletions_cap_ownership_and_propagation() {
         propagate_deletions: false,
         ..rules()
     });
-    let r = off.apply(A, req(None, vec![del("0")]), NOW).await.unwrap();
+    let r = off
+        .apply(
+            A,
+            req(None, vec![del("0")]),
+            gallery_types::Visibility::All,
+            NOW,
+        )
+        .await
+        .unwrap();
     assert_eq!(r.results[0].outcome, AssetOutcome::Ignored);
     assert_eq!(e.col(m[0], "trashed_at"), None);
     // Cap 2: the third deletion is rejected per item; the cursor is not stored.
@@ -460,6 +567,7 @@ async fn deletions_cap_ownership_and_propagation() {
         .apply(
             A,
             req(Some("g9"), vec![del("0"), del("3"), del("1"), del("2")]),
+            gallery_types::Visibility::All,
             NOW,
         )
         .await
@@ -494,7 +602,12 @@ async fn deletions_cap_ownership_and_propagation() {
     assert_eq!(audits, 1);
     // The rest in the next call; repeating the first is unchanged.
     let r = s
-        .apply(A, req(Some("g9"), vec![del("0"), del("1"), del("2")]), NOW)
+        .apply(
+            A,
+            req(Some("g9"), vec![del("0"), del("1"), del("2")]),
+            gallery_types::Visibility::All,
+            NOW,
+        )
         .await
         .unwrap();
     let outcomes: Vec<_> = r.results.iter().map(|r| r.outcome).collect();
@@ -518,7 +631,15 @@ async fn deletions_cap_ownership_and_propagation() {
             k
         }
     });
-    let r = s.apply(A, req(None, vec![del("k")]), NOW).await.unwrap();
+    let r = s
+        .apply(
+            A,
+            req(None, vec![del("k")]),
+            gallery_types::Visibility::All,
+            NOW,
+        )
+        .await
+        .unwrap();
     assert_eq!(r.results[0].outcome, AssetOutcome::Ignored);
     assert_eq!(e.col(known, "trashed_at"), None);
 }
@@ -528,16 +649,29 @@ async fn rekey_moves_links_and_replays() {
     let e = env();
     let s = e.service(rules());
     let m = e.uploaded(A, "1077", "a.jpg");
-    s.apply(A, req(None, vec![albums("1077", &["Дача"])]), NOW)
-        .await
-        .unwrap();
+    s.apply(
+        A,
+        req(None, vec![albums("1077", &["Дача"])]),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
     let rk = AssetDelta {
         local_id: "48213".into(),
         replaces_local_id: Some("1077".into()),
         favorite: Some(true),
         ..AssetDelta::default()
     };
-    let r = s.apply(A, req(None, vec![rk.clone()]), NOW).await.unwrap();
+    let r = s
+        .apply(
+            A,
+            req(None, vec![rk.clone()]),
+            gallery_types::Visibility::All,
+            NOW,
+        )
+        .await
+        .unwrap();
     assert_eq!(r.results[0].outcome, AssetOutcome::Applied);
     assert_eq!(r.results[0].media_id, Some(m));
     // The old id is gone; the album membership moved (leaving the album detaches).
@@ -552,17 +686,26 @@ async fn rekey_moves_links_and_replays() {
                     ..AssetDelta::default()
                 }],
             ),
+            gallery_types::Visibility::All,
             NOW,
         )
         .await
         .unwrap();
     assert_eq!(r.results[0].outcome, AssetOutcome::NotLinked);
     // Replay of the re-key: done, unchanged.
-    let r = s.apply(A, req(None, vec![rk]), NOW).await.unwrap();
-    assert_eq!(r.results[0].outcome, AssetOutcome::Unchanged);
-    s.apply(A, req(None, vec![albums("48213", &[])]), NOW)
+    let r = s
+        .apply(A, req(None, vec![rk]), gallery_types::Visibility::All, NOW)
         .await
         .unwrap();
+    assert_eq!(r.results[0].outcome, AssetOutcome::Unchanged);
+    s.apply(
+        A,
+        req(None, vec![albums("48213", &[])]),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
     assert!(e.tags_of(m).is_empty());
     // Conflict: both ids linked to different media.
     let other = e.uploaded(A, "5", "b.jpg");
@@ -577,6 +720,7 @@ async fn rekey_moves_links_and_replays() {
                     ..AssetDelta::default()
                 }],
             ),
+            gallery_types::Visibility::All,
             NOW,
         )
         .await
@@ -596,6 +740,7 @@ async fn rekey_moves_links_and_replays() {
                     ..AssetDelta::default()
                 }],
             ),
+            gallery_types::Visibility::All,
             NOW,
         )
         .await
@@ -633,7 +778,12 @@ async fn edited_burst_location_and_chunks() {
         a
     };
     let r = s
-        .apply(A, req(None, vec![d(|a| a.edited = Some(false))]), NOW)
+        .apply(
+            A,
+            req(None, vec![d(|a| a.edited = Some(false))]),
+            gallery_types::Visibility::All,
+            NOW,
+        )
         .await
         .unwrap();
     assert_eq!(r.results[0].outcome, AssetOutcome::Applied);
@@ -642,9 +792,14 @@ async fn edited_burst_location_and_chunks() {
         None,
         "reverted: the original renders"
     );
-    s.apply(A, req(None, vec![d(|a| a.edited = Some(true))]), NOW)
-        .await
-        .unwrap();
+    s.apply(
+        A,
+        req(None, vec![d(|a| a.edited = Some(true))]),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
     assert_eq!(e.col(m, "current_file_id"), Some(file));
     s.apply(
         A,
@@ -660,6 +815,7 @@ async fn edited_burst_location_and_chunks() {
                 });
             })],
         ),
+        gallery_types::Visibility::All,
         NOW,
     )
     .await
@@ -675,9 +831,14 @@ async fn edited_burst_location_and_chunks() {
     });
     assert_eq!(burst.as_deref(), Some("BURST-1"));
     assert_eq!(src.as_deref(), Some("device"));
-    s.apply(A, req(None, vec![d(|a| a.burst_picked = Some(false))]), NOW)
-        .await
-        .unwrap();
+    s.apply(
+        A,
+        req(None, vec![d(|a| a.burst_picked = Some(false))]),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
     assert_eq!(e.col(m, "flagged"), Some(0));
     // More items than one writer chunk: every result in order, cursor stored last.
     let n = gallery_library::sync::CHUNK * 2 + 7;
@@ -688,13 +849,25 @@ async fn edited_burst_location_and_chunks() {
             ..AssetDelta::default()
         })
         .collect();
-    let r = s.apply(A, req(Some("big"), items), NOW).await.unwrap();
+    let r = s
+        .apply(
+            A,
+            req(Some("big"), items),
+            gallery_types::Visibility::All,
+            NOW,
+        )
+        .await
+        .unwrap();
     assert_eq!(r.results.len(), n);
     assert_eq!(r.results[n - 1].local_id, format!("missing-{}", n - 1));
     assert_eq!(r.cursor.as_deref(), Some("big"));
     // Too many items: whole-request failure.
     let items = vec![AssetDelta::default(); gallery_types::api::sync::MAX_SYNC_ASSETS + 1];
-    assert!(s.apply(A, req(None, items), NOW).await.is_err());
+    assert!(
+        s.apply(A, req(None, items), gallery_types::Visibility::All, NOW)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -743,6 +916,7 @@ async fn link_facts_on_known_content_and_event_mode() {
                 ..albums("77", &[])
             }],
         ),
+        gallery_types::Visibility::All,
         NOW,
     )
     .await
@@ -764,9 +938,14 @@ async fn link_facts_on_known_content_and_event_mode() {
             .unwrap()
             .unwrap()
     });
-    ev.apply(A, req(None, vec![albums("77", &["Отпуск"])]), NOW)
-        .await
-        .unwrap();
+    ev.apply(
+        A,
+        req(None, vec![albums("77", &["Отпуск"])]),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
     assert_eq!(e.col(m, "event_id"), Some(known_event.0));
     // ... while the device's own upload moves into the album's event and back.
     let m = e.uploaded(A, "78", "own.jpg");
@@ -775,9 +954,14 @@ async fn link_facts_on_known_content_and_event_mode() {
             .unwrap()
             .unwrap()
     });
-    ev.apply(A, req(None, vec![albums("78", &["Отпуск"])]), NOW)
-        .await
-        .unwrap();
+    ev.apply(
+        A,
+        req(None, vec![albums("78", &["Отпуск"])]),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
     let in_album = e.col(m, "event_id").unwrap();
     assert_ne!(in_album, auto.0);
     let name: String = e.with(move |c| {
@@ -787,9 +971,14 @@ async fn link_facts_on_known_content_and_event_mode() {
         .unwrap()
     });
     assert_eq!(name, "Отпуск");
-    ev.apply(A, req(None, vec![albums("78", &[])]), NOW)
-        .await
-        .unwrap();
+    ev.apply(
+        A,
+        req(None, vec![albums("78", &[])]),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
     let back = e.col(m, "event_id").unwrap();
     assert_ne!(back, in_album, "left the album event");
     let auto_flag: bool = e.with(move |c| {
@@ -825,23 +1014,34 @@ async fn album_event_stays_while_another_local_id_claims_it() {
             None,
             vec![albums("1", &["Отпуск"]), albums("2", &["Отпуск"])],
         ),
+        gallery_types::Visibility::All,
         NOW,
     )
     .await
     .unwrap();
     let in_album = e.col(m, "event_id").unwrap();
     assert_ne!(in_album, auto.0);
-    ev.apply(A, req(None, vec![albums("1", &[])]), NOW)
-        .await
-        .unwrap();
+    ev.apply(
+        A,
+        req(None, vec![albums("1", &[])]),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         e.col(m, "event_id"),
         Some(in_album),
         "local id 2 still puts it in the album"
     );
-    ev.apply(A, req(None, vec![albums("2", &[])]), NOW)
-        .await
-        .unwrap();
+    ev.apply(
+        A,
+        req(None, vec![albums("2", &[])]),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
     assert_ne!(
         e.col(m, "event_id"),
         Some(in_album),
@@ -860,19 +1060,39 @@ async fn shared_favourite_stays_while_another_device_asserts_it() {
         favorite: Some(v),
         ..AssetDelta::default()
     };
-    s.apply(A, req(None, vec![fav("1", true)]), NOW)
-        .await
-        .unwrap();
-    s.apply(B, req(None, vec![fav("b1", true)]), NOW)
-        .await
-        .unwrap();
-    s.apply(A, req(None, vec![fav("1", false)]), NOW)
-        .await
-        .unwrap();
+    s.apply(
+        A,
+        req(None, vec![fav("1", true)]),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
+    s.apply(
+        B,
+        req(None, vec![fav("b1", true)]),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
+    s.apply(
+        A,
+        req(None, vec![fav("1", false)]),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
     assert_eq!(e.col(m, "rating"), Some(5), "B still marks it favourite");
-    s.apply(B, req(None, vec![fav("b1", false)]), NOW)
-        .await
-        .unwrap();
+    s.apply(
+        B,
+        req(None, vec![fav("b1", false)]),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
     assert_eq!(e.col(m, "rating"), Some(0));
 }
 
@@ -881,9 +1101,14 @@ async fn relinked_asset_releases_its_old_albums() {
     let e = env();
     let s = e.service(rules());
     let m = e.uploaded(A, "1", "a.jpg");
-    s.apply(A, req(None, vec![albums("1", &["Дача"])]), NOW)
-        .await
-        .unwrap();
+    s.apply(
+        A,
+        req(None, vec![albums("1", &["Дача"])]),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
     assert_eq!(e.tags_of(m), vec!["Дача"]);
     let other = e.with({
         let root = e.root;
@@ -909,9 +1134,14 @@ async fn relinked_asset_releases_its_old_albums() {
         e.tags_of(m).is_empty(),
         "the old item's claimed album tag is released"
     );
-    s.apply(A, req(None, vec![albums("1", &["Дача"])]), NOW)
-        .await
-        .unwrap();
+    s.apply(
+        A,
+        req(None, vec![albums("1", &["Дача"])]),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         e.tags_of(other),
         vec!["Дача"],
@@ -942,6 +1172,7 @@ async fn flag_shared_by_burst_pick_and_flagged_favourite() {
     s.apply(
         A,
         req(None, vec![d("1", |a| a.burst_picked = Some(true))]),
+        gallery_types::Visibility::All,
         NOW,
     )
     .await
@@ -949,6 +1180,7 @@ async fn flag_shared_by_burst_pick_and_flagged_favourite() {
     s.apply(
         B,
         req(None, vec![d("b1", |a| a.favorite = Some(true))]),
+        gallery_types::Visibility::All,
         NOW,
     )
     .await
@@ -956,6 +1188,7 @@ async fn flag_shared_by_burst_pick_and_flagged_favourite() {
     s.apply(
         A,
         req(None, vec![d("1", |a| a.burst_picked = Some(false))]),
+        gallery_types::Visibility::All,
         NOW,
     )
     .await
@@ -968,6 +1201,7 @@ async fn flag_shared_by_burst_pick_and_flagged_favourite() {
     s.apply(
         B,
         req(None, vec![d("b1", |a| a.favorite = Some(false))]),
+        gallery_types::Visibility::All,
         NOW,
     )
     .await
@@ -999,6 +1233,7 @@ async fn relink_moves_the_links_ownership_state() {
                 ..albums("1", &["Дача"])
             }],
         ),
+        gallery_types::Visibility::All,
         NOW,
     )
     .await
@@ -1045,6 +1280,7 @@ async fn relink_moves_the_links_ownership_state() {
                 ..albums("1", &[])
             }],
         ),
+        gallery_types::Visibility::All,
         NOW,
     )
     .await
@@ -1060,12 +1296,22 @@ async fn relink_keeps_values_other_links_hold() {
     let s = e.service(rules());
     let m = e.uploaded(A, "1", "a.jpg");
     e.with(move |c| link(c, B, "b1", m));
-    s.apply(A, req(None, vec![fav("1", true)]), NOW)
-        .await
-        .unwrap();
-    s.apply(B, req(None, vec![fav("b1", true)]), NOW)
-        .await
-        .unwrap();
+    s.apply(
+        A,
+        req(None, vec![fav("1", true)]),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
+    s.apply(
+        B,
+        req(None, vec![fav("b1", true)]),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
     let other = e.with({
         let root = e.root;
         move |c| {
@@ -1108,6 +1354,7 @@ async fn provisional_item_is_absorbed_by_its_known_original() {
                 ..albums("L", &["Дача"])
             }],
         ),
+        gallery_types::Visibility::All,
         NOW,
     )
     .await
@@ -1306,6 +1553,7 @@ async fn relink_keeps_both_flag_assertions() {
             })
             .collect(),
         ),
+        gallery_types::Visibility::All,
         NOW,
     )
     .await
@@ -1335,9 +1583,14 @@ async fn relink_keeps_both_flag_assertions() {
     );
     let st = e.with(|c| gallery_library::sync::links::state(c, A, "1").unwrap());
     assert!(st.favorite_set && st.burst_flagged, "{st:?}");
-    s.apply(A, req(None, vec![fav("1", false)]), NOW)
-        .await
-        .unwrap();
+    s.apply(
+        A,
+        req(None, vec![fav("1", false)]),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         e.col(other, "flagged"),
         Some(1),
@@ -1353,9 +1606,14 @@ async fn absorbed_favourite_stays_owned_by_the_link() {
     let s = e.service(rules());
     let known = e.uploaded(A, "old-id", "IMG_4.HEIC");
     let p = provisional(&e, A, "L", "edited", "IMG_E4.JPG");
-    s.apply(A, req(None, vec![fav("L", true)]), NOW)
-        .await
-        .unwrap();
+    s.apply(
+        A,
+        req(None, vec![fav("L", true)]),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
     assert_eq!(e.col(p, "rating"), Some(5));
     e.with(move |c| {
         let cfg = commit_cfg();
@@ -1374,9 +1632,14 @@ async fn absorbed_favourite_stays_owned_by_the_link() {
             .unwrap();
     });
     assert_eq!(e.col(known, "rating"), Some(5));
-    s.apply(A, req(None, vec![fav("L", false)]), NOW)
-        .await
-        .unwrap();
+    s.apply(
+        A,
+        req(None, vec![fav("L", false)]),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         e.col(known, "rating"),
         Some(0),
@@ -1492,8 +1755,13 @@ async fn known_original_favourite_after_absorb_stays_owned() {
         .unwrap();
     });
     assert_eq!(e.col(known, "rating"), Some(5));
-    s.apply(A, req(None, vec![fav("L", false)]), NOW)
-        .await
-        .unwrap();
+    s.apply(
+        A,
+        req(None, vec![fav("L", false)]),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .await
+    .unwrap();
     assert_eq!(e.col(known, "rating"), Some(0), "the link still owns it");
 }

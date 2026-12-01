@@ -111,6 +111,9 @@ pub fn search(conn: &Connection, q: &str, limit: Option<u32>) -> Result<Vec<Geoc
         })
         .collect();
     if !out.is_empty() {
+        // Only places `GET /places` lists: one created only for hidden (or trashed)
+        // media is not named.
+        let listed = super::places::listed_places(conn)?;
         let placeholders = crate::rows::placeholders(out.len());
         let mut stmt = conn.prepare(&format!(
             "SELECT geoname_id, id FROM places WHERE geoname_id IN ({placeholders})"
@@ -120,6 +123,9 @@ pub fn search(conn: &Connection, q: &str, limit: Option<u32>) -> Result<Vec<Geoc
         })?;
         for row in rows {
             let (g, id) = row?;
+            if !listed.contains(&id) {
+                continue;
+            }
             for p in out.iter_mut().filter(|p| p.geoname_id == g) {
                 p.place_id = Some(id);
             }

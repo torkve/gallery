@@ -100,7 +100,15 @@ fn sidecars_follow_changes_and_never_replace_foreign_files() {
     )
     .unwrap();
     let dacha = tag(&conn, "Albums/Дача");
-    tags::attach_one(&conn, dacha, &[a], true, NOW).unwrap();
+    tags::attach_one(
+        &conn,
+        dacha,
+        &[a],
+        true,
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .unwrap();
 
     // First run: a full pass. B has nothing curated: no sidecar is created.
     assert_eq!(sweep(&conn), 1);
@@ -122,6 +130,7 @@ fn sidecars_follow_changes_and_never_replace_foreign_files() {
         gallery_types::ChangeEntity::Media,
         b.0,
         gallery_types::ChangeOp::Update,
+        gallery_db::changelog::ChangeScope::Public,
         NOW,
     )
     .unwrap();

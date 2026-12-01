@@ -419,6 +419,7 @@ async fn purging_a_seed_face_schedules_the_recognition_pass() {
             gallery_types::api::MediaSelection {
                 media: vec![ids[1]],
             },
+            gallery_types::Visibility::All,
             TEST_NOW,
         )
         .await
@@ -432,6 +433,7 @@ async fn purging_a_seed_face_schedules_the_recognition_pass() {
             gallery_types::api::MediaSelection {
                 media: vec![ids[0]],
             },
+            gallery_types::Visibility::All,
             TEST_NOW,
         )
         .await

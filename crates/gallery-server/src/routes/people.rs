@@ -43,11 +43,14 @@ async fn list(
 
 async fn create(
     State(state): State<AppState>,
-    _p: RequireRole<Editor>,
+    p: RequireRole<Editor>,
     ApiJson(r): ApiJson<CreatePersonRequest>,
 ) -> ApiResult<(StatusCode, Json<PersonDetail>)> {
-    let p = state.faces().create_person(r, state.now()).await?;
-    Ok((StatusCode::CREATED, Json(p)))
+    let d = state
+        .faces()
+        .create_person(r, p.visibility(), state.now())
+        .await?;
+    Ok((StatusCode::CREATED, Json(d)))
 }
 
 async fn detail(
@@ -77,11 +80,16 @@ async fn person_faces(
 
 async fn update(
     State(state): State<AppState>,
-    _p: RequireRole<Editor>,
+    p: RequireRole<Editor>,
     ApiPath(id): ApiPath<PersonId>,
     ApiJson(r): ApiJson<UpdatePersonRequest>,
 ) -> ApiResult<Json<PersonDetail>> {
-    Ok(Json(state.faces().update_person(id, r, state.now()).await?))
+    Ok(Json(
+        state
+            .faces()
+            .update_person(id, r, p.visibility(), state.now())
+            .await?,
+    ))
 }
 
 async fn delete_person(

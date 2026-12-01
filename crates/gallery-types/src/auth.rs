@@ -130,6 +130,37 @@ impl Principal {
     pub fn device_id(&self) -> Option<DeviceId> {
         self.device.as_ref().map(|d| d.id)
     }
+
+    /// Which media this principal may know about: administrators (also through a
+    /// device) see hidden items, everybody else does not.
+    pub fn visibility(&self) -> Visibility {
+        if self.role == Role::Admin {
+            Visibility::All
+        } else {
+            Visibility::NotHidden
+        }
+    }
+}
+
+/// Which media a caller may know about. Hidden media exist only for administrators:
+/// for everybody else they are absent from listings and aggregates, and addressing one
+/// by id is answered exactly as for an id that does not exist.
+///
+/// Library operations take it as a required parameter; jobs, the CLI and other
+/// internal callers pass [`Visibility::All`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Visibility {
+    /// Every item, hidden ones included.
+    All,
+    /// Items that are not hidden.
+    NotHidden,
+}
+
+impl Visibility {
+    /// Whether hidden items are visible.
+    pub fn sees_hidden(self) -> bool {
+        self == Visibility::All
+    }
 }
 
 #[cfg(test)]
@@ -151,6 +182,22 @@ mod tests {
                 scopes: scopes.iter().copied().collect(),
             }),
             ..user(role)
+        }
+    }
+
+    #[test]
+    fn only_admins_see_hidden_media() {
+        assert_eq!(user(Role::Admin).visibility(), Visibility::All);
+        assert_eq!(
+            device(Role::Admin, &[DeviceScope::Library]).visibility(),
+            Visibility::All
+        );
+        for role in [Role::Viewer, Role::Editor] {
+            assert_eq!(user(role).visibility(), Visibility::NotHidden);
+            assert_eq!(
+                device(role, &[DeviceScope::Library]).visibility(),
+                Visibility::NotHidden
+            );
         }
     }
 

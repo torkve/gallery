@@ -317,8 +317,8 @@ Mapping (facts verified against the 0.30.14 source)
 | `exposure_time`, `timestamp`, `time_created` | `taken_at`, `file_mtime`, `imported_at` |
 | `import_id` | `import_rolls` |
 | `orientation` (EXIF 1…8) vs `original_orientation` | orientation edit |
-| flags — photo: hidden 0x1, trash 0x4, offline 0x8, flagged 0x10; video: trash 0x1, offline 0x2, flagged 0x4 | `hidden`, `trashed_at`, `offline`, `flagged` |
-| `rating` −1…5, `title`, `comment` | same |
+| flags — photo: hidden 0x1, trash 0x4, offline 0x8, flagged 0x10; video: trash 0x1, offline 0x2, flagged 0x4 | `trashed_at`, `offline`, `flagged` (0x1 via the rating, below) |
+| `rating` −1…5, `title`, `comment` | same; rating −1 (rejected) also sets `hidden` |
 | `transformations` (GLib key file: `crop`, `redeye`, `adjustments`, `straighten`) | `edits_json` |
 | `BackingPhotoTable` via `editable_id`, `develop_*_id`, `developer` | `media_files` roles `edited` / `raw_development`, `developer` |
 | `EventTable` (+ `primary_source_id`, comment), `event_id` | `events`, `media.event_id` |
@@ -340,8 +340,12 @@ Findings from the reader implementation (Shotwell source, file references in the
 `shotwell-import` crate docs) that the mapping package must follow:
 
 - Photo flags 0x1 (hidden) and 0x2 (favourite) are deprecated in 0.30: on load Shotwell
-  turns them into rating −1 and rating 5. The mapping uses `effective_rating()` and does
-  **not** set `hidden` from 0x1.
+  turns them into rating −1 and rating 5. The mapping uses `effective_rating()`; `hidden`
+  is set from the effective rating (−1 ⇒ hidden, owner decision), never from 0x1 alone.
+  `hidden` is a three-way-merged field that follows the import only: on a re-run a
+  Shotwell change applies only when the row's final rating agrees with it, and a rating
+  set to −1 on the server never hides anything. Fingerprints of earlier runs without
+  `hidden` read it as `false`, so an old library converges on its first re-run.
 - Colour adjustments also include `contrast`; it is part of the edit model (§4.3).
 - Trashed and offline media are removed from tag lists and events; their memberships live
   in the row's `backlinks` column (`tag=ID|…`, `event=ID|`). They are imported as normal
@@ -659,6 +663,13 @@ id, Live Photo pairing id, burst id, original file name, time zone, resource rol
 - **Authorisation**: roles `admin`, `editor`, `viewer`, enforced by a typed extractor on
   every handler (one per route, checked against the route catalogue by a contract
   test) plus per-route scope requirements for device tokens.
+- **Hidden media** exist only for admins (owner decision): only they list, hide and
+  unhide them; to anybody else a hidden item is indistinguishable from an id that does
+  not exist (by-id routes `404`, selections `skipped`, listings and the change feed
+  leave it out, upload answers give no id). Aggregates (event, tag, roll, place and
+  people counts and covers) never include hidden media, for admins too. The caller's
+  `Visibility` is a required parameter of every library operation; a harness over the
+  whole route catalogue checks it (SECURITY.md "Roles").
 - **Abuse resistance**: per-account and per-IP attempt limits with exponential backoff,
   uniform responses for unknown users, constant-time comparisons, request admission
   before routing (`[limits]`: per-client request rate and concurrency → `429`, a

@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use gallery_db::changelog::record_change;
+use gallery_db::changelog::{self, ChangeScope, record_change};
 use gallery_db::jobs::{JobContext, JobError};
 use gallery_types::{ChangeEntity, ChangeOp, FaceId, FaceState, PersonId, Timestamp};
 
@@ -430,7 +430,8 @@ pub fn write_updates(
                 indexed = 1, updated_at = CASE WHEN ?7 THEN ?8 ELSE updated_at END
           WHERE id = ?1 AND state = ?9 AND person_id IS ?10 AND updated_at = ?11",
     )?;
-    let mut people: BTreeSet<PersonId> = BTreeSet::new();
+    // People whose faces changed, and whether one of them is on visible media.
+    let mut people: std::collections::BTreeMap<PersonId, bool> = Default::default();
     let mut changed = 0;
     for u in updates {
         let n = stmt.execute(params![
@@ -458,18 +459,40 @@ pub fn write_updates(
                     params![old, u.id, now],
                 )?;
             }
-            record_change(conn, ChangeEntity::Face, u.id.0, ChangeOp::Update, now)?;
-            people.extend(u.person);
-            people.extend(u.old_person);
+            let scope = changelog::face_scope(conn, u.id.0)?;
+            record_change(
+                conn,
+                ChangeEntity::Face,
+                u.id.0,
+                ChangeOp::Update,
+                scope,
+                now,
+            )?;
+            for p in u.person.into_iter().chain(u.old_person) {
+                *people.entry(p).or_default() |= scope == ChangeScope::Public;
+            }
         }
     }
-    for p in people {
+    for (p, public) in people {
         let exists: bool = conn
             .query_row("SELECT 1 FROM persons WHERE id = ?1", [p], |_| Ok(()))
             .optional()?
             .is_some();
         if exists {
-            record_change(conn, ChangeEntity::Person, p.0, ChangeOp::Update, now)?;
+            // Recognition on hidden media alone changes nothing anybody else sees.
+            let scope = if public {
+                ChangeScope::Public
+            } else {
+                ChangeScope::Restricted
+            };
+            record_change(
+                conn,
+                ChangeEntity::Person,
+                p.0,
+                ChangeOp::Update,
+                scope,
+                now,
+            )?;
         }
     }
     Ok(changed)

@@ -16,7 +16,7 @@ use gallery_types::api::sync::{AlbumMapping, FavoriteMapping, ScreenshotPolicy};
 use gallery_types::client_meta::ResourceRole;
 use gallery_types::{
     ChangeEntity, ChangeOp, DeviceId, EventId, ImportRollId, MediaFileId, MediaFormat, MediaId,
-    MediaKind, RootId, Sha256Digest, Timestamp, UploadId, UserId,
+    MediaKind, RootId, Sha256Digest, Timestamp, UploadId, UserId, Visibility,
 };
 
 use super::error::{IngestError, IngestResult};
@@ -649,7 +649,7 @@ fn absorb_one(
         .query_map(params![p, known], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     for (t, claimed) in p_tags {
-        crate::tags::set_attached(conn, &[t], &[known], true, now)?;
+        crate::tags::set_attached(conn, &[t], &[known], true, Visibility::All, now)?;
         if claimed {
             conn.execute(
                 "INSERT OR IGNORE INTO sync_tag_claims (media_id, tag_id, created_at) VALUES (?1, ?2, ?3)",
@@ -667,11 +667,27 @@ fn absorb_one(
         conn.query_row("SELECT event_id FROM media WHERE id = ?1", [p], |r| {
             r.get(0)
         })?;
+    let p_scope = gallery_db::changelog::media_scope(conn, p.0)?;
     conn.execute("DELETE FROM media WHERE id = ?1", [p])?;
-    record_change(conn, ChangeEntity::Media, p.0, ChangeOp::Delete, now)?;
+    record_change(
+        conn,
+        ChangeEntity::Media,
+        p.0,
+        ChangeOp::Delete,
+        p_scope,
+        now,
+    )?;
     let events: Vec<EventId> = pm.event.into_iter().chain(last_event).collect();
-    crate::events::delete_if_empty(conn, events, now)?;
-    record_change(conn, ChangeEntity::Media, known.0, ChangeOp::Update, now)?;
+    crate::events::delete_if_empty(conn, events, p_scope, now)?;
+    let scope = gallery_db::changelog::media_scope(conn, known.0)?;
+    record_change(
+        conn,
+        ChangeEntity::Media,
+        known.0,
+        ChangeOp::Update,
+        scope,
+        now,
+    )?;
     enqueue_followups(conn, cfg, jobs::priority::INTERACTIVE, known, now)?;
     tracing::info!(provisional = %p, media = %known, "provisional item absorbed into its known original");
     Ok(true)
@@ -921,7 +937,16 @@ fn insert_new(
             params![id, cid],
         )?;
     }
-    record_change(conn, ChangeEntity::Media, id.0, ChangeOp::Insert, now)?;
+    // An upload that arrives hidden is the administrators' business.
+    let scope = gallery_db::changelog::media_scope(conn, id.0)?;
+    record_change(
+        conn,
+        ChangeEntity::Media,
+        id.0,
+        ChangeOp::Insert,
+        scope,
+        now,
+    )?;
     apply_tags(conn, cfg, plan, id, now)?;
     crate::events::assign_auto_event(conn, id, &cfg.events, now)?;
     enqueue_followups(conn, cfg, plan.origin.job_priority(), id, now)?;
@@ -966,7 +991,7 @@ fn apply_tags(
         }
     }
     if !tags.is_empty() {
-        crate::tags::set_attached(conn, &tags, &[id], true, now)?;
+        crate::tags::set_attached(conn, &tags, &[id], true, Visibility::All, now)?;
     }
     Ok(())
 }
@@ -1213,7 +1238,8 @@ fn attach(
             }
             _ => {}
         }
-        record_change(conn, ChangeEntity::Media, m.0, ChangeOp::Update, now)?;
+        let scope = gallery_db::changelog::media_scope(conn, m.0)?;
+        record_change(conn, ChangeEntity::Media, m.0, ChangeOp::Update, scope, now)?;
         enqueue_followups(conn, cfg, plan.origin.job_priority(), m, now)?;
         return Ok(());
     }
@@ -1311,14 +1337,16 @@ fn attach(
             conn.execute("UPDATE media SET event_id = NULL WHERE id = ?1", [m])?;
             crate::events::assign_auto_event(conn, m, &cfg.events, now)?;
             if let Some(e) = master.event {
-                crate::events::delete_if_empty(conn, [e], now)?;
+                let scope = gallery_db::changelog::caused_by_media(conn, &[m.0])?;
+                crate::events::delete_if_empty(conn, [e], scope, now)?;
             }
         }
     }
     if master.kind != plan.kind {
         tracing::debug!(media = %m, "provisional item changed kind on attaching its original");
     }
-    record_change(conn, ChangeEntity::Media, m.0, ChangeOp::Update, now)?;
+    let scope = gallery_db::changelog::media_scope(conn, m.0)?;
+    record_change(conn, ChangeEntity::Media, m.0, ChangeOp::Update, scope, now)?;
     enqueue_followups(conn, cfg, plan.origin.job_priority(), m, now)?;
     Ok(())
 }

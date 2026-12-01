@@ -188,6 +188,28 @@ The check is a middleware on `/api/v1` (`gallery-server/auth.rs`):
 - `admin` ≥ `editor` ≥ `viewer`. Viewers read. Editors change the library (media, tags,
   events, people, uploads, removal). Admins also manage users and see `/admin/*`, and
   they are the only ones who can purge.
+- **Hidden media** exist only for admins (an admin's device with the `library` scope
+  included; jobs and the CLI see everything). Only admins list hidden items
+  (`hidden=true|only`), hide or unhide them (`PATCH {hidden}`, bulk `set_hidden`); for
+  anybody else those are `403 forbidden` with `details.field`, checked before anything
+  is read. To anybody else a hidden item does not exist: every by-id route answers
+  `404 not_found` byte-identically to an id that does not exist, selections list it
+  under `skipped` like a missing id, upload answers carry no id of it (§"Authority
+  over items"), listings leave it out, and `/changes` leaves out every change that
+  concerns only hidden media (the entry records who may see it: its own inserts,
+  updates and deletion, and event, person and place changes caused only by hidden
+  media), showing the moment an item becomes hidden as its `delete` and the moment it
+  becomes visible again as an `insert` — with its faces and an update of its event,
+  exactly the entries of a real deletion or a new item. Rows written before the log
+  recorded this are restricted on upgrade when their item is hidden then. Counts, time spans and covers of events, tags, import rolls,
+  places and people never include hidden media, for admins too; `/duplicates` is
+  role-aware (a group needs two members the caller may see). One choke point decides:
+  `Principal::visibility()` (`All` for admins, `NotHidden` otherwise), a required
+  parameter of every library and faces operation a request reaches
+  (`media::require_visible`, `split_existing`, `store::require_face_visible`); internal
+  jobs pass `All`. The server test `tests/hidden_visibility.rs` checks every route of
+  the catalogue (an unclassified route fails it). "Hidden people" (`persons.hidden`) is
+  a separate, display-only notion. Residuals: KNOWN-LIMITATIONS.md.
 - The last enabled admin cannot be demoted, disabled or deleted.
 - The role is read live from the database on every request, for sessions and for
   device tokens.
@@ -313,7 +335,7 @@ device's.
 
 | What | Item created by this device | Item only linked by this device (`known`/`duplicate`) | Item not linked by this device |
 |---|---|---|---|
-| `hidden`, `edited` (revert / re-apply), `burst_id`, `taken_at`, `location` via `/sync/assets` | yes | refused: outcome `rejected`, reason `not_owner` (final; the link's own fields of the item still apply) | `not_linked` |
+| `hidden`, `edited` (revert / re-apply), `burst_id`, `taken_at`, `location` via `/sync/assets` | yes (`hidden: false` only when the device's user is an admin; otherwise ignored) | refused: outcome `rejected`, reason `not_owner` (final; the link's own fields of the item still apply) | `not_linked` |
 | `hidden: true` / `burst_id` in `client_meta` of a `known`/`duplicate` link | applied (never lowered) | ignored | — |
 | Album memberships of its link (`albums`, `album_ids`) and the tag attachments they claimed (`sync_tag_claims`) | yes | yes | `not_linked` |
 | Moving the item into / out of an album event (`album_mapping = "event"`) | yes | no (membership recorded only) | — |
@@ -347,6 +369,12 @@ nothing about the server's item (the existing apps require an integer there and
 store it opaquely). `ignored: true` (content a user removed) is still answered, as
 it is a fact about the content, not an item.
 
+**Hidden items.** For a hidden item, every caller whose user is not an admin gets the
+"Any other item" column — browser sessions and `library` devices included — unless its
+own upload created the item (the creating phone is told its own item's id, as its sync
+results tell it). A browser session's handle is derived the same way from the user id
+(`authority::user_handle`). `finish` reads the uploading user's role when it answers.
+
 **Existence oracle (accepted).** A device can still learn whether content whose bytes
 it holds is in the library, through `check`, `POST /uploads` or `finish`. This is
 inherent to deduplication. It is accepted rather than rate-limited: SHA-256 cannot be
@@ -362,8 +390,8 @@ revoked in Settings → Paired devices:
 
 - upload new photos into the library (the thief's pictures appear in your timeline);
 - learn whether content it has a copy of exists in the library (no id, no metadata);
-- on items it uploaded itself: change hidden, capture time, location, edited state,
-  burst grouping, album tags and favourite;
+- on items it uploaded itself: hide them (unhide only if its user is an admin), change
+  capture time, location, edited state, burst grouping, album tags and favourite;
 - on content it can present the bytes of: add album tags under `Albums/`, raise the
   favourite mapping (rating 5 or the flag) and the picked-frame flag — and undo only
   those claims of its own;

@@ -74,5 +74,10 @@ pub const MIGRATIONS: MigrationSet = MigrationSet {
             name: "purge_dirty",
             sql: include_str!("../migrations/faces/0005_purge_dirty.sql"),
         },
+        Migration {
+            version: 6,
+            name: "hidden_changes",
+            sql: include_str!("../migrations/faces/0006_hidden_changes.sql"),
+        },
     ],
 };

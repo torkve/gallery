@@ -23,7 +23,7 @@ use gallery_db::changelog::record_change;
 use gallery_db::jobs::priority;
 use gallery_types::{
     ChangeEntity, ChangeOp, LocalDate, MediaFileId, MediaFormat, MediaId, MediaKind, RootId,
-    Timestamp,
+    Timestamp, Visibility,
 };
 
 use super::error::{IngestError, IngestResult};
@@ -61,12 +61,14 @@ fn i64_of(v: u64) -> i64 {
 
 impl Ingest {
     /// Adds an externally edited version of photo `media` from `body`, named after
-    /// `file_name`, and makes it the rendered file. Returns the new file's id.
+    /// `file_name`, and makes it the rendered file. Returns the new file's id. A hidden
+    /// item is `NotFound` unless `vis` sees it.
     pub async fn add_version<S, E>(
         &self,
         media: MediaId,
         file_name: &str,
         mut body: S,
+        vis: Visibility,
         now: Timestamp,
     ) -> IngestResult<MediaFileId>
     where
@@ -80,8 +82,9 @@ impl Ingest {
                 Ok(tx
                     .query_row(
                         "SELECT m.kind, m.root_id, r.path, r.kind, m.rel_path, m.taken_local \
-                         FROM media m JOIN roots r ON r.id = m.root_id WHERE m.id = ?1",
-                        [media],
+                         FROM media m JOIN roots r ON r.id = m.root_id \
+                         WHERE m.id = ?1 AND (?2 OR m.hidden = 0)",
+                        params![media, vis.sees_hidden()],
                         |r| {
                             Ok(MasterPlace {
                                 kind: r.get(0)?,
@@ -243,7 +246,7 @@ impl Ingest {
                 if ignored {
                     return Err(IngestError::Ignored);
                 }
-                if !crate::query::media_exists(tx, media)? {
+                if !crate::query::media_exists(tx, media, vis)? {
                     return Err(IngestError::Library(crate::Error::NotFound("media")));
                 }
                 tx.execute(
@@ -269,7 +272,14 @@ impl Ingest {
                      WHERE id = ?1",
                     params![media, fid],
                 )?;
-                record_change(tx, ChangeEntity::Media, media.0, ChangeOp::Update, now)?;
+                record_change(
+                    tx,
+                    ChangeEntity::Media,
+                    media.0,
+                    ChangeOp::Update,
+                    gallery_db::changelog::media_scope(tx, media.0)?,
+                    now,
+                )?;
                 commit::enqueue_followups(tx, &cfg, priority::INTERACTIVE, media, now)?;
                 Ok(fid)
             })

@@ -18,6 +18,10 @@ pub enum Error {
     /// A name is already taken (`already_exists`).
     #[error("{0}")]
     AlreadyExists(String),
+    /// A request field or value only administrators may use (`forbidden`, with the
+    /// field in the error details).
+    #[error("{0}: administrators only")]
+    Forbidden(&'static str),
     /// The operation conflicts with the current state (`conflict`).
     #[error("{0}")]
     Conflict(String),

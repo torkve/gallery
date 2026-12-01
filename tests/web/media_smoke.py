@@ -549,6 +549,89 @@ def mock_suite(s: Suite):
         check(b.js("return !!$('.dup-item[data-media-id=\"100010\"]');"), "the duplicates page lost 100010")
         return f"toolbar {tools}; Shift+Delete / Ctrl+D do nothing"
 
+    def calls_since(n):
+        return b.js(f"return (await import('/mock/mock.js')).callLog().slice({n});")
+
+    def calls_len():
+        return b.js("return (await import('/mock/mock.js')).callLog().length;")
+
+    def editor_no_hiding():
+        # Hidden items exist only for administrators: an editor has no Ctrl+H and no
+        # Hide action; the admin has the action.
+        b.goto(s.url("/?mock=editor"))
+        b.wait_route("/")
+        grid_ready(b)
+        nav = b.js("return $$('nav#nav a[data-nav]').map((a) => a.dataset.nav);")
+        check("upload" in nav and "admin" not in nav, f"not an editor's sidebar: {nav}")
+        tid = tile_ids(1)[0]
+        b.js(GRID + f"G().selection.clear(); $('[data-id=\"{tid}\"]').focus(); return true;")
+        # Positive control: Ctrl+G (flag) reaches the grid and is sent.
+        before = b.js(GRID + f"return !!G().source.item({tid})?.flagged;")
+        n0 = calls_len()
+        key_chord(b, CTRL, "g")
+        b.wait(f"{GX}.source.item({tid})?.flagged === {'false' if before else 'true'}", what="Ctrl+G flagged the tile")
+        sent = [c for c in calls_since(n0) if c["path"] == "/media/bulk" and (c["body"] or {}).get("op") == "set_flagged"]
+        check(sent and sent[0]["body"]["media"] == [tid], f"Ctrl+G sent {calls_since(n0)}")
+        # Ctrl+H: nothing is sent, the tile stays, no toast.
+        b.js(GRID + f"G().selection.clear(); $('[data-id=\"{tid}\"]').focus(); return true;")
+        toasts = b.js("return $$('.toast').length;")
+        n1 = calls_len()
+        key_chord(b, CTRL, "h")
+        time.sleep(0.8)
+        tried = [c for c in calls_since(n1)
+                 if (c["body"] or {}).get("op") == "set_hidden" or "hidden" in (c["body"] or {})]
+        check(not tried, f"Ctrl+H as an editor sent {tried}")
+        check(b.js(f"return !!$('[data-id=\"{tid}\"]');"), "the tile left the grid after Ctrl+H")
+        check(b.js("return $$('.toast').length;") <= toasts, "Ctrl+H showed a toast")
+        # The bulk bar as rendered: editor actions shown, Hide not.
+        click_tile(b, f"$('[data-id=\"{tid}\"]')", ctrl=True)
+        b.wait("!$('[data-testid=bulk-bar]').hidden", what="bulk bar")
+        shown = b.js("return $$('[data-testid=bulk-bar] [data-action]').map((x) => x.dataset.action);")
+        check("media.title" in shown and "media.trash" in shown, f"editor bulk bar lacks editor actions: {shown}")
+        check("media.hide" not in shown, f"editor bulk bar offers Hide: {shown}")
+        b.key(ESC)
+        b.goto(s.url("/?mock=1"))
+        b.wait_route("/")
+        grid_ready(b)
+        tid = tile_ids(1)[0]
+        b.js(GRID + "G().selection.clear(); return true;")
+        click_tile(b, f"$('[data-id=\"{tid}\"]')", ctrl=True)
+        b.wait("!$('[data-testid=bulk-bar]').hidden", what="admin bulk bar")
+        admin = b.js("return $$('[data-testid=bulk-bar] [data-action]').map((x) => x.dataset.action);")
+        check("media.hide" in admin, f"admin bulk bar lacks Hide: {admin}")
+        b.key(ESC)
+        return f"editor: Ctrl+G sent, Ctrl+H nothing; bulk bar {len(shown)} actions without Hide; admin has Hide"
+
+    def stale_hidden_parameter():
+        # A stale `hidden=` in a URL must not break a non-admin's views (the server would
+        # answer 403): the parameter is not sent.
+        out = []
+        for role in ("editor", "viewer"):
+            b.goto(s.url(f"/?mock={role}"))
+            b.wait_route("/")
+            grid_ready(b)
+            b.goto(s.url("/?hidden=true"))
+            b.wait_route("/")
+            grid_ready(b)
+            check(not b.js("return !!$('.error-panel');"), f"{role}: error panel on /?hidden=true")
+            # The app's own calls (logged before the mock answers, 403s included).
+            reads = b.js("return (await import('/mock/mock.js')).callLog().filter((c) => c.method === 'GET' && ['/media', '/media/buckets'].includes(c.path));")
+            check(any(r["path"] == "/media" for r in reads), f"{role}: no /media read: {reads[-3:]}")
+            check(not [r for r in reads if "hidden=" in r["query"]], f"{role}: a /media or /media/buckets read sent hidden: {reads}")
+            # (A page load starts a fresh call log.)
+            n0 = 0
+            b.goto(s.url("/map?hidden=true"))
+            b.wait_route("/map")
+            b.wait("$('[data-testid=map]') && $('.map-filters')", what=f"{role}: map")
+            b.wait(f"(await import('/mock/mock.js')).callLog().slice({n0}).some((c) => c.path === '/map/clusters')", what=f"{role}: map clusters read")
+            check(not b.js("return !!$('.error-panel');"), f"{role}: error panel on /map?hidden=true")
+            chips = b.js("return $$('.map-chip').map((c) => c.textContent);")
+            check(not [c for c in chips if "idden" in c or "крыт" in c], f"{role}: hidden chip on the map: {chips}")
+            clusters = [c for c in calls_since(n0) if c["path"] == "/map/clusters"]
+            check(clusters and not [c for c in clusters if "hidden" in c["query"]], f"{role}: map clusters sent hidden: {clusters}")
+            out.append(f"{role}: {len(reads)} /media reads, {len(clusters)} cluster reads")
+        return "; ".join(out)
+
     def viewer_role_hides_actions():
         b.goto(s.url("/?mock=viewer"))
         b.wait_route("/")
@@ -557,7 +640,7 @@ def mock_suite(s: Suite):
         click_tile(b, f"$('[data-id=\"{tid}\"]')", ctrl=True)
         b.wait("!$('[data-testid=bulk-bar]').hidden", what="bulk bar")
         shown = b.js("return $$('[data-testid=bulk-bar] [data-action]').map((x) => x.dataset.action);")
-        hidden = ["media.remove", "media.duplicate", "media.title", "media.comment", "editor.flipH", "editor.flipV", "editor.revert", "editor.enhance", "editor.paste", "media.rate"]
+        hidden = ["media.remove", "media.duplicate", "media.title", "media.comment", "editor.flipH", "editor.flipV", "editor.revert", "editor.enhance", "editor.paste", "media.rate", "media.hide"]
         check(not [a for a in hidden if a in shown], f"viewer role sees {shown}")
         n0 = log_len()
         for k in (">", "<"):
@@ -924,6 +1007,8 @@ def mock_suite(s: Suite):
     s.step("viewer: > / <, duplicate, remove from library", viewer_new_actions)
     s.step("hosted viewer: no remove / duplicate", hosted_viewer_no_list_actions)
     s.step("viewer role: no editing actions", viewer_role_hides_actions)
+    s.step("editor role: no Ctrl+H, no Hide action (admin has it)", editor_no_hiding)
+    s.step("stale hidden= in the URL (editor, viewer)", stale_hidden_parameter)
     s.step("missing files: offline items, remove from library", missing_files)
     s.step("folders: tree per root, folder / subfolders / root itself", folders_view)
     s.step("viewer: open, navigate, zoom, close, Back", viewer_navigation)

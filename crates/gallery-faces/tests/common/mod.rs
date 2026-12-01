@@ -243,6 +243,7 @@ impl Env {
                     cluster_id: None,
                     faces: vec![],
                 },
+                gallery_types::Visibility::All,
                 NOW,
             )
             .await

@@ -148,6 +148,7 @@ impl MediaFixture {
             ChangeEntity::Media,
             id.0,
             ChangeOp::Insert,
+            gallery_db::changelog::media_scope(conn, id.0)?,
             now,
         )?;
         Ok(id)

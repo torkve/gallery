@@ -177,9 +177,11 @@ async fn check(
         .check_uploads(uploader(&p.principal), r.items, state.now())
         .await
         .map_err(ingest_error)?;
-    // A device without `library` learns only that content is known (DESIGN.md §10).
-    if let Some(device) = crate::disclosure::restricted_device(&p.principal) {
-        items = crate::disclosure::check_results(&state, device, items).await?;
+    // A device without `library` learns only that content is known (DESIGN.md §10), and
+    // nobody but an administrator learns the id of a hidden item.
+    let audience = crate::disclosure::Audience::of(&p.principal);
+    if audience.restricted() {
+        items = crate::disclosure::check_results(&state, audience, items).await?;
     }
     Ok(Json(UploadCheckResponse { items }))
 }
@@ -243,17 +245,16 @@ async fn create(
             Ok(resp)
         }
         Created::Known(mut media_id) => {
-            // Not the id of an item this device did not create (DESIGN.md §10).
-            if let Some(device) = crate::disclosure::restricted_device(&p.principal) {
-                media_id = crate::disclosure::known_id(
-                    &state,
-                    device,
-                    media_id,
-                    local_id.as_deref(),
-                    &sha256,
-                )
-                .await?;
-            }
+            // Not the id of an item this device did not create (DESIGN.md §10), nor of
+            // a hidden item for anybody but an administrator.
+            media_id = crate::disclosure::known_id(
+                &state,
+                crate::disclosure::Audience::of(&p.principal),
+                media_id,
+                local_id.as_deref(),
+                &sha256,
+            )
+            .await?;
             Ok(Json(CreateUploadResponse::Known { media_id }).into_response())
         }
     }

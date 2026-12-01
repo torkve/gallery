@@ -27,6 +27,11 @@ impl From<LibraryError> for ApiError {
                 ApiError::new(ErrorCode::ValidationFailed, format!("{field}: {message}"))
                     .with_details(serde_json::json!({ "field": field }))
             }
+            LibraryError::Forbidden(field) => ApiError::new(
+                ErrorCode::Forbidden,
+                format!("{field}: administrators only"),
+            )
+            .with_details(serde_json::json!({ "field": field })),
             LibraryError::AlreadyExists(m) => ApiError::new(ErrorCode::AlreadyExists, m),
             LibraryError::Conflict(m) => ApiError::new(ErrorCode::Conflict, m),
             LibraryError::EditConflict { current, expected } => ApiError::new(

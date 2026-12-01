@@ -128,50 +128,64 @@ async fn suggestions(
 
 async fn confirm(
     State(state): State<AppState>,
-    _p: RequireRole<Editor>,
+    p: RequireRole<Editor>,
     ApiPath(id): ApiPath<FaceId>,
     ApiJson(r): ApiJson<ConfirmFaceRequest>,
 ) -> ApiResult<Json<FaceInfo>> {
     Ok(Json(
-        state.faces().confirm(id, r.person_id, state.now()).await?,
+        state
+            .faces()
+            .confirm(id, r.person_id, p.visibility(), state.now())
+            .await?,
     ))
 }
 
 async fn reject(
     State(state): State<AppState>,
-    _p: RequireRole<Editor>,
+    p: RequireRole<Editor>,
     ApiPath(id): ApiPath<FaceId>,
 ) -> ApiResult<Json<FaceInfo>> {
-    Ok(Json(state.faces().reject(id, state.now()).await?))
+    Ok(Json(
+        state
+            .faces()
+            .reject(id, p.visibility(), state.now())
+            .await?,
+    ))
 }
 
 async fn assign(
     State(state): State<AppState>,
-    _p: RequireRole<Editor>,
+    p: RequireRole<Editor>,
     ApiPath(id): ApiPath<FaceId>,
     ApiJson(r): ApiJson<AssignFaceRequest>,
 ) -> ApiResult<Json<FaceInfo>> {
     Ok(Json(
-        state.faces().assign(id, r.person_id, state.now()).await?,
+        state
+            .faces()
+            .assign(id, r.person_id, p.visibility(), state.now())
+            .await?,
     ))
 }
 
 async fn delete_face(
     State(state): State<AppState>,
-    _p: RequireRole<Editor>,
+    p: RequireRole<Editor>,
     ApiPath(id): ApiPath<FaceId>,
 ) -> ApiResult<StatusCode> {
-    state.faces().delete_face(id, state.now()).await?;
+    state
+        .faces()
+        .delete_face(id, p.visibility(), state.now())
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn crop(
     State(state): State<AppState>,
-    _p: RequireRole<Viewer>,
+    p: RequireRole<Viewer>,
     ApiPath(id): ApiPath<FaceId>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let path = state.faces().crop(id).await?;
+    let path = state.faces().crop(id, p.visibility()).await?;
     // The cache path names the content (hash, edit revision, rectangle, size).
     let etag = format!(
         "\"{}-{}\"",
@@ -213,13 +227,13 @@ fn crop_open_error(e: std::io::Error) -> ApiError {
 
 async fn create(
     State(state): State<AppState>,
-    _p: RequireRole<Editor>,
+    p: RequireRole<Editor>,
     ApiPath(id): ApiPath<MediaId>,
     ApiJson(r): ApiJson<CreateFaceRequest>,
 ) -> ApiResult<(StatusCode, Json<FaceInfo>)> {
     let f = state
         .faces()
-        .create_manual(id, r.bbox, r.person_id, state.now())
+        .create_manual(id, r.bbox, r.person_id, p.visibility(), state.now())
         .await?;
     Ok((StatusCode::CREATED, Json(f)))
 }

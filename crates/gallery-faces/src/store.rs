@@ -9,7 +9,7 @@ use gallery_types::api::Page;
 use gallery_types::api::common::Cursor;
 use gallery_types::api::faces::{FaceCluster, FaceInfo};
 use gallery_types::api::people::{PeopleQuery, PersonDetail, PersonLink, PersonSummary};
-use gallery_types::{FaceBox, FaceClusterId, FaceId, FaceState, PersonId, Timestamp};
+use gallery_types::{FaceBox, FaceClusterId, FaceId, FaceState, PersonId, Timestamp, Visibility};
 
 use crate::error::{Error, Result};
 
@@ -49,6 +49,23 @@ pub fn face(conn: &Connection, id: FaceId) -> Result<FaceInfo> {
     )
     .optional()?
     .ok_or(Error::NotFound("face"))
+}
+
+/// `NotFound("face")` unless face `id` exists and `vis` may see its media: to a caller
+/// that does not see hidden media, a face of a hidden item is answered exactly like a
+/// face that does not exist. By-id face operations of a caller call this first.
+pub fn require_face_visible(conn: &Connection, id: FaceId, vis: Visibility) -> Result<()> {
+    let hidden: Option<bool> = conn
+        .query_row(
+            "SELECT m.hidden FROM faces f JOIN media m ON m.id = f.media_id WHERE f.id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match hidden {
+        Some(hidden) if vis.sees_hidden() || !hidden => Ok(()),
+        _ => Err(Error::NotFound("face")),
+    }
 }
 
 /// Whether a person exists.

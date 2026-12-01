@@ -33,7 +33,7 @@ use gallery_db::jobs::{
 use gallery_media::derive::Variant;
 use gallery_media::video::Playability;
 use gallery_types::api::MediaSelection;
-use gallery_types::{MediaId, MediaKind, Timestamp};
+use gallery_types::{MediaId, MediaKind, Timestamp, Visibility};
 
 use super::derive::{MediaDerivatives, produce_error};
 use super::{Ingest, IngestError, IngestResult, TRANSCODE_MAX_EDGE};
@@ -378,7 +378,7 @@ impl JobHandler for EnhanceJob {
         let id = p.media_id;
         // `from` is read in the transaction that picked the rendered file, so the
         // write below compares against exactly what was enhanced.
-        let (from, adjustments) = match self.library.enhance_raw(id).await {
+        let (from, adjustments) = match self.library.enhance_raw(id, Visibility::All).await {
             Ok((from, Ok(a))) => (from, a),
             Ok((_, Err(e))) => return derivative_job_error(e),
             Err(
@@ -696,6 +696,7 @@ impl JobHandler for VideoProbeJob {
                         gallery_types::ChangeEntity::Media,
                         id.0,
                         gallery_types::ChangeOp::Update,
+                        gallery_db::changelog::media_scope(tx, id.0)?,
                         now,
                     )?;
                 }
@@ -961,7 +962,7 @@ impl JobHandler for TrashRetentionJob {
             named.extend(ids.iter().copied().take(room));
             let r = self
                 .library
-                .purge(MediaSelection { media: ids }, now)
+                .purge(MediaSelection { media: ids }, Visibility::All, now)
                 .await
                 .map_err(|e| retry(e.to_string()))?;
             purged += u64::from(r.affected);

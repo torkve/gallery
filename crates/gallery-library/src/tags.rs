@@ -14,7 +14,9 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
 use gallery_types::api::tags::{CreateTagRequest, TagInfo, UpdateTagRequest};
 use gallery_types::tags::{PATH_SEPARATOR, name_key, normalize_name, split_path};
-use gallery_types::{ChangeEntity, ChangeOp, MediaId, TagId, Timestamp};
+use gallery_types::{ChangeEntity, ChangeOp, MediaId, TagId, Timestamp, Visibility};
+
+use gallery_db::changelog::ChangeScope;
 
 use crate::error::{Error, Result};
 use crate::rows::{dedup_ids, placeholders};
@@ -160,7 +162,7 @@ fn counts(conn: &Connection) -> Result<(HashMap<TagId, u64>, HashMap<TagId, u64>
     let mut own = HashMap::new();
     let mut stmt = conn.prepare_cached(
         "SELECT mt.tag_id, count(*) FROM media_tags mt JOIN media m ON m.id = mt.media_id \
-         WHERE m.trashed_at IS NULL GROUP BY mt.tag_id",
+         WHERE m.trashed_at IS NULL AND m.hidden = 0 GROUP BY mt.tag_id",
     )?;
     for row in stmt.query_map([], |r| Ok((r.get::<_, TagId>(0)?, r.get::<_, i64>(1)?)))? {
         let (id, n) = row?;
@@ -173,7 +175,7 @@ fn counts(conn: &Connection) -> Result<(HashMap<TagId, u64>, HashMap<TagId, u64>
              UNION ALL SELECT c.anc, t.id FROM closure c JOIN tags t ON t.parent_id = c.des) \
          SELECT c.anc, count(DISTINCT mt.media_id) FROM closure c \
          JOIN media_tags mt ON mt.tag_id = c.des \
-         JOIN media m ON m.id = mt.media_id AND m.trashed_at IS NULL \
+         JOIN media m ON m.id = mt.media_id AND m.trashed_at IS NULL AND m.hidden = 0 \
          GROUP BY c.anc",
     )?;
     for row in stmt.query_map([], |r| Ok((r.get::<_, TagId>(0)?, r.get::<_, i64>(1)?)))? {
@@ -196,8 +198,9 @@ fn info(tree: &TagTree, id: TagId, own: u64, total: u64) -> Option<TagInfo> {
     })
 }
 
-/// Every tag, parents before children, siblings by name; counts cover non-trashed
-/// media (`total_count` = attached to the tag or any descendant, each item once).
+/// Every tag, parents before children, siblings by name; counts cover media neither
+/// trashed nor hidden (`total_count` = attached to the tag or any descendant, each item
+/// once).
 pub fn list(conn: &Connection) -> Result<Vec<TagInfo>> {
     let tree = TagTree::load(conn)?;
     let (own, total) = counts(conn)?;
@@ -224,7 +227,7 @@ pub fn get(conn: &Connection, id: TagId) -> Result<TagInfo> {
     }
     let own: i64 = conn.query_row(
         "SELECT count(*) FROM media_tags mt JOIN media m ON m.id = mt.media_id \
-         WHERE mt.tag_id = ?1 AND m.trashed_at IS NULL",
+         WHERE mt.tag_id = ?1 AND m.trashed_at IS NULL AND m.hidden = 0",
         [id],
         |r| r.get(0),
     )?;
@@ -232,7 +235,7 @@ pub fn get(conn: &Connection, id: TagId) -> Result<TagInfo> {
     let total: i64 = conn.query_row(
         &format!(
             "SELECT count(DISTINCT mt.media_id) FROM media_tags mt JOIN media m ON m.id = \
-             mt.media_id WHERE m.trashed_at IS NULL AND mt.tag_id IN ({})",
+             mt.media_id WHERE m.trashed_at IS NULL AND m.hidden = 0 AND mt.tag_id IN ({})",
             placeholders(sub.len())
         ),
         params_from_iter(sub.iter()),
@@ -263,7 +266,14 @@ fn insert(conn: &Connection, parent: Option<TagId>, name: &str, now: Timestamp) 
         params![parent, name, name_key(name), now],
     )?;
     let id = TagId(conn.last_insert_rowid());
-    gallery_db::changelog::record_change(conn, ChangeEntity::Tag, id.0, ChangeOp::Insert, now)?;
+    gallery_db::changelog::record_change(
+        conn,
+        ChangeEntity::Tag,
+        id.0,
+        ChangeOp::Insert,
+        ChangeScope::Public,
+        now,
+    )?;
     Ok(id)
 }
 
@@ -384,7 +394,14 @@ pub fn update(
             "UPDATE tags SET name = ?2, name_key = ?3, parent_id = ?4 WHERE id = ?1",
             params![id, name, key, parent],
         )?;
-        gallery_db::changelog::record_change(conn, ChangeEntity::Tag, id.0, ChangeOp::Update, now)?;
+        gallery_db::changelog::record_change(
+            conn,
+            ChangeEntity::Tag,
+            id.0,
+            ChangeOp::Update,
+            ChangeScope::Public,
+            now,
+        )?;
     }
     get(conn, id)
 }
@@ -417,11 +434,11 @@ pub fn delete(conn: &Connection, id: TagId, now: Timestamp) -> Result<()> {
         ChangeEntity::Tag,
         sub.iter().map(|t| t.0),
         ChangeOp::Delete,
+        ChangeScope::Public,
         now,
     )?;
-    gallery_db::changelog::record_changes(
+    gallery_db::changelog::record_media_changes(
         conn,
-        ChangeEntity::Media,
         media.iter().map(|m| m.0),
         ChangeOp::Update,
         now,
@@ -439,9 +456,8 @@ fn merge_into(conn: &Connection, src: TagId, dst: TagId, now: Timestamp) -> Resu
         params![src, dst],
     )?;
     conn.execute("DELETE FROM media_tags WHERE tag_id = ?1", [src])?;
-    gallery_db::changelog::record_changes(
+    gallery_db::changelog::record_media_changes(
         conn,
-        ChangeEntity::Media,
         media.iter().map(|m| m.0),
         ChangeOp::Update,
         now,
@@ -468,13 +484,21 @@ fn merge_into(conn: &Connection, src: TagId, dst: TagId, now: Timestamp) -> Resu
                     ChangeEntity::Tag,
                     child.id.0,
                     ChangeOp::Update,
+                    ChangeScope::Public,
                     now,
                 )?;
             }
         }
     }
     conn.execute("DELETE FROM tags WHERE id = ?1", [src])?;
-    gallery_db::changelog::record_change(conn, ChangeEntity::Tag, src.0, ChangeOp::Delete, now)?;
+    gallery_db::changelog::record_change(
+        conn,
+        ChangeEntity::Tag,
+        src.0,
+        ChangeOp::Delete,
+        ChangeScope::Public,
+        now,
+    )?;
     Ok(())
 }
 
@@ -519,16 +543,23 @@ pub fn merge(conn: &Connection, tags: &[TagId], into: TagId, now: Timestamp) -> 
     get(conn, into)
 }
 
-/// Existing ids of `media` (sorted, unique) and the missing ones.
+/// Existing ids of `media` (sorted, unique) and the missing ones. A hidden item is
+/// missing unless `vis` sees hidden items.
 pub(crate) fn split_existing(
     conn: &Connection,
     media: &[MediaId],
+    vis: Visibility,
 ) -> Result<(Vec<MediaId>, Vec<MediaId>)> {
     let ids = dedup_ids(media);
     let mut found = BTreeSet::new();
+    let visible = if vis.sees_hidden() {
+        ""
+    } else {
+        " AND hidden = 0"
+    };
     for chunk in ids.chunks(500) {
         let mut stmt = conn.prepare(&format!(
-            "SELECT id FROM media WHERE id IN ({})",
+            "SELECT id FROM media WHERE id IN ({}){visible}",
             placeholders(chunk.len())
         ))?;
         for id in stmt.query_map(params_from_iter(chunk.iter()), |r| r.get::<_, MediaId>(0))? {
@@ -540,12 +571,14 @@ pub(crate) fn split_existing(
     Ok((present, missing))
 }
 
-/// Attaches or detaches `tags` on `media`. Returns `(changed media, missing media)`.
+/// Attaches or detaches `tags` on `media`. Returns `(changed media, missing media)`;
+/// hidden items count as missing unless `vis` sees them.
 pub fn set_attached(
     conn: &Connection,
     tags: &[TagId],
     media: &[MediaId],
     attach: bool,
+    vis: Visibility,
     now: Timestamp,
 ) -> Result<(Vec<MediaId>, Vec<MediaId>)> {
     let tags = dedup_ids(tags);
@@ -558,7 +591,7 @@ pub fn set_attached(
             return Err(Error::invalid("tags", format!("no tag {t}")));
         }
     }
-    let (present, missing) = split_existing(conn, media)?;
+    let (present, missing) = split_existing(conn, media, vis)?;
     let mut changed = Vec::new();
     {
         let mut ins = conn.prepare_cached(
@@ -580,9 +613,8 @@ pub fn set_attached(
             }
         }
     }
-    gallery_db::changelog::record_changes(
+    gallery_db::changelog::record_media_changes(
         conn,
-        ChangeEntity::Media,
         changed.iter().map(|m| m.0),
         ChangeOp::Update,
         now,
@@ -597,6 +629,7 @@ pub fn attach_one(
     tag: TagId,
     media: &[MediaId],
     attach: bool,
+    vis: Visibility,
     now: Timestamp,
 ) -> Result<(Vec<MediaId>, Vec<MediaId>)> {
     let exists = conn
@@ -606,7 +639,7 @@ pub fn attach_one(
     if !exists {
         return Err(Error::NotFound("tag"));
     }
-    set_attached(conn, &[tag], media, attach, now)
+    set_attached(conn, &[tag], media, attach, vis, now)
 }
 
 /// Explicitly attached tags of a media item with their paths, by path.

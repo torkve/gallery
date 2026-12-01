@@ -79,25 +79,28 @@ async fn merge(
 
 async fn attach(
     State(state): State<AppState>,
-    _p: RequireRole<Editor>,
-    ApiPath(id): ApiPath<TagId>,
-    ApiJson(r): ApiJson<MediaSelection>,
-) -> ApiResult<Json<BulkResult>> {
-    Ok(Json(
-        state.library().attach_tag(id, r, true, state.now()).await?,
-    ))
-}
-
-async fn detach(
-    State(state): State<AppState>,
-    _p: RequireRole<Editor>,
+    p: RequireRole<Editor>,
     ApiPath(id): ApiPath<TagId>,
     ApiJson(r): ApiJson<MediaSelection>,
 ) -> ApiResult<Json<BulkResult>> {
     Ok(Json(
         state
             .library()
-            .attach_tag(id, r, false, state.now())
+            .attach_tag(id, r, true, p.visibility(), state.now())
+            .await?,
+    ))
+}
+
+async fn detach(
+    State(state): State<AppState>,
+    p: RequireRole<Editor>,
+    ApiPath(id): ApiPath<TagId>,
+    ApiJson(r): ApiJson<MediaSelection>,
+) -> ApiResult<Json<BulkResult>> {
+    Ok(Json(
+        state
+            .library()
+            .attach_tag(id, r, false, p.visibility(), state.now())
             .await?,
     ))
 }

@@ -206,9 +206,17 @@ async fn changes_feed_reads_the_change_log() {
                 ChangeEntity::Media,
                 7,
                 ChangeOp::Insert,
+                gallery_db::changelog::ChangeScope::Public,
                 now,
             )?;
-            gallery_db::changelog::record_change(tx, ChangeEntity::Tag, 3, ChangeOp::Update, now)
+            gallery_db::changelog::record_change(
+                tx,
+                ChangeEntity::Tag,
+                3,
+                ChangeOp::Update,
+                gallery_db::changelog::ChangeScope::Public,
+                now,
+            )
         })
         .await
         .unwrap();

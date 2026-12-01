@@ -181,7 +181,11 @@ async fn media_listing_filters_pages_and_buckets() {
     let all = ok(&lib.get("viewer", "/api/v1/media").await);
     assert_eq!(ids(&all), [b.0, a.0]);
     assert!(all["next"].is_null());
-    let with_hidden = ok(&lib.get("viewer", "/api/v1/media?hidden=true").await);
+    // Hidden items exist only for administrators.
+    let r = lib.get("viewer", "/api/v1/media?hidden=true").await;
+    expect_error(&r, StatusCode::FORBIDDEN, ErrorCode::Forbidden);
+    assert_eq!(r.json::<Value>()["error"]["details"]["field"], "hidden");
+    let with_hidden = ok(&lib.get("admin", "/api/v1/media?hidden=true").await);
     assert_eq!(
         ids(&with_hidden),
         [b.0, a.0, c.0],
@@ -250,8 +254,12 @@ async fn media_listing_filters_pages_and_buckets() {
         .await;
 
     // Buckets.
+    let r = lib
+        .get("editor", "/api/v1/media/buckets?by=day&hidden=true")
+        .await;
+    expect_error(&r, StatusCode::FORBIDDEN, ErrorCode::Forbidden);
     let days = ok(&lib
-        .get("viewer", "/api/v1/media/buckets?by=day&hidden=true")
+        .get("admin", "/api/v1/media/buckets?by=day&hidden=true")
         .await);
     assert_eq!(
         days,
@@ -281,7 +289,9 @@ async fn media_listing_filters_pages_and_buckets() {
             {"root": root, "path": "2024/05/18", "count": 1, "total": 1}
         ]})
     );
-    let tree = ok(&lib.get("viewer", "/api/v1/media/folders?hidden=only").await);
+    let r = lib.get("viewer", "/api/v1/media/folders?hidden=only").await;
+    expect_error(&r, StatusCode::FORBIDDEN, ErrorCode::Forbidden);
+    let tree = ok(&lib.get("admin", "/api/v1/media/folders?hidden=only").await);
     assert_eq!(
         tree["folders"],
         json!([{"root": root, "path": "", "count": 1, "total": 1}])

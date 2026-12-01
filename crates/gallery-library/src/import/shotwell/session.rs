@@ -207,6 +207,8 @@ pub(crate) fn find(
     }
 }
 
+/// Records a change; media and faces are restricted to administrators while hidden
+/// (call before a deletion), everything else is public.
 pub(crate) fn record(
     conn: &Connection,
     entity: ChangeEntity,
@@ -214,7 +216,13 @@ pub(crate) fn record(
     op: ChangeOp,
     now: Timestamp,
 ) -> Result<(), ImportError> {
-    gallery_db::changelog::record_change(conn, entity, id, op, now)?;
+    use gallery_db::changelog::{ChangeScope, face_scope, media_scope};
+    let scope = match entity {
+        ChangeEntity::Media => media_scope(conn, id)?,
+        ChangeEntity::Face => face_scope(conn, id)?,
+        _ => ChangeScope::Public,
+    };
+    gallery_db::changelog::record_change(conn, entity, id, op, scope, now)?;
     Ok(())
 }
 
@@ -269,6 +277,7 @@ struct Snapshot {
     counts: super::ImportCounts,
     lens: [usize; 8],
     jobs_enqueued: usize,
+    rejected: (usize, usize),
     roots: HashMap<String, RootId>,
     rolls: HashMap<i64, ImportRollId>,
     events: HashMap<shotwell_import::EventId, Option<EventId>>,
@@ -302,6 +311,7 @@ impl Session<'_> {
             counts: self.report.counts.clone(),
             lens,
             jobs_enqueued: self.report.jobs_enqueued,
+            rejected: (self.report.rejected_hidden, self.report.rejected_unhidden),
             roots: self.roots.clone(),
             rolls: self.rolls.clone(),
             events: self.events.clone(),
@@ -320,6 +330,7 @@ impl Session<'_> {
         }
         self.report.counts = snap.counts;
         self.report.jobs_enqueued = snap.jobs_enqueued;
+        (self.report.rejected_hidden, self.report.rejected_unhidden) = snap.rejected;
         self.roots = snap.roots;
         self.rolls = snap.rolls;
         self.events = snap.events;

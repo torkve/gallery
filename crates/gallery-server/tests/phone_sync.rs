@@ -1143,7 +1143,7 @@ async fn a_revoked_device_writes_nothing() {
     .unwrap();
     let err = state
         .sync()
-        .apply(device, req, app.now())
+        .apply(device, req, gallery_types::Visibility::All, app.now())
         .await
         .unwrap_err();
     let api = gallery_server::error::ApiError::from(err);
@@ -1268,4 +1268,156 @@ fn walkdir(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
             }
         })
         .collect()
+}
+
+/// `PATCH` of a whole upload and `finish` with its token; returns the finish answer.
+async fn transfer_and_finish(app: &TestApp, (id, token): &(i64, String), data: &[u8]) -> Value {
+    let r = app
+        .send(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/v1/uploads/{id}"))
+                .header("upload-token", token)
+                .header("upload-offset", "0")
+                .header("content-type", "application/offset+octet-stream")
+                .body(Body::from(data.to_vec()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(r.status, 204, "{}", body(&r));
+    let r = app
+        .send(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/uploads/{id}/finish"))
+                .header("upload-token", token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", body(&r));
+    r.json()
+}
+
+/// Hidden items exist only for administrators (docs/SECURITY.md "Hidden media"). An
+/// editor's phone may still upload its hidden assets (they arrive hidden) and hide its
+/// own items, but not unhide them; no answer to the editor's browser carries the id of
+/// hidden content.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hidden_items_for_an_editors_phone_and_browser() {
+    let app = app_with(|c| c.sync.upload_hidden = true);
+    let (mut admin, _secret) = setup_password_admin(&app, "anna", PASSWORD).await;
+    let (mut ed, _ed_secret, _ed_id) = invite_editor(&app, &mut admin, "erik").await;
+    let mut phone = pair(&app, &mut ed, None).await;
+
+    // `client_meta.hidden` at upload applies: the item arrives hidden, and its creator
+    // is told its id.
+    let p1 = photo(81);
+    let (state, m1) = phone
+        .upload(
+            &app,
+            &p1,
+            "IMG_81.JPG",
+            json!({"local_id": "E81", "hidden": true}),
+        )
+        .await;
+    assert_eq!(state, "imported");
+    assert!(m1 > 0);
+    assert_eq!(detail(&mut admin, m1).await["hidden"], true);
+    let probe = json!({"items": [{"sha256": sha(&p1), "size": p1.len()}]});
+    let r = phone
+        .call(&app, "POST", "/api/v1/uploads/check", Some(&probe))
+        .await;
+    assert_eq!(r.json::<Value>()["items"][0]["media_id"], m1);
+
+    // `hidden: false` from a non-admin's phone does not unhide its own item.
+    let v = phone
+        .sync(
+            &app,
+            json!({"assets": [{"local_id": "E81", "hidden": false}]}),
+        )
+        .await;
+    assert_eq!(outcomes(&v), ["unchanged"], "{v}");
+    assert_eq!(detail(&mut admin, m1).await["hidden"], true);
+
+    // `hidden: true` hides its own item.
+    let p2 = photo(82);
+    let (_, m2) = phone
+        .upload(&app, &p2, "IMG_82.JPG", json!({"local_id": "E82"}))
+        .await;
+    assert_eq!(detail(&mut admin, m2).await["hidden"], false);
+    let v = phone
+        .sync(
+            &app,
+            json!({"assets": [{"local_id": "E82", "hidden": true}]}),
+        )
+        .await;
+    assert_eq!(outcomes(&v), ["applied"], "{v}");
+    assert_eq!(detail(&mut admin, m2).await["hidden"], true);
+    // To the editor's browser the hidden items do not exist.
+    let r = ed.get(&format!("/api/v1/media/{m2}")).await;
+    assert_eq!(r.status, 404, "{}", body(&r));
+
+    // An administrator's phone may unhide its own item.
+    let mut admin_phone = pair(&app, &mut admin, None).await;
+    let p4 = photo(84);
+    let (_, m4) = admin_phone
+        .upload(
+            &app,
+            &p4,
+            "IMG_84.JPG",
+            json!({"local_id": "A84", "hidden": true}),
+        )
+        .await;
+    assert_eq!(detail(&mut admin, m4).await["hidden"], true);
+    let v = admin_phone
+        .sync(
+            &app,
+            json!({"assets": [{"local_id": "A84", "hidden": false}]}),
+        )
+        .await;
+    assert_eq!(outcomes(&v), ["applied"], "{v}");
+    assert_eq!(detail(&mut admin, m4).await["hidden"], false);
+
+    // The editor's browser: check, known and finish never carry a hidden item's id.
+    let r = ed.post("/api/v1/uploads/check", &probe).await;
+    assert_eq!(r.status, 200, "{}", body(&r));
+    let item = r.json::<Value>()["items"][0].clone();
+    assert_eq!(item["status"], "known", "{item}");
+    assert!(item.get("media_id").is_none(), "{item}");
+    let r = admin.post("/api/v1/uploads/check", &probe).await;
+    assert_eq!(r.json::<Value>()["items"][0]["media_id"], m1);
+    let req =
+        json!({"sha256": sha(&p1), "size": p1.len(), "file_name": "x.jpg", "client_meta": {}});
+    let r = ed.post("/api/v1/uploads", &req).await;
+    assert_eq!(r.status, 200, "{}", body(&r));
+    let v: Value = r.json();
+    assert_eq!(v["state"], "known", "{v}");
+    let handle = v["media_id"].as_i64().unwrap();
+    assert!(handle < 0, "{v}");
+    let r = ed.post("/api/v1/uploads", &req).await;
+    assert_eq!(
+        r.json::<Value>()["media_id"],
+        handle,
+        "the handle is stable"
+    );
+    let r = admin.post("/api/v1/uploads", &req).await;
+    assert_eq!(r.json::<Value>()["media_id"], m1);
+    // A browser upload that turns out to duplicate content the phone made hidden
+    // meanwhile.
+    let p3 = photo(83);
+    let started = browser_upload(&mut ed, &p3).await;
+    let (state, m3) = phone
+        .upload(
+            &app,
+            &p3,
+            "IMG_83.JPG",
+            json!({"local_id": "E83", "hidden": true}),
+        )
+        .await;
+    assert_eq!(state, "imported");
+    let v = transfer_and_finish(&app, &started, &p3).await;
+    assert_eq!(v["state"], "duplicate", "{v}");
+    let id = v["media_id"].as_i64().unwrap();
+    assert!(id < 0 && id != m3, "{v}");
 }

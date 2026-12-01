@@ -763,14 +763,36 @@ def mock_suite(s: Suite):
         b.js("const f = $('form[data-form=setup-password]'); fill(f.password, 'correct horse battery'); fill(f.confirm, 'correct horse battery'); fill(f.totp_code, '123456'); f.requestSubmit(); return true;")
         b.wait_route("/settings/security")
 
+    def no_hidden_items(role):
+        # Hidden items exist only for administrators: no "Hidden items" link, no /hidden
+        # route, no hide/unhide bulk actions.
+        b.wait("$('.library-flagged')", what=f"timeline tools ({role})")
+        check(not b.js("return !!$('.library-hidden-link');"), f"{role} sees the Hidden items link")
+        actions = b.js("return (await import('/js/media/extensions.js')).listBulkActions().filter((a) => ['media.hide', 'media.unhide'].includes(a.id)).map((a) => a.role ?? null);")
+        check(actions == ["admin", "admin"], f"hide/unhide bulk actions are not admin-only: {actions}")
+        b.goto(s.url("/hidden"))
+        return b.wait_route("/forbidden")
+
     def viewer_role():
         b.goto(s.url("/?mock=viewer"))
         b.wait_route("/")
         nav = b.js("return $$('nav#nav a[data-nav]').map((a) => a.dataset.nav);")
         check("admin" not in nav and "upload" not in nav and "missing" not in nav and "folders" in nav, f"viewer nav {nav}")
+        hidden = no_hidden_items("viewer")
         b.goto(s.url("/admin/users"))
         h1 = b.wait_route("/forbidden")
-        return f"{len(nav)} nav entries; /admin → {h1!r}"
+        return f"{len(nav)} nav entries; /admin → {h1!r}; /hidden → {hidden!r}"
+
+    def editor_role():
+        b.goto(s.url("/?mock=editor"))
+        b.wait_route("/")
+        nav = b.js("return $$('nav#nav a[data-nav]').map((a) => a.dataset.nav);")
+        check("upload" in nav and "admin" not in nav, f"not an editor's sidebar: {nav}")
+        hidden = no_hidden_items("editor")
+        b.goto(s.url("/?mock=1"))
+        b.wait_route("/")
+        b.wait("$('.library-hidden-link')", what="the admin's Hidden items link")
+        return f"/hidden → {hidden!r}; the admin keeps the link"
 
     def leave_mock():
         b.goto(s.url("/?mock=0"))
@@ -802,6 +824,7 @@ def mock_suite(s: Suite):
     s.step("first-run setup with passkey", setup_passkey)
     s.step("first-run setup with password + TOTP", setup_password)
     s.step("viewer role gating", viewer_role)
+    s.step("editor role: no hidden items", editor_role)
     s.step("leave mock mode", leave_mock)
 
 

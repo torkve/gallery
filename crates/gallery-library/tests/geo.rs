@@ -52,7 +52,7 @@ fn set_location(conn: &Connection, id: MediaId, loc: Option<GeoPoint>) {
         location: Some(loc),
         ..UpdateMediaRequest::default()
     };
-    media::update(conn, id, &r, &tz(), NOW).unwrap();
+    media::update(conn, id, &r, &tz(), gallery_types::Visibility::All, NOW).unwrap();
 }
 
 fn place_of(conn: &Connection, id: MediaId) -> Option<(String, String)> {
@@ -84,6 +84,7 @@ fn listed(conn: &Connection, q: MediaListQuery) -> Vec<i64> {
                 cursor,
                 ..q.clone()
             },
+            gallery_types::Visibility::All,
         )
         .unwrap();
         out.extend(ids(&page.items));
@@ -118,7 +119,15 @@ fn manual_location_assigns_place_hierarchy() {
     let op = BulkOp::SetLocation {
         location: Some(MOSCOW),
     };
-    let out = media::bulk(&conn, &[b, c], &op, &tz(), NOW).unwrap();
+    let out = media::bulk(
+        &conn,
+        &[b, c],
+        &op,
+        &tz(),
+        gallery_types::Visibility::All,
+        NOW,
+    )
+    .unwrap();
     assert_eq!(out.changed.len(), 2);
     assert_eq!(place_of(&conn, b).unwrap().0, "Moscow");
     assert_eq!(place_of(&conn, c).unwrap().0, "Moscow");
@@ -783,18 +792,18 @@ fn cq(bbox: Option<&str>, zoom: u8) -> MapClustersQuery {
 fn clusters_validate_zoom_and_respect_filters() {
     let (conn, root) = conn();
     assert!(matches!(
-        cluster::clusters(&conn, &cq(None, 23)),
+        cluster::clusters(&conn, &cq(None, 23), gallery_types::Visibility::All),
         Err(gallery_library::Error::Invalid { field: "zoom", .. })
     ));
     let pts = insert_located(&conn, root, 200, 7);
-    let all = cluster::clusters(&conn, &cq(None, 3)).unwrap();
+    let all = cluster::clusters(&conn, &cq(None, 3), gallery_types::Visibility::All).unwrap();
     assert_eq!(all.iter().map(|c| c.count).sum::<u64>(), 200);
     let good = pts.iter().filter(|p| p.3 >= 4).count() as u64;
     let q = MapClustersQuery {
         rating_min: Some(Rating::new(4).unwrap()),
         ..cq(None, 3)
     };
-    let filtered = cluster::clusters(&conn, &q).unwrap();
+    let filtered = cluster::clusters(&conn, &q, gallery_types::Visibility::All).unwrap();
     assert_eq!(filtered.iter().map(|c| c.count).sum::<u64>(), good);
     // Antimeridian-crossing view: exactly the items on either side of it.
     let b: BBox = "170,-30,-170,30".parse().unwrap();
@@ -807,12 +816,21 @@ fn clusters_validate_zoom_and_respect_filters() {
                 && (p.2 >= snapped.min_lon || p.2 <= snapped.max_lon)
         })
         .count() as u64;
-    let clusters = cluster::clusters(&conn, &cq(Some("170,-30,-170,30"), 4)).unwrap();
+    let clusters = cluster::clusters(
+        &conn,
+        &cq(Some("170,-30,-170,30"), 4),
+        gallery_types::Visibility::All,
+    )
+    .unwrap();
     assert_eq!(clusters.iter().map(|c| c.count).sum::<u64>(), inside);
     assert!(clusters.iter().all(|c| c.lon >= 157.5 || c.lon <= -157.5));
     // Trashed items are not on the map.
     conn.execute("UPDATE media SET trashed_at = 1", []).unwrap();
-    assert!(cluster::clusters(&conn, &cq(None, 3)).unwrap().is_empty());
+    assert!(
+        cluster::clusters(&conn, &cq(None, 3), gallery_types::Visibility::All)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 proptest! {
@@ -829,7 +847,7 @@ proptest! {
         conn.execute("UPDATE media SET hidden = 1 WHERE id = ?1", [pts[0].0]).unwrap();
         let rating = Rating::new(0).unwrap();
         let q = MapClustersQuery { rating_min: Some(rating), ..cq(None, zoom) };
-        let clusters = cluster::clusters(&conn, &q).unwrap();
+        let clusters = cluster::clusters(&conn, &q, gallery_types::Visibility::All).unwrap();
         let expected: Vec<i64> = pts.iter().skip(1).filter(|p| p.3 >= 0).map(|p| p.0 .0).collect();
         prop_assert_eq!(clusters.iter().map(|c| c.count).sum::<u64>(), expected.len() as u64);
         let mut seen = Vec::new();
@@ -891,7 +909,9 @@ fn clusters_on_100k_rows_use_the_rtree_and_are_fast() {
     gallery_library::sqlfn::register(&conn).unwrap();
 
     let city = cq(Some("30.2,59.85,30.45,60.0"), 12);
-    let plan = cluster::explain_clusters(&conn, &city).unwrap().join("\n");
+    let plan = cluster::explain_clusters(&conn, &city, gallery_types::Visibility::All)
+        .unwrap()
+        .join("\n");
     assert!(plan.contains("VIRTUAL TABLE INDEX"), "{plan}");
     assert!(
         plan.contains("SEARCH m USING INTEGER PRIMARY KEY"),
@@ -899,18 +919,18 @@ fn clusters_on_100k_rows_use_the_rtree_and_are_fast() {
     );
 
     let t = Instant::now();
-    let world = cluster::clusters(&conn, &cq(None, 2)).unwrap();
+    let world = cluster::clusters(&conn, &cq(None, 2), gallery_types::Visibility::All).unwrap();
     let world_ms = t.elapsed();
     assert_eq!(world.iter().map(|c| c.count).sum::<u64>(), 100_000);
     let t = Instant::now();
-    let local = cluster::clusters(&conn, &city).unwrap();
+    let local = cluster::clusters(&conn, &city, gallery_types::Visibility::All).unwrap();
     let local_ms = t.elapsed();
     assert!(!local.is_empty() && local.len() <= cluster::MAX_CLUSTERS);
     // Generous bounds (debug build, shared machine).
     assert!(world_ms < Duration::from_secs(3), "world {world_ms:?}");
     assert!(local_ms < Duration::from_secs(2), "city {local_ms:?}");
     // The densest zoom without a bbox is capped by coarsening.
-    let dense = cluster::clusters(&conn, &cq(None, 22)).unwrap();
+    let dense = cluster::clusters(&conn, &cq(None, 22), gallery_types::Visibility::All).unwrap();
     assert!(dense.len() <= cluster::MAX_CLUSTERS);
     assert_eq!(dense.iter().map(|c| c.count).sum::<u64>(), 100_000);
 }
@@ -980,7 +1000,14 @@ fn a_new_snapshot_refreshes_existing_places() {
     let first = places::refresh_places(&conn, &v1, NOW).unwrap();
     assert!(first.ran);
     assert_eq!(first.updated, 0);
-    let city = places::ensure_place(&conn, &v1, geo::dataset::Entry::City(0), NOW).unwrap();
+    let city = places::ensure_place(
+        &conn,
+        &v1,
+        geo::dataset::Entry::City(0),
+        gallery_db::changelog::ChangeScope::Public,
+        NOW,
+    )
+    .unwrap();
     // Same version again: nothing to compare.
     assert!(!places::refresh_places(&conn, &v1, NOW).unwrap().ran);
 
@@ -1023,7 +1050,14 @@ fn a_new_snapshot_refreshes_existing_places() {
 fn auto_name_names_unnamed_auto_events_once() {
     let (conn, root) = conn();
     let data = snapshot(20240101, "Oldtown", "10.5", "");
-    let place = places::ensure_place(&conn, &data, geo::dataset::Entry::City(0), NOW).unwrap();
+    let place = places::ensure_place(
+        &conn,
+        &data,
+        geo::dataset::Entry::City(0),
+        gallery_db::changelog::ChangeScope::Public,
+        NOW,
+    )
+    .unwrap();
     let ev = |auto: bool, name: Option<&str>| -> i64 {
         conn.execute(
             "INSERT INTO events (name, auto, day_key, created_at, updated_at) \
@@ -1086,7 +1120,14 @@ fn a_new_snapshot_relinks_the_hierarchy() {
     let (conn, _root) = conn();
     let v1 = snapshot(20240101, "Oldtown", "10.5", "");
     places::refresh_places(&conn, &v1, NOW).unwrap();
-    let city = places::ensure_place(&conn, &v1, geo::dataset::Entry::City(0), NOW).unwrap();
+    let city = places::ensure_place(
+        &conn,
+        &v1,
+        geo::dataset::Entry::City(0),
+        gallery_db::changelog::ChangeScope::Public,
+        NOW,
+    )
+    .unwrap();
     // v2 moves the city into a new division.
     let text = "#gallery-geodata 1\n#dataset 20250101\n\
          K\tXX\t100\t10.0\t20.0\tExampleland\t\n\

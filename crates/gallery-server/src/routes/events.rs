@@ -46,13 +46,13 @@ async fn list(
 
 async fn create(
     State(state): State<AppState>,
-    _p: RequireRole<Editor>,
+    p: RequireRole<Editor>,
     ApiJson(r): ApiJson<CreateEventRequest>,
 ) -> ApiResult<(StatusCode, Json<EventInfo>)> {
     let now = state.now();
     let e = state
         .library()
-        .create_event(r.name, r.comment, r.media, now)
+        .create_event(r.name, r.comment, r.media, p.visibility(), now)
         .await?;
     Ok((StatusCode::CREATED, Json(e)))
 }
@@ -98,21 +98,21 @@ async fn merge(
 
 async fn split(
     State(state): State<AppState>,
-    _p: RequireRole<Editor>,
+    p: RequireRole<Editor>,
     ApiPath(id): ApiPath<EventId>,
     ApiJson(r): ApiJson<SplitEventRequest>,
 ) -> ApiResult<(StatusCode, Json<EventInfo>)> {
     let now = state.now();
     let e = state
         .library()
-        .split_event(id, r.media, r.name, now)
+        .split_event(id, r.media, r.name, p.visibility(), now)
         .await?;
     Ok((StatusCode::CREATED, Json(e)))
 }
 
 async fn set_primary(
     State(state): State<AppState>,
-    _p: RequireRole<Editor>,
+    p: RequireRole<Editor>,
     ApiPath(id): ApiPath<EventId>,
     ApiJson(r): ApiJson<SetPrimaryRequest>,
 ) -> ApiResult<Json<EventInfo>> {
@@ -120,7 +120,7 @@ async fn set_primary(
     Ok(Json(
         state
             .library()
-            .set_event_primary(id, r.media_id, now)
+            .set_event_primary(id, r.media_id, p.visibility(), now)
             .await?,
     ))
 }

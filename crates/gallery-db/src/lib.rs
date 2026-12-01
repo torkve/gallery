@@ -45,6 +45,11 @@ pub const CORE_MIGRATIONS: MigrationSet = MigrationSet {
             name: "jobs_due_index",
             sql: include_str!("../migrations/core/0002_jobs_due_index.sql"),
         },
+        Migration {
+            version: 3,
+            name: "change_scope",
+            sql: include_str!("../migrations/core/0003_change_scope.sql"),
+        },
     ],
 };
 

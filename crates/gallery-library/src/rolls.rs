@@ -15,7 +15,7 @@ struct RollPosition {
     id: i64,
 }
 
-/// Import rolls, newest first, with their media counts.
+/// Import rolls, newest first, with their media counts (hidden media never count).
 pub fn list(conn: &Connection, limit: u32, cursor: Option<&Cursor>) -> Result<Page<ImportRoll>> {
     let after = cursor
         .map(|c| c.decode::<RollPosition>().map_err(|_| Error::InvalidCursor))
@@ -23,7 +23,7 @@ pub fn list(conn: &Connection, limit: u32, cursor: Option<&Cursor>) -> Result<Pa
     let (k, id) = after.map_or((i64::MAX, i64::MAX), |p| (p.k, p.id));
     let mut stmt = conn.prepare(
         "SELECT r.id, r.started_at, r.source, r.user_id, r.device_id, \
-                (SELECT count(*) FROM media m WHERE m.import_roll_id = r.id) \
+                (SELECT count(*) FROM media m WHERE m.import_roll_id = r.id AND m.hidden = 0) \
          FROM import_rolls r WHERE (r.started_at, r.id) < (?1, ?2) \
          ORDER BY r.started_at DESC, r.id DESC LIMIT ?3",
     )?;

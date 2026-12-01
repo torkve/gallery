@@ -264,7 +264,7 @@ pub fn relinked(
             .optional()?
             .flatten();
         if current == Some(p) {
-            crate::events::move_media(conn, &[old], None, now)?;
+            crate::events::move_media(conn, &[old], None, gallery_types::Visibility::All, now)?;
             crate::events::assign_auto_event(conn, old, events, now)?;
             old_changed = true;
         }
@@ -356,6 +356,7 @@ pub fn relinked(
                 ChangeEntity::Media,
                 m.0,
                 ChangeOp::Update,
+                gallery_db::changelog::media_scope(conn, m.0)?,
                 now,
             )?;
         }
@@ -435,6 +436,8 @@ pub fn record_link_facts(
     kind: LinkKind,
     now: Timestamp,
 ) -> Result<()> {
+    // Hiding by `client_meta` shows in the change feed as that transition.
+    let was_hidden = gallery_db::changelog::media_hidden(conn, media.0)?;
     // An upload without albums leaves the link's memberships alone (a further
     // resource may carry less metadata than the original); removal from every album
     // arrives as a `/sync/assets` delta.
@@ -527,13 +530,7 @@ pub fn record_link_facts(
     }
     store_state(conn, device, local_id, &st, now)?;
     if changed {
-        gallery_db::changelog::record_change(
-            conn,
-            ChangeEntity::Media,
-            media.0,
-            ChangeOp::Update,
-            now,
-        )?;
+        gallery_db::changelog::record_media_update(conn, media.0, was_hidden, now)?;
     }
     Ok(())
 }

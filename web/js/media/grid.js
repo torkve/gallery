@@ -956,7 +956,7 @@ export function createMediaGrid(ctx, opts = {}) {
       return true;
     }, 'media.shortcuts.date');
   }
-  if (context === 'library') {
+  if (context === 'library' && hasRole('admin')) {
     reg('mod+h', runOn((ids) => actions.setHidden(api, ids, true)), 'media.shortcuts.hide');
   }
 

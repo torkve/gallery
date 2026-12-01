@@ -119,6 +119,11 @@ reader's own validation findings under `reader`):
 - **server-side changes kept**, **Shotwell ids reused**, **notes** — only relevant for
   re-runs (below) and for rows that already existed in the gallery ("adopted").
 
+A line `rejected in Shotwell: N hidden, M unhidden` counts the photos and videos this
+run hid because Shotwell shows them as rejected (rating −1), and those it made visible
+again because they are no longer rejected there (JSON: `rejected_hidden`,
+`rejected_unhidden`). Hidden items are shown to administrators only.
+
 **Check before the real run:** the trash. Items in Shotwell's trash are imported into
 the gallery trash with the import time as their trash time, and the gallery empties its
 trash after `library.trash_retention_days` (30 by default): their files are then
@@ -180,11 +185,19 @@ The server may keep running during a re-run. Rules:
   still the one the previous run imported. If you changed it in the gallery too, the
   gallery value stays and the report lists it under "server-side changes kept"; later
   runs keep it as well. Fields: path, capture time, GPS (schema 24), import roll, event,
-  title, comment, rating, flag, trash state, edits, RAW developer and current version;
+  title, comment, rating, flag, hidden, trash state, edits, RAW developer and current version;
   event name, comment and cover; tag name and parent; person name; face box and person;
   saved-search query. Tag attachments are merged one by one: an attachment
   removed in Shotwell is removed in the gallery unless you removed it there already; one
   you removed in the gallery is not re-added.
+- **Hidden follows "rejected" in Shotwell** — an item rejected in Shotwell becomes
+  hidden, and one un-rejected there becomes visible again, under the same rule: only
+  while its hidden state in the gallery is still the one the previous run left, and only
+  when the rating it ends up with agrees (rejected ⇔ hidden). If you re-rated or
+  unhid it in the gallery, the gallery state stays and the report lists `hidden` under
+  "server-side changes kept". Rejecting or un-rejecting an item in the gallery itself
+  never hides or unhides it. A library imported by a version before this rule converges
+  on its first re-run: its rejected items become hidden unless re-rated in the gallery.
 - **File properties** (size, MD5, format, dimensions, orientation in the file, mtime,
   offline state) are written on the first import only; afterwards the server measures
   them itself. Shotwell keeps no display rotation for videos, so each newly imported
@@ -210,7 +223,7 @@ Shotwell, the gallery is the only copy of your curation: keep its daily backups.
 | file format (JPEG, RAW, PNG, TIFF, BMP, GIF; videos by extension) | format |
 | capture time, file mtime, import time | `taken_utc` / `taken_local` (offset unknown), `file_mtime`, `imported_at` |
 | import batches | import rolls |
-| rating (−1…5; the legacy "hidden" flag becomes rejected, "favourite" 5 stars, as Shotwell shows them) | rating |
+| rating (−1…5; the legacy "hidden" flag becomes rejected, "favourite" 5 stars, as Shotwell shows them) | rating; rejected (−1) items are also imported hidden (visible to administrators only) |
 | flagged, trash, offline | flagged, trash, offline |
 | title, comment | title, comment |
 | rotation / mirroring | orientation edit |
@@ -226,8 +239,9 @@ Shotwell, the gallery is the only copy of your curation: keep its daily backups.
 Not carried over:
 
 - Shotwell's thumbnail cache (regenerated).
-- The legacy "hidden" photo flag as hidden: Shotwell 0.30 itself turns it into a
-  rejected rating, and so does the import. Photos are not hidden in the gallery.
+- The legacy "hidden" photo flag as a flag of its own: Shotwell 0.30 itself turns it
+  into a rejected rating, and so does the import — which then hides the item like
+  every other rejected one.
 - Publishing accounts, plugin settings, the import history beyond the import rolls, and
   other Shotwell preferences.
 - Face embeddings and "guess" values of Shotwell 0.32 (faces are re-embedded by the

@@ -35,7 +35,11 @@ async fn assets(
             "sync deltas are sent by paired devices only",
         ));
     };
-    Ok(Json(app.sync().apply(device, r, app.now()).await?))
+    Ok(Json(
+        app.sync()
+            .apply(device, r, p.visibility(), app.now())
+            .await?,
+    ))
 }
 
 async fn state(

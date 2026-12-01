@@ -16,16 +16,19 @@
 // when a page reports `next`. Evicted pages keep their cursor and are re-fetched.
 
 import { isAbort } from '../core/api.js';
+import { hasRole } from '../core/session.js';
 
 export const CHUNK = 1000;
 export const PAGE = 500;
 
 const FILTER_KEYS = ['event', 'tag', 'person', 'rating_min', 'flagged', 'kind', 'from', 'to', 'local_from', 'local_to', 'bbox', 'place', 'q', 'search', 'trash', 'hidden', 'roll', 'undated', 'offline', 'folder_root', 'folder', 'subfolders', 'query'];
 
-/** The `/media` filters of a query object (no sort/cursor/limit). */
+/** The `/media` filters of a query object (no sort/cursor/limit). `hidden` is
+ * dropped for non-administrators: the server refuses it to them. */
 export function filtersOf(query) {
   const out = {};
   for (const k of FILTER_KEYS) {
+    if (k === 'hidden' && !hasRole('admin')) continue;
     const v = query?.[k];
     if (v !== undefined && v !== null && v !== '') out[k] = v;
   }

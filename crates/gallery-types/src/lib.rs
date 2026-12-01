@@ -30,7 +30,7 @@ pub mod search;
 pub mod tags;
 pub mod time;
 
-pub use auth::{DevicePrincipal, DeviceScope, Platform, Principal, Role};
+pub use auth::{DevicePrincipal, DeviceScope, Platform, Principal, Role, Visibility};
 pub use changes::{ChangeEntity, ChangeOp, ChangeSeq};
 pub use client_meta::{ClientMeta, ResourceRole};
 pub use edits::{Adjustments, CropBox, Dimensions, Edits, EditsError, RedEye, ToneExpansion};

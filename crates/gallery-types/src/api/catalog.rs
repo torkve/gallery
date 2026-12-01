@@ -373,7 +373,8 @@ pub fn routes() -> Vec<RouteSpec> {
         // --- media ---
         r(Get, "/media", VIEWER, "List media (filters, sort, keyset pagination)")
             .query::<media::MediaListQuery>()
-            .resp::<common::Page<media::MediaSummary>>(),
+            .resp::<common::Page<media::MediaSummary>>()
+            .notes("Hidden items exist only for administrators: `hidden=true|only` is `403 forbidden` for anybody else (here and on `/media/buckets`, `/media/folders`, `/map/clusters`), and every route addressing a hidden item by id answers them exactly as for an id that does not exist."),
         r(Get, "/media/buckets", VIEWER, "Counts per month/day for the timeline scrubber")
             .query::<media::BucketsQuery>()
             .resp::<media::BucketsResponse>(),
@@ -384,13 +385,17 @@ pub fn routes() -> Vec<RouteSpec> {
         r(Get, "/media/tags", VIEWER, "Explicitly attached tags of many media at once")
             .query::<media::MediaTagsQuery>()
             .resp::<media::MediaTagsResponse>(),
-        r(Get, "/media/{id}", VIEWER, "Media detail").resp::<media::MediaDetail>(),
-        r(Patch, "/media/{id}", EDITOR, "Update title, comment, rating, flag, hidden, time, location, developer, current file")
+        r(Get, "/media/{id}", VIEWER, "Media detail")
+            .resp::<media::MediaDetail>()
+            .notes("A hidden item is `404 not_found` for anybody but an administrator."),
+        r(Patch, "/media/{id}", EDITOR, "Update title, comment, rating, flag, hidden (admin only), time, location, developer, current file")
             .req::<media::UpdateMediaRequest>()
-            .resp::<media::MediaDetail>(),
+            .resp::<media::MediaDetail>()
+            .notes("`hidden` is for administrators only: `403 forbidden` (`details.field = \"hidden\"`) for anybody else."),
         r(Post, "/media/bulk", EDITOR, "Apply one operation to many media")
             .req::<media::BulkRequest>()
-            .resp::<common::BulkResult>(),
+            .resp::<common::BulkResult>()
+            .notes("`set_hidden` is for administrators only: `403 forbidden` (`details.field = \"op\"`) for anybody else. For them hidden items are `skipped`, like ids that do not exist (as in every selection)."),
         r(Put, "/media/{id}/edits", EDITOR, "Replace the edit state")
             .req::<media::PutEditsRequest>()
             .resp::<media::EditsResponse>(),
@@ -593,7 +598,9 @@ pub fn routes() -> Vec<RouteSpec> {
         r(Get, "/places", VIEWER, "Places with media")
             .query::<places::PlacesQuery>()
             .resp::<common::Page<places::PlaceInfo>>(),
-        r(Get, "/places/{id}", VIEWER, "Get a place").resp::<places::PlaceInfo>(),
+        r(Get, "/places/{id}", VIEWER, "Get a place")
+            .resp::<places::PlaceInfo>()
+            .notes("`404 not_found` for a place no visible media are at (as `GET /places` leaves it out)."),
         r(Get, "/places/search", VIEWER, "Search localities of the embedded geocoder by name (also places without media)")
             .query::<places::PlaceSearchQuery>()
             .resp::<places::PlaceSearchResponse>(),
@@ -627,7 +634,8 @@ pub fn routes() -> Vec<RouteSpec> {
             .notes("A browser session (editor) gets `device_id: null`, `cursor: null` and the rules."),
         r(Get, "/changes", VIEWER, "Change-log feed for incremental refresh")
             .query::<changes::ChangesQuery>()
-            .resp::<changes::ChangesResponse>(),
+            .resp::<changes::ChangesResponse>()
+            .notes("For anybody but an administrator, changes that concern only hidden media (of a hidden item, a face on one, and event, person or place changes caused only by hidden media) are left out, an item (and its faces) becoming hidden reads as `delete` and becoming visible again as `insert` (with an `update` of its event, exactly as for a deleted or a new item); `cursor` still advances past what is left out."),
         r(Get, "/changes/head", VIEWER, "Newest change-log position (where a fresh client starts polling)")
             .resp::<changes::ChangesHead>(),
     ]

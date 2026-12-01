@@ -196,12 +196,19 @@ async fn media_list_filters_undated_hidden_local_days_and_query() {
     let r = ok(&lib.get("viewer", "/api/v1/media?undated=false").await);
     assert_eq!(ids(&r), vec![a.0, b.0, c.0]);
 
-    let r = ok(&lib.get("viewer", "/api/v1/media?hidden=only").await);
+    let r = ok(&lib.get("admin", "/api/v1/media?hidden=only").await);
     assert_eq!(ids(&r), vec![hidden.0]);
-    let r = ok(&lib.get("viewer", "/api/v1/media?hidden=true").await);
+    let r = ok(&lib.get("admin", "/api/v1/media?hidden=true").await);
     assert_eq!(ids(&r).len(), 5);
     let r = ok(&lib.get("viewer", "/api/v1/media?hidden=false").await);
     assert_eq!(ids(&r).len(), 4);
+    // Only administrators see hidden items.
+    for (who, filter) in [("viewer", "only"), ("editor", "true")] {
+        let r = lib
+            .get(who, &format!("/api/v1/media?hidden={filter}"))
+            .await;
+        expect_error(&r, StatusCode::FORBIDDEN, ErrorCode::Forbidden);
+    }
     let r = lib.get("viewer", "/api/v1/media?hidden=maybe").await;
     expect_error(&r, StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
 
@@ -1418,7 +1425,11 @@ async fn exports_render_lazily_within_a_small_cache_budget() {
     };
     // 5 uncompressed TIFFs of 600×400 (720 KB each) against a 1 MiB budget.
     let entries = library
-        .export_entries(ids.clone(), options(ExportFormat::Tiff))
+        .export_entries(
+            ids.clone(),
+            options(ExportFormat::Tiff),
+            gallery_types::Visibility::All,
+        )
         .await
         .unwrap();
     assert_eq!(cached(), 0, "nothing is rendered before streaming");
@@ -1441,7 +1452,11 @@ async fn exports_render_lazily_within_a_small_cache_budget() {
         .call("editor", "PUT", &edits_path(edited), Some(turn.clone()))
         .await);
     let entries = library
-        .export_entries(vec![edited, plain], options(ExportFormat::Png))
+        .export_entries(
+            vec![edited, plain],
+            options(ExportFormat::Png),
+            gallery_types::Visibility::All,
+        )
         .await
         .unwrap();
     ok(&lib
@@ -1469,7 +1484,11 @@ async fn exports_render_lazily_within_a_small_cache_budget() {
     // its entry: the render uses the files resolved when the export was prepared.
     let gone = jpeg_item(&lib, "2024/removed.jpg", 63).await;
     let entries = library
-        .export_entries(vec![gone], options(ExportFormat::Png))
+        .export_entries(
+            vec![gone],
+            options(ExportFormat::Png),
+            gallery_types::Visibility::All,
+        )
         .await
         .unwrap();
     ok(&lib
@@ -1501,7 +1520,11 @@ async fn exports_render_lazily_within_a_small_cache_budget() {
         })
         .await;
     let entries = library
-        .export_entries(vec![ids[0], bad, ids[1]], options(ExportFormat::Png))
+        .export_entries(
+            vec![ids[0], bad, ids[1]],
+            options(ExportFormat::Png),
+            gallery_types::Visibility::All,
+        )
         .await
         .unwrap();
     let mut s = Box::pin(library.export_stream(entries));

@@ -3,6 +3,7 @@
 //
 //   /?mock=1            logged in as the example admin
 //   /?mock=viewer       logged in as a viewer (role-gated UI)
+//   /?mock=editor       logged in as an editor
 //   /?mock=anon         logged out (login page; any password works, TOTP "000000" fails)
 //   /?mock=setup        first run (setup page)
 //   &mock_reauth=1      recent-re-auth routes answer reauth_required until a login step succeeds
@@ -39,6 +40,14 @@ const REAUTH_ROUTES = [
 ];
 
 const cache = new Map();
+
+// Every API call the app made, before any answer (tests: also requests the mock refuses).
+const calls = [];
+
+/** The calls since the page loaded: `{ method, path, query, body }`. */
+export function callLog() {
+  return calls;
+}
 
 function loadState(scenario, query) {
   let st = null;
@@ -79,6 +88,48 @@ function json(status, body, headers = {}) {
 
 function error(status, code, message, details) {
   return json(status, { error: { code, message, ...(details ? { details } : {}) } });
+}
+
+// Export tickets issued in this page: ticket → media ids (checked when redeemed).
+const tickets = new Map();
+
+/**
+ * How a request of a non-administrator treats hidden media, as the server does — they
+ * do not exist: `{ respond }` (404 by id, 422 where every named item must exist),
+ * `{ skip: { visible, hidden } }` (a selection: hidden ids go to `skipped`),
+ * `{ search }` (a query with the hidden ids left out), or `null` (nothing hidden named).
+ */
+function hiddenGate(method, path, query, body) {
+  const hidden = (id) => mockLibrary.isHidden(id);
+  const byId = /^\/media\/(\d+)(?:\/|$)/.exec(path);
+  if (byId && hidden(byId[1])) return { respond: error(404, 'not_found', 'media not found') };
+  if (method === 'GET' && path === '/media/tags' && query.has('ids')) {
+    const ids = query.get('ids').split(',').filter(Boolean);
+    if (!ids.some(hidden)) return null;
+    const q = new URLSearchParams(query);
+    // An item not listed (absent or hidden) is left out of the answer.
+    const rest = ids.filter((id) => !hidden(id));
+    if (!rest.length) return { respond: json(200, { items: [] }) };
+    q.set('ids', rest.join(','));
+    return { search: q.toString() };
+  }
+  if (method !== 'POST') return null;
+  if (/^\/events\/\d+\/primary$/.test(path) && hidden(body?.media_id)) {
+    return { respond: error(422, 'validation_failed', `media_id: media ${body.media_id} is not in the event`, { field: 'media_id' }) };
+  }
+  if (!Array.isArray(body?.media)) return null;
+  const named = body.media.filter(hidden);
+  if (!named.length || path === '/export/tickets') return null;
+  if (path === '/events' || path === '/export') {
+    return { respond: error(422, 'validation_failed', `media: no media ${named[0]}`, { field: 'media' }) };
+  }
+  if (/^\/events\/\d+\/split$/.test(path)) {
+    return { respond: error(422, 'validation_failed', `media: media ${named[0]} is not in the event`, { field: 'media' }) };
+  }
+  if (/^\/media\/(bulk|trash|restore|remove|purge)$|^\/tags\/\d+\/(attach|detach)$/.test(path)) {
+    return { skip: { visible: body.media.filter((id) => !hidden(id)), hidden: named.map(Number) } };
+  }
+  return null;
 }
 
 function randomB64url(n = 32) {
@@ -168,6 +219,9 @@ export function install(scenario, query) {
   setUrlRewriter((url) => {
     const r8d = mock8d.rewrite(url);
     if (r8d) return r8d;
+    // A ticket naming a hidden item is refused to a non-administrator when redeemed.
+    const t = /\/export\/tickets\/([0-9a-f]+)/.exec(url);
+    if (t && st.role !== 'admin' && (tickets.get(t[1]) ?? []).some((id) => mockLibrary.isHidden(id))) return '/mock/export-refused';
     if (/\/(thumb|preview|original|stream|crop|download)(\/|\?|$)|\/map\/tiles\/|\/export\/tickets\/|\/media\/\d+\/files\/\d+/.test(url)) return '/mock/placeholder.svg';
     return url;
   });
@@ -180,7 +234,7 @@ export function install(scenario, query) {
     return json(200, { status: 'logged_in', user: exampleUser(st) });
   };
 
-  setTransport(async (url, init = {}) => {
+  setTransport(async function transport(url, init = {}) {
     const u = new URL(url, location.origin);
     const method = (init.method ?? 'GET').toUpperCase();
     const path = u.pathname.startsWith(PREFIX) ? u.pathname.slice(PREFIX.length) : u.pathname;
@@ -193,6 +247,8 @@ export function install(scenario, query) {
       }
     }
     const key = `${method} ${path}`;
+    calls.push({ method, path, query: u.search, body });
+    if (calls.length > 2000) calls.splice(0, calls.length - 2000);
     await new Promise((r) => setTimeout(r, 40));
     if (init.signal?.aborted) throw new DOMException('aborted', 'AbortError');
 
@@ -281,6 +337,46 @@ export function install(scenario, query) {
       if (body?.username) r.user.user = { ...r.user.user, username: body.username, display_name: body.display_name, role: body.role };
       r.expires = new Date(Date.now() + 7 * 86400_000).toISOString();
       return json(201, r);
+    }
+
+    // Hidden media exist only for administrators: the `hidden` filter, PATCH {hidden} and
+    // the bulk `set_hidden` are 403 for anybody else, as on the server.
+    if (st.role !== 'admin') {
+      const filtered = method === 'GET' && ['/media', '/media/buckets', '/media/folders', '/map/clusters'].includes(path);
+      if (filtered && ['true', 'only'].includes(u.searchParams.get('hidden'))) {
+        return error(403, 'forbidden', 'hidden: administrators only', { field: 'hidden' });
+      }
+      if (method === 'PATCH' && /^\/media\/\d+$/.test(path) && body && 'hidden' in body) {
+        return error(403, 'forbidden', 'hidden: administrators only', { field: 'hidden' });
+      }
+      if (method === 'POST' && path === '/media/bulk' && body?.op === 'set_hidden') {
+        return error(403, 'forbidden', 'op: administrators only', { field: 'op' });
+      }
+      // A hidden item does not exist (one place for every route that names media).
+      const gate = hiddenGate(method, path, u.searchParams, body);
+      if (gate?.respond) return gate.respond;
+      if (gate?.skip) {
+        // A selection: hidden ids are skipped like ids that do not exist.
+        let out = { affected: 0 };
+        if (gate.skip.visible.length) {
+          const r = await transport(url, { ...init, body: JSON.stringify({ ...body, media: gate.skip.visible }) });
+          if (!r.ok) return r;
+          out = await r.json();
+        }
+        const skipped = [...(out.skipped ?? []), ...gate.skip.hidden].sort((a, b) => a - b);
+        return json(200, { ...out, skipped });
+      }
+      if (gate?.search) return transport(`${u.pathname}?${gate.search}`, init);
+    }
+    // Export tickets are resolved when redeemed, with the redeemer's role (the server
+    // stores the request and answers 201 for hidden and absent ids alike).
+    if (method === 'POST' && path === '/export/tickets') {
+      const r = await mock8c.handle({ method, path, query: u.searchParams, body, init, json, error });
+      if (r?.status === 201) {
+        const t = await r.clone().json();
+        tickets.set(t.ticket, (body?.media ?? []).map(Number));
+      }
+      if (r) return r;
     }
 
     // ----- 8b: generated library — /media, buckets, bulk, rolls, changes (library.js) -----

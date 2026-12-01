@@ -98,7 +98,8 @@ macro_rules! media_filter_query {
             #[serde(default, skip_serializing_if = "Option::is_none")]
             pub trash: Option<bool>,
             /// `true` includes hidden items, `only` lists only hidden items; default
-            /// (`false`) excludes them.
+            /// (`false`) excludes them. `true` and `only` are for administrators: anybody
+            /// else gets `403 forbidden` (`details.field = "hidden"`).
             #[serde(default, skip_serializing_if = "Option::is_none")]
             pub hidden: Option<$crate::api::media::HiddenFilter>,
             /// Only media of this import roll.
@@ -172,13 +173,14 @@ impl Example for MediaListQuery {
 }
 
 string_enum! {
-    /// Visibility of hidden items in `/media` listings (`hidden=`).
+    /// Visibility of hidden items in `/media` listings (`hidden=`). Hidden items exist
+    /// only for administrators: `true` and `only` are `403 forbidden` for anybody else.
     pub enum HiddenFilter {
         /// Exclude hidden items (default).
         Exclude => "false",
-        /// Include hidden items.
+        /// Include hidden items (administrators only).
         Include => "true",
-        /// Only hidden items.
+        /// Only hidden items (administrators only).
         Only => "only",
     }
 }
@@ -605,7 +607,8 @@ pub struct UpdateMediaRequest {
     /// Flag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flagged: Option<bool>,
-    /// Hidden.
+    /// Hidden. Administrators only: the request is `403 forbidden`
+    /// (`details.field = "hidden"`) for anybody else, whatever else it changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden: Option<bool>,
     /// Capture time; `null` makes it unknown.
@@ -681,7 +684,8 @@ pub enum BulkOp {
         /// Flag.
         flagged: bool,
     },
-    /// Set hidden.
+    /// Set hidden. Administrators only: `403 forbidden` (`details.field = "op"`) for
+    /// anybody else, before anything is read.
     SetHidden {
         /// Hidden.
         hidden: bool,
