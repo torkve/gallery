@@ -530,7 +530,7 @@ pub fn record_link_facts(
     }
     store_state(conn, device, local_id, &st, now)?;
     if changed {
-        gallery_db::changelog::record_media_update(conn, media.0, was_hidden, now)?;
+        crate::media::record_hidden_updates(conn, &[(media.0, was_hidden)], now)?;
     }
     Ok(())
 }

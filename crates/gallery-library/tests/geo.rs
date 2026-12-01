@@ -256,12 +256,14 @@ fn manual_location_assigns_place_hierarchy() {
     assert_eq!(place_id(&conn, c), None);
     let ru = places::get(&conn, ru.id).unwrap();
     assert_eq!(ru.media_count, 1);
-    // Places were recorded in the change log once each.
+    // Places were recorded in the change log once each when created (for
+    // administrators) and announced once each when they became listed.
     let place_changes = changes(&conn)
         .into_iter()
         .filter(|(e, _, _)| e == "place")
         .count();
-    assert_eq!(place_changes, 5);
+    assert_eq!(place_changes, 10);
+    assert_eq!(announced(&conn, 0).len(), 5);
 }
 
 #[test]
@@ -1000,14 +1002,7 @@ fn a_new_snapshot_refreshes_existing_places() {
     let first = places::refresh_places(&conn, &v1, NOW).unwrap();
     assert!(first.ran);
     assert_eq!(first.updated, 0);
-    let city = places::ensure_place(
-        &conn,
-        &v1,
-        geo::dataset::Entry::City(0),
-        gallery_db::changelog::ChangeScope::Public,
-        NOW,
-    )
-    .unwrap();
+    let city = places::ensure_place(&conn, &v1, geo::dataset::Entry::City(0), NOW).unwrap();
     // Same version again: nothing to compare.
     assert!(!places::refresh_places(&conn, &v1, NOW).unwrap().ran);
 
@@ -1050,14 +1045,7 @@ fn a_new_snapshot_refreshes_existing_places() {
 fn auto_name_names_unnamed_auto_events_once() {
     let (conn, root) = conn();
     let data = snapshot(20240101, "Oldtown", "10.5", "");
-    let place = places::ensure_place(
-        &conn,
-        &data,
-        geo::dataset::Entry::City(0),
-        gallery_db::changelog::ChangeScope::Public,
-        NOW,
-    )
-    .unwrap();
+    let place = places::ensure_place(&conn, &data, geo::dataset::Entry::City(0), NOW).unwrap();
     let ev = |auto: bool, name: Option<&str>| -> i64 {
         conn.execute(
             "INSERT INTO events (name, auto, day_key, created_at, updated_at) \
@@ -1120,14 +1108,7 @@ fn a_new_snapshot_relinks_the_hierarchy() {
     let (conn, _root) = conn();
     let v1 = snapshot(20240101, "Oldtown", "10.5", "");
     places::refresh_places(&conn, &v1, NOW).unwrap();
-    let city = places::ensure_place(
-        &conn,
-        &v1,
-        geo::dataset::Entry::City(0),
-        gallery_db::changelog::ChangeScope::Public,
-        NOW,
-    )
-    .unwrap();
+    let city = places::ensure_place(&conn, &v1, geo::dataset::Entry::City(0), NOW).unwrap();
     // v2 moves the city into a new division.
     let text = "#gallery-geodata 1\n#dataset 20250101\n\
          K\tXX\t100\t10.0\t20.0\tExampleland\t\n\
@@ -1145,4 +1126,171 @@ fn a_new_snapshot_relinks_the_hierarchy() {
         )
         .unwrap();
     assert_eq!((admin1.as_deref(), parent_geoname), (Some("South"), 201));
+}
+
+/// Public `insert` entries of places in the change log after `seq`.
+fn announced(conn: &Connection, seq: i64) -> Vec<i64> {
+    conn.prepare(
+        "SELECT entity_id FROM change_log WHERE entity = 'place' AND op = 'insert' AND vis = 0 \
+         AND seq > ?1 ORDER BY seq",
+    )
+    .unwrap()
+    .query_map([seq], |r| r.get(0))
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap()
+}
+
+fn head(conn: &Connection) -> i64 {
+    conn.query_row("SELECT coalesce(max(seq), 0) FROM change_log", [], |r| {
+        r.get(0)
+    })
+    .unwrap()
+}
+
+fn place_by_geoname(conn: &Connection, geoname: i64) -> i64 {
+    conn.query_row(
+        "SELECT id FROM places WHERE geoname_id = ?1",
+        [geoname],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// A new snapshot gives two existing cities a division that did not exist before. One
+/// city has only a hidden item, the other a visible one: whichever is refreshed first,
+/// the new division's insert is public (it shows in `/places` above the visible city).
+#[test]
+fn a_new_ancestor_shared_with_a_hidden_only_place_is_public() {
+    for hidden_first in [true, false] {
+        let (conn, root) = conn();
+        let city = |id: u32, name: &str, admin1: &str| {
+            format!("P\t{id}\t10.5\t20.0\tXX\t{admin1}\t{name}\t\t\n")
+        };
+        let v1 = geo::dataset::Dataset::parse(&format!(
+            "#gallery-geodata 1\n#dataset 20240101\nK\tXX\t100\t10.0\t20.0\tExampleland\t\n{}{}",
+            city(300, "Alpha", ""),
+            city(301, "Beta", "")
+        ))
+        .unwrap();
+        let v2 = geo::dataset::Dataset::parse(&format!(
+            "#gallery-geodata 1\n#dataset 20250101\nK\tXX\t100\t10.0\t20.0\tExampleland\t\n\
+             A\tXX\t01\t200\t10.0\t20.0\tNorth\t\n{}{}",
+            city(300, "Alpha", "01"),
+            city(301, "Beta", "01")
+        ))
+        .unwrap();
+        places::refresh_places(&conn, &v1, NOW).unwrap();
+        // The first city created gets the lower place id (refreshed first by id).
+        let a = places::ensure_place(&conn, &v1, geo::dataset::Entry::City(0), NOW).unwrap();
+        let b = places::ensure_place(&conn, &v1, geo::dataset::Entry::City(1), NOW).unwrap();
+        let (hidden_place, visible_place) = if hidden_first { (a, b) } else { (b, a) };
+        let h = photo(&conn, root, "h.jpg", None);
+        let v = photo(&conn, root, "v.jpg", None);
+        conn.execute(
+            "UPDATE media SET hidden = 1, place_id = ?2 WHERE id = ?1",
+            params![h, hidden_place],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE media SET place_id = ?2 WHERE id = ?1",
+            params![v, visible_place],
+        )
+        .unwrap();
+        let seq = head(&conn);
+        places::refresh_places(&conn, &v2, NOW).unwrap();
+        assert_eq!(
+            announced(&conn, seq),
+            vec![place_by_geoname(&conn, 200)],
+            "hidden first: {hidden_first}"
+        );
+    }
+}
+
+/// A division created earlier for a hidden item only becomes listed when a new snapshot
+/// puts a city with a visible item into it: it is announced then.
+#[test]
+fn a_division_adopted_by_a_visible_city_is_announced() {
+    let (conn, root) = conn();
+    let v1 = geo::dataset::Dataset::parse(
+        "#gallery-geodata 1\n#dataset 20240101\nK\tXX\t100\t10.0\t20.0\tExampleland\t\n\
+         A\tXX\t01\t200\t10.0\t20.0\tNorth\t\n\
+         P\t300\t10.5\t20.0\tXX\t01\tAlpha\t\t\nP\t301\t10.5\t20.0\tXX\t\tBeta\t\t\n",
+    )
+    .unwrap();
+    let v2 = geo::dataset::Dataset::parse(
+        "#gallery-geodata 1\n#dataset 20250101\nK\tXX\t100\t10.0\t20.0\tExampleland\t\n\
+         A\tXX\t01\t200\t10.0\t20.0\tNorth\t\n\
+         P\t300\t10.5\t20.0\tXX\t01\tAlpha\t\t\nP\t301\t10.5\t20.0\tXX\t01\tBeta\t\t\n",
+    )
+    .unwrap();
+    places::refresh_places(&conn, &v1, NOW).unwrap();
+    let alpha = places::ensure_place(&conn, &v1, geo::dataset::Entry::City(0), NOW).unwrap();
+    let beta = places::ensure_place(&conn, &v1, geo::dataset::Entry::City(1), NOW).unwrap();
+    let h = photo(&conn, root, "h.jpg", None);
+    let v = photo(&conn, root, "v.jpg", None);
+    conn.execute(
+        "UPDATE media SET hidden = 1, place_id = ?2 WHERE id = ?1",
+        params![h, alpha],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE media SET place_id = ?2 WHERE id = ?1",
+        params![v, beta],
+    )
+    .unwrap();
+    let north = place_by_geoname(&conn, 200);
+    let seq = head(&conn);
+    places::refresh_places(&conn, &v2, NOW).unwrap();
+    assert_eq!(announced(&conn, seq), vec![north]);
+}
+
+/// A place created for a hidden item is announced when a visible item is located there,
+/// and when the only item there is unhidden.
+#[test]
+fn a_place_is_announced_when_it_gets_its_first_visible_item() {
+    let (conn, root) = conn();
+    let h = photo(&conn, root, "h.jpg", None);
+    conn.execute("UPDATE media SET hidden = 1 WHERE id = ?1", [h])
+        .unwrap();
+    let seq = head(&conn);
+    set_location(&conn, h, Some(PARIS));
+    let paris = place_id(&conn, h).unwrap();
+    assert!(announced(&conn, seq).is_empty(), "only a hidden item there");
+    // (b) A visible item located there announces the place and its ancestors.
+    let v = photo(&conn, root, "v.jpg", None);
+    let seq = head(&conn);
+    set_location(&conn, v, Some(PARIS));
+    let chain = announced(&conn, seq);
+    assert_eq!(chain.first(), Some(&paris.0), "{chain:?}");
+    assert!(chain.len() >= 2, "the country too: {chain:?}");
+    // A second visible item there announces nothing.
+    let w = photo(&conn, root, "w.jpg", None);
+    let seq = head(&conn);
+    set_location(&conn, w, Some(PARIS));
+    assert!(announced(&conn, seq).is_empty());
+
+    // (c) Unhiding the only item at a place announces it.
+    let (conn, root) = conn_fresh();
+    let h = photo(&conn, root, "h.jpg", None);
+    conn.execute("UPDATE media SET hidden = 1 WHERE id = ?1", [h])
+        .unwrap();
+    set_location(&conn, h, Some(PARIS));
+    let paris = place_id(&conn, h).unwrap();
+    let seq = head(&conn);
+    let r = UpdateMediaRequest {
+        hidden: Some(false),
+        ..UpdateMediaRequest::default()
+    };
+    media::update(&conn, h, &r, &tz(), gallery_types::Visibility::All, NOW).unwrap();
+    assert_eq!(announced(&conn, seq).first(), Some(&paris.0));
+    // Trashing and restoring it announces it again (it answered 404 meanwhile).
+    media::trash(&conn, &[h], gallery_types::Visibility::All, NOW).unwrap();
+    let seq = head(&conn);
+    media::restore(&conn, &[h], gallery_types::Visibility::All, NOW).unwrap();
+    assert_eq!(announced(&conn, seq).first(), Some(&paris.0));
+}
+
+fn conn_fresh() -> (Connection, gallery_types::RootId) {
+    conn()
 }

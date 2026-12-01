@@ -219,9 +219,12 @@ export function install(scenario, query) {
   setUrlRewriter((url) => {
     const r8d = mock8d.rewrite(url);
     if (r8d) return r8d;
-    // A ticket naming a hidden item is refused to a non-administrator when redeemed.
+    // A ticket is resolved when redeemed, as on the server: an id that does not exist
+    // — or is hidden, for a non-administrator — refuses it (`no media {id}`).
     const t = /\/export\/tickets\/([0-9a-f]+)/.exec(url);
-    if (t && st.role !== 'admin' && (tickets.get(t[1]) ?? []).some((id) => mockLibrary.isHidden(id))) return '/mock/export-refused';
+    const exists = (id) => mockLibrary.knows(id) || mock8d.knowsMedia(id);
+    const missing = (id) => !exists(id) || (st.role !== 'admin' && mockLibrary.isHidden(id));
+    if (t && (tickets.get(t[1]) ?? []).some(missing)) return '/mock/export-refused';
     if (/\/(thumb|preview|original|stream|crop|download)(\/|\?|$)|\/map\/tiles\/|\/export\/tickets\/|\/media\/\d+\/files\/\d+/.test(url)) return '/mock/placeholder.svg';
     return url;
   });

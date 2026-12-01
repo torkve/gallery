@@ -871,6 +871,10 @@ fn apply_fields(
                     "UPDATE media SET trashed_at = ?2 WHERE id = ?1",
                     params![id, r.trashed.then_some(s.now)],
                 )?;
+                if !r.trashed {
+                    // Out of the trash: its place may become listed again.
+                    crate::geo::places::announce_listed(tx, &[id], s.now)?;
+                }
             }
             "edits" => {
                 tx.execute(
@@ -1048,7 +1052,7 @@ fn place(
     };
     if !inserted {
         if changed {
-            gallery_db::changelog::record_media_update(tx, media_id.0, was_hidden, s.now)?;
+            crate::media::record_hidden_updates(tx, &[(media_id.0, was_hidden)], s.now)?;
             stats(s, item.kind).updated += 1;
         } else {
             stats(s, item.kind).unchanged += 1;

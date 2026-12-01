@@ -485,6 +485,23 @@ pub fn live_movie(conn: &Connection, id: MediaId) -> Result<Option<(MediaFileId,
     }
 }
 
+/// Records updates of media items `(id, was_hidden)` that may have been hidden or
+/// unhidden ([`gallery_db::changelog::record_media_updates`]); an item that became
+/// visible again may make its place listed ([`crate::geo::places::announce_listed`]).
+pub(crate) fn record_hidden_updates(
+    conn: &Connection,
+    items: &[(i64, bool)],
+    now: Timestamp,
+) -> Result<()> {
+    gallery_db::changelog::record_media_updates(conn, items, now)?;
+    let unhidden: Vec<MediaId> = items
+        .iter()
+        .filter(|(_, was_hidden)| *was_hidden)
+        .map(|(id, _)| MediaId(*id))
+        .collect();
+    crate::geo::places::announce_listed(conn, &unhidden, now)
+}
+
 /// Records updates of `ids` (each restricted to administrators while hidden).
 fn record(conn: &Connection, ids: &[MediaId], now: Timestamp) -> Result<()> {
     gallery_db::changelog::record_media_changes(
@@ -682,7 +699,7 @@ pub fn update(
         changed |= set_current_file(conn, id, file)?;
     }
     if changed {
-        gallery_db::changelog::record_media_update(conn, id.0, was_hidden, now)?;
+        record_hidden_updates(conn, &[(id.0, was_hidden)], now)?;
     }
     Ok(())
 }
@@ -1059,9 +1076,8 @@ pub fn bulk(
     match op {
         // Each changed item went from `!hidden` to `hidden`.
         BulkOp::SetHidden { hidden } => {
-            for id in &changed {
-                gallery_db::changelog::record_media_update(conn, id.0, !hidden, now)?;
-            }
+            let items: Vec<(i64, bool)> = changed.iter().map(|id| (id.0, !hidden)).collect();
+            record_hidden_updates(conn, &items, now)?;
         }
         _ => record(conn, &changed, now)?,
     }
@@ -1127,6 +1143,10 @@ fn set_trashed(
         }
     }
     record(conn, &changed, now)?;
+    if at.is_none() {
+        // Restored items may make their places listed again.
+        crate::geo::places::announce_listed(conn, &changed, now)?;
+    }
     // Event counts and covers change with membership of visible items.
     let mut evs: std::collections::BTreeMap<EventId, Vec<i64>> = Default::default();
     let mut ev_stmt = conn.prepare_cached("SELECT event_id FROM media WHERE id = ?1")?;
@@ -1453,5 +1473,7 @@ pub fn insert_duplicate(
             now,
         )?;
     }
+    // A visible copy of a trashed item may make its place listed again.
+    crate::geo::places::announce_listed(conn, &[id], now)?;
     Ok(id)
 }

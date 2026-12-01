@@ -793,6 +793,23 @@ def mock_suite(s: Suite):
                 print(f"  (cleanup after the ru/phone step failed: {e})", flush=True)
         return ", ".join(out)
 
+    def export_tickets_of_fixtures():
+        # An export ticket of 8d fixture items (editor, people, map) redeems; one that
+        # also names an id no mock serves is refused, as the server's `no media`.
+        b.goto(s.url("/?mock=editor"))
+        b.wait_route("/")
+        redeemed = b.js("""
+          const { api, apiUrl } = await import('/js/core/api.js');
+          const out = {};
+          for (const [k, ids] of [['fixtures', [1201, 2001, 3000, 4000]], ['with absent', [2001, 99999999]]]) {
+            const t = await api.post('/export/tickets', { media: ids, options: { variant: 'original' } });
+            out[k] = apiUrl(t.url.slice('/api/v1'.length));
+          }
+          return out;""")
+        check(redeemed["fixtures"] == "/mock/placeholder.svg" and redeemed["with absent"] == "/mock/export-refused",
+              f"ticket redemption: {redeemed}")
+        return f"{redeemed}"
+
     def viewer_role():
         b.goto(s.url("/?mock=viewer"))
         b.wait_route("/")
@@ -827,6 +844,7 @@ def mock_suite(s: Suite):
     s.step("location dialog: place search, pin, clear (viewer slot)", location_dialog)
     s.step("bulk bar: set location of a selection", bulk_location)
     s.step("ru strings + phone layout of the 8d views", russian_and_phone)
+    s.step("export tickets of 8d fixture items redeem", export_tickets_of_fixtures)
     s.step("viewer role", viewer_role)
 
 

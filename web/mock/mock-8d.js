@@ -121,6 +121,15 @@ function save() {
 }
 
 /** Forgets the 8d mock state (called when a mock scenario is (re)started). */
+/** Whether `id` is a media fixture of this package (the API example 1201, the editor's
+ * 2001–2009, the people photos 3000+, the map's located 4000+, edited items). */
+export function knowsMedia(id) {
+  const n = Number(id);
+  const st = load();
+  return n === 1201 || (n >= 2001 && n <= 2009) || POINTS.some((p) => p.id === n)
+    || Object.values(st.faces).some((f) => f.media_id === n) || n in st.media;
+}
+
 export function reset() {
   state = initialState();
   save();

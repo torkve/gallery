@@ -136,50 +136,63 @@ pub fn caused_by_media(conn: &Connection, media: &[i64]) -> Result<ChangeScope> 
 }
 
 /// Records an `update` of media item `id` whose `hidden` was `was_hidden` before the
-/// change, with the scope of the transition ([`ChangeScope::hidden_transition`]). When
-/// `hidden` changed, its faces get the same entry (for callers who do not see hidden
-/// media: a `delete`, or an `insert` when unhidden, of each face), and so does its event
-/// — publicly, as its counts and cover changed for everybody — so that hiding reads like
-/// a deletion and unhiding like a new item.
+/// change: [`record_media_updates`] for one item.
 pub fn record_media_update(
     conn: &Connection,
     id: i64,
     was_hidden: bool,
     now: Timestamp,
 ) -> Result<()> {
-    let is_hidden = media_hidden(conn, id)?;
-    let scope = ChangeScope::hidden_transition(was_hidden, is_hidden);
-    record_change(conn, ChangeEntity::Media, id, ChangeOp::Update, scope, now)?;
-    if was_hidden != is_hidden {
-        let faces: Vec<i64> = conn
-            .prepare_cached("SELECT id FROM faces WHERE media_id = ?1 ORDER BY id")?
-            .query_map([id], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        record_changes(
-            conn,
-            ChangeEntity::Face,
-            faces,
-            ChangeOp::Update,
-            scope,
-            now,
-        )?;
-        let event: Option<i64> = conn
-            .prepare_cached("SELECT event_id FROM media WHERE id = ?1")?
-            .query_row([id], |r| r.get(0))
-            .optional()?
-            .flatten();
-        if let Some(e) = event {
-            record_change(
+    record_media_updates(conn, &[(id, was_hidden)], now)
+}
+
+/// Records an `update` of each media item `(id, was_hidden)` (`hidden` before the
+/// change), with the scope of its transition ([`ChangeScope::hidden_transition`]).
+///
+/// An item that became hidden reads, for callers who do not see hidden media, exactly
+/// as `media::delete_rows` writes the deletion of a visible item: per item its faces'
+/// entries, then its own; then one public `update` per distinct event of those items,
+/// in event-id order (their counts and covers changed for everybody). One that
+/// became visible again gets the same entries, read as `insert`s.
+pub fn record_media_updates(
+    conn: &Connection,
+    items: &[(i64, bool)],
+    now: Timestamp,
+) -> Result<()> {
+    let mut events = std::collections::BTreeSet::new();
+    for &(id, was_hidden) in items {
+        let is_hidden = media_hidden(conn, id)?;
+        let scope = ChangeScope::hidden_transition(was_hidden, is_hidden);
+        if was_hidden != is_hidden {
+            let faces: Vec<i64> = conn
+                .prepare_cached("SELECT id FROM faces WHERE media_id = ?1 ORDER BY id")?
+                .query_map([id], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            record_changes(
                 conn,
-                ChangeEntity::Event,
-                e,
+                ChangeEntity::Face,
+                faces,
                 ChangeOp::Update,
-                ChangeScope::Public,
+                scope,
                 now,
             )?;
+            let event: Option<i64> = conn
+                .prepare_cached("SELECT event_id FROM media WHERE id = ?1")?
+                .query_row([id], |r| r.get(0))
+                .optional()?
+                .flatten();
+            events.extend(event);
         }
+        record_change(conn, ChangeEntity::Media, id, ChangeOp::Update, scope, now)?;
     }
-    Ok(())
+    record_changes(
+        conn,
+        ChangeEntity::Event,
+        events,
+        ChangeOp::Update,
+        ChangeScope::Public,
+        now,
+    )
 }
 
 /// Whether media item `id` is hidden now (`false` when it does not exist).

@@ -404,7 +404,7 @@ pub fn apply(
     }
     if dirty {
         // Hiding by the phone shows in the change feed as that transition.
-        gallery_db::changelog::record_media_update(conn, media.0, was_hidden, now)?;
+        crate::media::record_hidden_updates(conn, &[(media.0, was_hidden)], now)?;
     }
     if not_owner {
         return Ok(AssetResult {

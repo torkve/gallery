@@ -1121,6 +1121,37 @@ async fn faces_of(app: &TestApp, media: i64) -> Vec<i64> {
         .unwrap()
 }
 
+/// Adds a visible item in `event` with two faces.
+async fn add_item(app: &TestApp, rel: &'static str, event: i64) -> i64 {
+    let root = app.state().config().library.roots[0].clone();
+    app.state()
+        .db()
+        .write(move |tx| -> Result<i64, gallery_library::Error> {
+            let root = ensure_root(tx, &root, RootKind::Library, TEST_NOW)?;
+            let mut f = MediaFixture::new(root, rel);
+            f.event = Some(gallery_types::EventId(event));
+            let w = f.insert(tx, TEST_NOW)?.0;
+            tx.execute(
+                "INSERT INTO faces (media_id, box_x, box_y, box_w, box_h, state, source, \
+                     created_at, updated_at) \
+                 VALUES (?1, 0.1, 0.1, 0.2, 0.2, 'detected', 'detector', 0, 0), \
+                        (?1, 0.5, 0.5, 0.2, 0.2, 'detected', 'detector', 0, 0)",
+                [w],
+            )?;
+            Ok(w)
+        })
+        .await
+        .unwrap()
+}
+
+/// Entity kinds and operations of a feed in order, ids aside.
+fn sequence(items: &Feed) -> Vec<(String, String)> {
+    items
+        .iter()
+        .map(|(e, _, op)| (e.clone(), op.clone()))
+        .collect()
+}
+
 async fn admin_ok(app: &TestApp, req: Req) {
     let resp = call(app, "admin", &req).await;
     assert!(
@@ -1236,12 +1267,12 @@ async fn the_change_feed_tells_non_admins_nothing_about_hidden_items() {
     )
     .await;
     let v_faces = faces_of(&app, s.v).await;
-    let mut expected = vec![m(s.v, "delete")];
-    expected.extend(
-        v_faces
-            .iter()
-            .map(|f| ("face".to_owned(), *f, "delete".to_owned())),
-    );
+    // Faces first, then the item, then its event: the order of a deletion.
+    let mut expected: Feed = v_faces
+        .iter()
+        .map(|f| ("face".to_owned(), *f, "delete".to_owned()))
+        .collect();
+    expected.push(m(s.v, "delete"));
     expected.push(("event".to_owned(), s.event, "update".to_owned()));
     check_phase(
         &app,
@@ -1256,27 +1287,7 @@ async fn the_change_feed_tells_non_admins_nothing_about_hidden_items() {
 
     // C': a visible item of the same shape (same event, two faces) is really removed:
     // the feed must look the same, ids aside.
-    let root = app.state().config().library.roots[0].clone();
-    let event = s.event;
-    let w = app
-        .state()
-        .db()
-        .write(move |tx| -> Result<i64, gallery_library::Error> {
-            let root = ensure_root(tx, &root, RootKind::Library, TEST_NOW)?;
-            let mut f = MediaFixture::new(root, "w.jpg");
-            f.event = Some(gallery_types::EventId(event));
-            let w = f.insert(tx, TEST_NOW)?.0;
-            tx.execute(
-                "INSERT INTO faces (media_id, box_x, box_y, box_w, box_h, state, source, \
-                     created_at, updated_at) \
-                 VALUES (?1, 0.1, 0.1, 0.2, 0.2, 'detected', 'detector', 0, 0), \
-                        (?1, 0.5, 0.5, 0.2, 0.2, 'detected', 'detector', 0, 0)",
-                [w],
-            )?;
-            Ok(w)
-        })
-        .await
-        .unwrap();
+    let w = add_item(&app, "w.jpg", s.event).await;
     let since = head().await;
     admin_ok(
         &app,
@@ -1299,13 +1310,39 @@ async fn the_change_feed_tells_non_admins_nothing_about_hidden_items() {
         Req::new("PATCH", format!("/media/{H}")).json(json!({"hidden": false})),
     )
     .await;
-    let mut expected = vec![m(H, "insert")];
-    expected.extend(
-        [H_FACE, H_FACE2]
-            .iter()
-            .map(|f| ("face".to_owned(), *f, "insert".to_owned())),
-    );
+    let mut expected: Feed = [H_FACE, H_FACE2]
+        .iter()
+        .map(|f| ("face".to_owned(), *f, "insert".to_owned()))
+        .collect();
+    expected.push(m(H, "insert"));
     expected.push(("event".to_owned(), s.event2, "update".to_owned()));
+    // H is the only visible item at its place, in its division and (V being hidden) in
+    // its country now: they become listed, i.e. appear as inserts.
+    let chain: Vec<i64> = app
+        .state()
+        .db()
+        .read(|tx| {
+            tx.query_row(
+                "SELECT m.place_id, g.admin1_id, g.country_id FROM media m \
+                 LEFT JOIN geo_places g ON g.place_id = m.place_id WHERE m.id = ?1",
+                [H],
+                |r| {
+                    Ok([r.get::<_, Option<i64>>(0)?, r.get(1)?, r.get(2)?]
+                        .into_iter()
+                        .flatten()
+                        .collect())
+                },
+            )
+            .map_err(gallery_db::Error::from)
+        })
+        .await
+        .unwrap();
+    assert_eq!(chain.len(), 3, "{chain:?}");
+    expected.extend(
+        chain
+            .iter()
+            .map(|p| ("place".to_owned(), *p, "insert".to_owned())),
+    );
     check_phase(
         &app,
         &mut report,
@@ -1313,6 +1350,86 @@ async fn the_change_feed_tells_non_admins_nothing_about_hidden_items() {
         since,
         expected,
         |all| all.contains(&m(H, "update")),
+    )
+    .await;
+
+    // E: hiding several items at once reads, entry by entry and in order, like
+    // deleting as many items of the same shape — in one event and across two.
+    for (label, events) in [
+        ("one event", [s.event, s.event]),
+        ("two events", [s.event, s.event2]),
+    ] {
+        let names: [&'static str; 4] = if events[0] == events[1] {
+            ["g1.jpg", "g2.jpg", "d1.jpg", "d2.jpg"]
+        } else {
+            ["g3.jpg", "g4.jpg", "d3.jpg", "d4.jpg"]
+        };
+        let g = [
+            add_item(&app, names[0], events[0]).await,
+            add_item(&app, names[1], events[1]).await,
+        ];
+        let d = [
+            add_item(&app, names[2], events[0]).await,
+            add_item(&app, names[3], events[1]).await,
+        ];
+        let since = head().await;
+        admin_ok(
+            &app,
+            Req::new("POST", "/media/bulk")
+                .json(json!({"media": g, "op": "set_hidden", "args": {"hidden": true}})),
+        )
+        .await;
+        let hidden = sequence(&feed(&app, "viewer", since).await.0);
+        let since = head().await;
+        admin_ok(
+            &app,
+            Req::new("POST", "/media/remove").json(json!({"media": d, "delete_files": false})),
+        )
+        .await;
+        let deleted = sequence(&feed(&app, "viewer", since).await.0);
+        if hidden != deleted || hidden.is_empty() {
+            report.fail(
+                &name,
+                format!("bulk hide ({label}) reads {hidden:?}, a bulk deletion {deleted:?}"),
+            );
+        }
+    }
+
+    // F: one bulk move takes a visible item out of E and a hidden one out of E2: E's
+    // update is public, E2's is not (only hidden media left it).
+    let p = add_item(&app, "p.jpg", s.event).await;
+    let q = add_item(&app, "q.jpg", s.event2).await;
+    admin_ok(
+        &app,
+        Req::new("PATCH", format!("/media/{q}")).json(json!({"hidden": true})),
+    )
+    .await;
+    let created = call(
+        &app,
+        "admin",
+        &Req::new("POST", "/events").json(json!({"name": "Dest", "media": []})),
+    )
+    .await
+    .json::<Value>();
+    let dest = created["id"].as_i64().unwrap();
+    let since = head().await;
+    admin_ok(
+        &app,
+        Req::new("POST", "/media/bulk")
+            .json(json!({"media": [p, q], "op": "set_event", "args": {"event": dest}})),
+    )
+    .await;
+    check_phase(
+        &app,
+        &mut report,
+        "visible and hidden moved out of two events",
+        since,
+        vec![
+            m(p, "update"),
+            ("event".to_owned(), s.event, "update".to_owned()),
+            ("event".to_owned(), dest, "update".to_owned()),
+        ],
+        |all| all.contains(&("event".to_owned(), s.event2, "update".to_owned())),
     )
     .await;
     report.finish("changes:");

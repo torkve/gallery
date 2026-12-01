@@ -36,13 +36,10 @@ struct NewPlace<'a> {
     name_ru: Option<&'a str>,
 }
 
-/// Inserts a `places` row (and its hierarchy row) unless the GeoNames id exists.
-fn upsert(
-    conn: &Connection,
-    p: &NewPlace<'_>,
-    scope: ChangeScope,
-    now: Timestamp,
-) -> Result<PlaceId> {
+/// Inserts a `places` row (and its hierarchy row) unless the GeoNames id exists. The
+/// insert is recorded for administrators only: a place shows to anybody else once it is
+/// listed (visible media there), which [`announce_listed`] records.
+fn upsert(conn: &Connection, p: &NewPlace<'_>, now: Timestamp) -> Result<PlaceId> {
     let inserted: Option<PlaceId> = conn
         .query_row(
             "INSERT INTO places (geoname_id, name, admin1, country, lat, lon) \
@@ -58,7 +55,7 @@ fn upsert(
                 ChangeEntity::Place,
                 id.0,
                 ChangeOp::Insert,
-                scope,
+                ChangeScope::Restricted,
                 now,
             )?;
             id
@@ -83,13 +80,11 @@ fn upsert(
 }
 
 /// The `places` row of a dataset entry (country, division or locality), created with
-/// its ancestors when missing. `scope`: of the change that needed it (a place created
-/// only for a hidden item is the administrators' business).
+/// its ancestors when missing.
 pub fn ensure_place(
     conn: &Connection,
     data: &Dataset,
     entry: Entry,
-    scope: ChangeScope,
     now: Timestamp,
 ) -> Result<PlaceId> {
     match entry {
@@ -109,7 +104,6 @@ pub fn ensure_place(
                     admin1_id: None,
                     name_ru: c.name_ru.as_deref(),
                 },
-                scope,
                 now,
             )
         }
@@ -118,7 +112,7 @@ pub fn ensure_place(
             let country = data
                 .country_index(&a.country)
                 .ok_or_else(|| Error::invalid("place", "division of an unknown country"))?;
-            let country_id = ensure_place(conn, data, Entry::Country(country), scope, now)?;
+            let country_id = ensure_place(conn, data, Entry::Country(country), now)?;
             upsert(
                 conn,
                 &NewPlace {
@@ -133,17 +127,16 @@ pub fn ensure_place(
                     admin1_id: None,
                     name_ru: a.name_ru.as_deref(),
                 },
-                scope,
                 now,
             )
         }
         Entry::City(i) => {
             let c = &data.cities[i];
             let country = &data.countries[c.country];
-            let country_id = ensure_place(conn, data, Entry::Country(c.country), scope, now)?;
+            let country_id = ensure_place(conn, data, Entry::Country(c.country), now)?;
             let admin1_id = c
                 .admin1
-                .map(|a| ensure_place(conn, data, Entry::Admin1(a), scope, now))
+                .map(|a| ensure_place(conn, data, Entry::Admin1(a), now))
                 .transpose()?;
             upsert(
                 conn,
@@ -159,7 +152,6 @@ pub fn ensure_place(
                     admin1_id,
                     name_ru: c.name_ru.as_deref(),
                 },
-                scope,
                 now,
             )
         }
@@ -172,7 +164,6 @@ pub fn place_for(
     geocoder: &Geocoder<'_>,
     lat: f64,
     lon: f64,
-    scope: ChangeScope,
     now: Timestamp,
 ) -> Result<Option<PlaceId>> {
     let data = geocoder.dataset();
@@ -181,9 +172,7 @@ pub fn place_for(
         Located::Country { country, .. } => Some(Entry::Country(country)),
         Located::AtSea => None,
     };
-    entry
-        .map(|e| ensure_place(conn, data, e, scope, now))
-        .transpose()
+    entry.map(|e| ensure_place(conn, data, e, now)).transpose()
 }
 
 /// Recomputes `media.place_id` from the row's current coordinates and records what it
@@ -203,9 +192,8 @@ pub fn geocode_media(
     else {
         return Ok(false);
     };
-    let scope = gallery_db::changelog::media_scope(conn, id.0)?;
     let place = match lat.zip(lon) {
-        Some((lat, lon)) => place_for(conn, geocoder, lat, lon, scope, now)?,
+        Some((lat, lon)) => place_for(conn, geocoder, lat, lon, now)?,
         None => None,
     };
     let changed = conn.execute(
@@ -220,7 +208,62 @@ pub fn geocode_media(
              updated_at = excluded.updated_at",
         params![id, lat, lon, geocoder.dataset().version, now],
     )?;
+    if changed {
+        announce_listed(conn, &[id], now)?;
+    }
     Ok(changed)
+}
+
+/// Places become listed: records a public `insert` of every place in the chains of the
+/// places of `items` (the place, its division, its country) that no visible item other
+/// than `items` is at — the items just became visible members of them (located there,
+/// unhidden, restored from the trash, copied). Call it right after that change, in the
+/// same transaction, with every item the change made visible; items that are hidden,
+/// trashed or not placed are ignored. A place stays recorded for administrators only
+/// until then ([`upsert`]), and answers `404` once no visible item is there any more
+/// (no entry is recorded for that).
+pub(crate) fn announce_listed(conn: &Connection, items: &[MediaId], now: Timestamp) -> Result<()> {
+    let batch = serde_json::to_string(items)?;
+    let mut chain_stmt = conn.prepare_cached(
+        "SELECT m.place_id, g.admin1_id, g.country_id FROM media m \
+         LEFT JOIN geo_places g ON g.place_id = m.place_id \
+         WHERE m.id = ?1 AND m.hidden = 0 AND m.trashed_at IS NULL \
+           AND m.place_id IS NOT NULL",
+    )?;
+    let mut others = conn.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM media m LEFT JOIN geo_places g ON g.place_id = m.place_id \
+         WHERE m.id NOT IN (SELECT value FROM json_each(?2)) \
+           AND m.hidden = 0 AND m.trashed_at IS NULL \
+           AND (m.place_id = ?1 OR g.admin1_id = ?1 OR g.country_id = ?1))",
+    )?;
+    let mut appeared: Vec<PlaceId> = Vec::new();
+    for id in items {
+        type Chain = (Option<PlaceId>, Option<PlaceId>, Option<PlaceId>);
+        let chain: Option<Chain> = chain_stmt
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        let Some((place, admin1, country)) = chain else {
+            continue;
+        };
+        for p in [place, admin1, country].into_iter().flatten() {
+            if appeared.contains(&p) {
+                continue;
+            }
+            let listed: bool = others.query_row(params![p, batch], |r| r.get(0))?;
+            if !listed {
+                appeared.push(p);
+            }
+        }
+    }
+    gallery_db::changelog::record_changes(
+        conn,
+        ChangeEntity::Place,
+        appeared.iter().map(|p| p.0),
+        ChangeOp::Insert,
+        ChangeScope::Public,
+        now,
+    )?;
+    Ok(())
 }
 
 /// [`geocode_media`] with the embedded geocoder, recording a `change_log` row when the
@@ -589,7 +632,14 @@ pub fn refresh_places(conn: &Connection, data: &Dataset, now: Timestamp) -> Resu
             )?;
         }
         // The hierarchy too: a division or country may have changed (ancestors are
-        // created when missing).
+        // created when missing). A place no visible media are at does not show
+        // anywhere: its changes are the administrators' business (one created only for
+        // hidden media).
+        let scope = if listed.contains(&id) {
+            ChangeScope::Public
+        } else {
+            ChangeScope::Restricted
+        };
         let entry = data.entry(geoname_id);
         let (level, country_id, admin1_id) = match entry {
             Some(Entry::Country(_)) | None => (PlaceLevel::Country, None, None),
@@ -598,7 +648,7 @@ pub fn refresh_places(conn: &Connection, data: &Dataset, now: Timestamp) -> Resu
                     .admin1
                     .get(i)
                     .and_then(|a| data.country_index(&a.country))
-                    .map(|c| ensure_place(conn, data, Entry::Country(c), ChangeScope::Public, now))
+                    .map(|c| ensure_place(conn, data, Entry::Country(c), now))
                     .transpose()?;
                 (PlaceLevel::Admin1, country, None)
             }
@@ -607,16 +657,10 @@ pub fn refresh_places(conn: &Connection, data: &Dataset, now: Timestamp) -> Resu
                     .cities
                     .get(i)
                     .ok_or_else(|| Error::invalid("place", "dataset index out of range"))?;
-                let country = ensure_place(
-                    conn,
-                    data,
-                    Entry::Country(c.country),
-                    ChangeScope::Public,
-                    now,
-                )?;
+                let country = ensure_place(conn, data, Entry::Country(c.country), now)?;
                 let admin1 = c
                     .admin1
-                    .map(|a| ensure_place(conn, data, Entry::Admin1(a), ChangeScope::Public, now))
+                    .map(|a| ensure_place(conn, data, Entry::Admin1(a), now))
                     .transpose()?;
                 (PlaceLevel::City, Some(country), admin1)
             }
@@ -637,16 +681,28 @@ pub fn refresh_places(conn: &Connection, data: &Dataset, now: Timestamp) -> Resu
                 ChangeEntity::Place,
                 id.0,
                 ChangeOp::Update,
-                if listed.contains(&id) {
-                    ChangeScope::Public
-                } else {
-                    ChangeScope::Restricted
-                },
+                scope,
                 now,
             )?;
             report.updated += 1;
         }
     }
+    // A new hierarchy can list a place that was not listed before (a division that a
+    // city with visible media now belongs to, created now or earlier for hidden media):
+    // it becomes listed, as in `announce_listed`.
+    let mut appeared: Vec<PlaceId> = listed_places(conn)?
+        .into_iter()
+        .filter(|p| !listed.contains(p))
+        .collect();
+    appeared.sort_unstable();
+    gallery_db::changelog::record_changes(
+        conn,
+        ChangeEntity::Place,
+        appeared.iter().map(|p| p.0),
+        ChangeOp::Insert,
+        ChangeScope::Public,
+        now,
+    )?;
     conn.execute(
         "INSERT INTO settings (key, value_json, updated_at) VALUES (?1, ?2, ?3) \
          ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json, \

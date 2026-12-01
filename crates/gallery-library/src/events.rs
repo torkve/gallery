@@ -301,7 +301,8 @@ fn move_media_as(
         return Err(Error::invalid("event", format!("no event {e}")));
     }
     let (present, missing) = split_existing(conn, media, vis)?;
-    let mut sources = BTreeSet::new();
+    // Source events and the moved items that left each.
+    let mut sources: std::collections::BTreeMap<EventId, Vec<i64>> = Default::default();
     let mut moved = Vec::new();
     {
         let mut old_stmt = conn.prepare_cached("SELECT event_id FROM media WHERE id = ?1")?;
@@ -313,7 +314,7 @@ fn move_media_as(
             if upd.execute(params![m, event])? > 0 {
                 moved.push(*m);
                 if let Some(o) = old {
-                    sources.insert(o);
+                    sources.entry(o).or_default().push(m.0);
                 }
             }
         }
@@ -327,36 +328,42 @@ fn move_media_as(
         ChangeOp::Update,
         now,
     )?;
-    let ids: Vec<i64> = moved.iter().map(|m| m.0).collect();
-    let scope = match scope {
-        Some(s) => s,
-        None => gallery_db::changelog::caused_by_media(conn, &ids)?,
-    };
     // Clear primaries that are no longer members of their event.
     for chunk in moved.chunks(500) {
         let sql = format!(
-            "SELECT id FROM events WHERE primary_media_id IN ({}) AND \
+            "SELECT id, primary_media_id FROM events WHERE primary_media_id IN ({}) AND \
              (SELECT event_id FROM media WHERE media.id = events.primary_media_id) IS NOT id",
             placeholders(chunk.len())
         );
         let mut stmt = conn.prepare(&sql)?;
         let stale = stmt
-            .query_map(params_from_iter(chunk.iter()), |r| r.get::<_, EventId>(0))?
+            .query_map(params_from_iter(chunk.iter()), |r| {
+                Ok((r.get::<_, EventId>(0)?, r.get::<_, i64>(1)?))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for e in stale {
+        for (e, primary) in stale {
             conn.execute(
                 "UPDATE events SET primary_media_id = NULL WHERE id = ?1",
                 [e],
             )?;
-            sources.insert(e);
+            sources.entry(e).or_default().push(primary);
         }
     }
-    let deleted = delete_if_empty(conn, sources.iter().copied(), scope, now)?;
-    for e in sources.into_iter().filter(|e| !deleted.contains(e)) {
-        touch(conn, e, scope, now)?;
+    // Each event's entry is restricted to administrators when only hidden media
+    // caused it: a source by what left it, the destination by everything moved.
+    let scope_of = |ids: &[i64]| match scope {
+        Some(s) => Ok(s),
+        None => gallery_db::changelog::caused_by_media(conn, ids),
+    };
+    for (e, left) in sources {
+        let s = scope_of(&left)?;
+        if delete_if_empty(conn, [e], s, now)?.is_empty() {
+            touch(conn, e, s, now)?;
+        }
     }
     if let Some(e) = event {
-        touch(conn, e, scope, now)?;
+        let ids: Vec<i64> = moved.iter().map(|m| m.0).collect();
+        touch(conn, e, scope_of(&ids)?, now)?;
     }
     Ok((moved, missing))
 }

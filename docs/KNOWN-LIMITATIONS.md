@@ -94,7 +94,7 @@ no Mac, no root, ~15 GB of free disk).
 | **Hidden media: cached thumbnails.** A browser that loaded a thumbnail or preview before the item was hidden may keep it in its private cache (`immutable` derivative URLs) until the cache is cleared or the user logs out (`Clear-Site-Data`). | Re-validating every derivative would cost a round trip per thumbnail; the URL is no longer listed anywhere once the item is hidden, and the server answers `404` for a fresh request. |
 | **Hidden media: names of otherwise empty entities.** Tags, events, import rolls and people whose only members are hidden stay listed (with zero counts). | Hiding an entity's name with its members would need per-entity visibility rules; the names reveal no media. |
 | **Hidden media: admin counts.** Counts, time spans and covers of events, tags, import rolls, places and people leave hidden media out for administrators too (only `/duplicates` and the change feed are role-aware). | One set of aggregates for everybody keeps the queries simple and the harness (`tests/hidden_visibility.rs`) able to compare them; admins find hidden items in the Hidden view. |
-| **Hidden media: change-feed entries of named entities.** Creating a tag or an event is a public change even when only hidden media caused it (a phone album tag or album event for a hidden item, a Shotwell event of rejected photos), as is merging events; a place first created for a hidden item gets no public insert when visible media arrive there later (it shows in `/places` then). Entries written before the change log recorded visibility were restricted on upgrade only for media (and faces on media) hidden at that moment; their old event, person and place entries stay public. | These names are listed anyway (row above); the feed only prompts clients to re-read. |
+| **Hidden media: change-feed entries of named entities.** Creating a tag or an event is a public change even when only hidden media caused it (a phone album tag or album event for a hidden item, a Shotwell event of rejected photos), as is merging events. Places are announced (a public `insert`) when they become listed — their first visible item arrives, by location, unhiding, restoring or a new dataset hierarchy — and get no entry when they stop being listed (they answer 404 then); a location change within the same place may announce it again. Entries written before the change log recorded visibility were restricted on upgrade only for media (and faces on media) hidden at that moment; their old event, person and place entries stay public. | These names are listed anyway (row above); the feed only prompts clients to re-read. |
 | **Release-mode tests.** `cargo test --release` is not supported: the test harness switches the debug-only auth stub off in release builds, and tests that send `X-Gallery-Dev-Principal` then fail. | The stub must never exist in a release binary; the test suite is run in debug. |
 
 ## Protocol gaps
@@ -453,14 +453,22 @@ The new web actions are verified against the in-browser mock server only.
 
 ## Hidden photos are admin-only: open review findings (2026-12-01, third review round)
 
-Left open under the three-round review cap; a follow-up change addresses them.
+Left open under the three-round review cap. A follow-up change fixed the others (per-event scopes of bulk moves, hiding and deleting written in the same order, the mock's export tickets, a one-time client reload on upgrade); these remain.
 
 | Where | Finding | Assessment |
 |---|---|---|
-| `gallery-library/src/events.rs` (`move_media_as`) | One scope is computed for a whole bulk move and used for every source event: when an administrator moves a visible item out of event A and a hidden item out of event B in one action, event B's update or deletion is recorded as public although only hidden media caused it (Codex, confidence 98) | Real, low: reveals that event B changed and when, nothing about the photo. Fix: a scope per source event. |
-| `gallery-db/src/changelog.rs` (`record_media_update`) vs `gallery-library/src/media.rs` (`delete_rows`) | Hiding and deleting record the same set of entries but in a different order and grouping (media before faces and one event update per item when hiding; faces before media and one event update per event when deleting), so the order of entries in `/changes` tells a non-admin that an item was hidden rather than deleted (Rust reviewer, confidence 85) | Real, low: reveals that a hidden item still exists, not its content. Fix: one batch writer producing the delete order. `docs/SECURITY.md` states the stronger property; it holds only for single items without faces until this is fixed. |
-| `web/mock/mock.js` (export tickets) | For a non-admin the mock refuses a ticket naming a hidden id at redemption but lets one naming an absent id through, unlike the server (Codex, confidence 96) | Test mock only. |
 | `/changes` | The auto event created by a hidden upload, and an event emptied by removing its last hidden member, have their insert/delete recorded as restricted, so a non-admin client keeps a ghost event or misses a new, empty one until it reloads (Rust reviewer, ~60) | Consistency, not a leak. |
-| `/changes` | A non-admin client that synced before the upgrade keeps items that were hidden before it; no delete entry will arrive for them (Rust reviewer, ~60) | The web client starts from the head on load; a long-lived API client would need a full resync. |
 | `/changes`, `/changes/head` | Gaps in sequence numbers show when and how many restricted changes happened (never ids or content) (Rust reviewer, ~50) | Inherent in one shared sequence. |
+
+### Place announcements: open review findings (2026-12-01)
+
+A place is announced to everyone when it gets its first visible item. Three defects of that mechanism are open
+(Codex, final pass on the follow-up; none exposes a hidden item's content):
+
+| Where | Finding | Assessment |
+|---|---|---|
+| `gallery-library/src/geo/places.rs` (`geocode_media`) | The announcement is made as soon as an item's place changes. The Shotwell import applies `location` before `hidden` and `trashed`, so an item that is relocated and rejected in the same run announces its new place before it is hidden; the place then answers 404 although its id was announced (confidence 96) | Reveals a place id and the time, nothing else. Fix: announce after all fields have their final values. |
+| `gallery-library/src/media.rs` (PATCH that unhides and relocates), phone sync | The new place chain is announced twice in one transaction (confidence 93) | Harmless duplicate entries. |
+| `gallery-library/src/geo/places.rs` | Moving the only visible item between two cities of one division re-announces the division and country, which never stopped being listed (confidence 95) | Harmless redundant entries. |
+| `web/mock/mock.js`, `web/mock/mock-8d.js` | The mock's existence check at export-ticket redemption does not know uploaded mock items (ids from 5001) and loses a people-fixture photo once its only face is deleted (confidence 94, 91) | Test mock only. |
 

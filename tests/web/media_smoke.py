@@ -590,6 +590,27 @@ def mock_suite(s: Suite):
         check("media.title" in shown and "media.trash" in shown, f"editor bulk bar lacks editor actions: {shown}")
         check("media.hide" not in shown, f"editor bulk bar offers Hide: {shown}")
         b.key(ESC)
+        # Export tickets are issued for any ids and resolved when redeemed: a hidden id
+        # and an absent one fail alike for an editor — also behind a visible one, so every
+        # id of a ticket is checked — and a ticket of visible items streams.
+        visible2 = tile_ids(2)[1]
+        redeemed = b.js(f"""
+          const lib = await import('/mock/library.js');
+          const {{ api, apiUrl }} = await import('/js/core/api.js');
+          const hidden = lib.hiddenIds()[0];
+          const out = {{}};
+          for (const [k, ids] of [
+            ['hidden', [hidden]], ['absent', [99999999]],
+            ['visible+hidden', [{tid}, hidden]], ['visible+absent', [{tid}, 99999999]],
+            ['visible', [{tid}, {visible2}]],
+          ]) {{
+            const t = await api.post('/export/tickets', {{ media: ids, options: {{ variant: 'original' }} }});
+            out[k] = apiUrl(t.url.slice('/api/v1'.length));
+          }}
+          return out;""")
+        refused = {k: v for k, v in redeemed.items() if k != "visible"}
+        check(set(refused.values()) == {"/mock/export-refused"} and redeemed["visible"] == "/mock/placeholder.svg",
+              f"ticket redemption: {redeemed}")
         b.goto(s.url("/?mock=1"))
         b.wait_route("/")
         grid_ready(b)

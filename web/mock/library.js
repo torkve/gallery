@@ -182,6 +182,16 @@ function mine(id) {
   return lib?.byId.has(Number(id));
 }
 
+/** Ids of the hidden items of the generated library. */
+export function hiddenIds() {
+  return lib ? lib.items.filter((it) => it.hidden).map((it) => it.id) : [];
+}
+
+/** Whether item `id` is in the generated library. */
+export function knows(id) {
+  return mine(id);
+}
+
 /** Whether item `id` of the generated library is hidden (server: admins only). */
 export function isHidden(id) {
   return lib?.byId.get(Number(id))?.hidden === true;

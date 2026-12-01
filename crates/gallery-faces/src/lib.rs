@@ -79,5 +79,10 @@ pub const MIGRATIONS: MigrationSet = MigrationSet {
             name: "hidden_changes",
             sql: include_str!("../migrations/faces/0006_hidden_changes.sql"),
         },
+        Migration {
+            version: 7,
+            name: "resync_clients",
+            sql: include_str!("../migrations/faces/0007_resync_clients.sql"),
+        },
     ],
 };

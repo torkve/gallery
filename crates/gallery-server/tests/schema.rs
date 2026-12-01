@@ -452,7 +452,6 @@ fn faces_jobs_uploads_and_shotwell_map() {
 #[test]
 fn upgrade_restricts_old_change_log_rows_of_hidden_media() {
     use gallery_db::MigrationSet;
-    use gallery_types::api::changes::Change;
     use gallery_types::{ChangeSeq, Visibility};
 
     // The schema as it was before: core 2, library 3, faces 5.
@@ -488,34 +487,73 @@ fn upgrade_restricts_old_change_log_rows_of_hidden_media() {
     ))
     .unwrap();
     gallery_db::migrate(&mut conn, &all, Timestamp::from_unix_ms(NOW)).unwrap();
-    let feed = |vis| -> Vec<(String, i64, String)> {
-        gallery_db::changelog::changes_since(&conn, ChangeSeq(0), 100, vis)
-            .unwrap()
-            .items
-            .into_iter()
-            .map(|c: Change| (c.entity.as_str().to_owned(), c.id, c.op.as_str().to_owned()))
-            .collect()
-    };
+    // The rows non-admins may still be told about.
+    let public: Vec<(String, i64, String)> = conn
+        .prepare("SELECT entity, entity_id, op FROM change_log WHERE vis = 0 ORDER BY seq")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
     let owned = |v: &[(&str, i64, &str)]| -> Vec<(String, i64, String)> {
         v.iter()
             .map(|(e, i, o)| ((*e).to_owned(), *i, (*o).to_owned()))
             .collect()
     };
     assert_eq!(
-        feed(Visibility::NotHidden),
+        public,
         owned(&[
             ("media", 1, "insert"),
             ("face", 10, "insert"),
             ("tag", 2, "insert")
         ])
     );
-    assert_eq!(
-        feed(Visibility::All).len(),
-        6,
-        "administrators keep every row"
+    // Every client that followed the log before reloads once: positions before the
+    // upgrade (the last one included) are answered `reset`, the new head is not.
+    let head = gallery_db::changelog::latest_seq(&conn).unwrap();
+    assert!(head > ChangeSeq(6), "{head:?}");
+    for since in [0, 6] {
+        for vis in [Visibility::NotHidden, Visibility::All] {
+            let r =
+                gallery_db::changelog::changes_since(&conn, ChangeSeq(since), 100, vis).unwrap();
+            assert!(r.reset && r.items.is_empty(), "since {since}: {r:?}");
+            assert_eq!(r.cursor, head);
+        }
+    }
+    assert!(
+        !gallery_db::changelog::changes_since(&conn, head, 100, Visibility::NotHidden)
+            .unwrap()
+            .reset
     );
-    // On a fresh database the same migrations change nothing (no rows yet).
+    // A fresh database is left alone: no rows, no boundary.
     let mut fresh = Connection::open_in_memory().unwrap();
     apply_pragmas(&fresh, Access::ReadWrite, std::time::Duration::from_secs(5)).unwrap();
     gallery_db::migrate(&mut fresh, &all, Timestamp::from_unix_ms(NOW)).unwrap();
+    let rows: i64 = fresh
+        .query_row(
+            "SELECT (SELECT count(*) FROM change_log) + \
+                    (SELECT count(*) FROM settings WHERE key = 'change_log.pruned_through')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 0);
+    assert_eq!(
+        gallery_db::changelog::latest_seq(&fresh).unwrap(),
+        ChangeSeq(0)
+    );
+    // An upgrade without hidden media changes nothing either.
+    let mut plain = Connection::open_in_memory().unwrap();
+    apply_pragmas(&plain, Access::ReadWrite, std::time::Duration::from_secs(5)).unwrap();
+    gallery_db::migrate(&mut plain, &old, Timestamp::from_unix_ms(NOW)).unwrap();
+    plain
+        .execute_batch(&format!(
+            "INSERT INTO change_log (entity, entity_id, op, at) VALUES ('tag', 2, 'insert', {NOW});"
+        ))
+        .unwrap();
+    gallery_db::migrate(&mut plain, &all, Timestamp::from_unix_ms(NOW)).unwrap();
+    assert_eq!(
+        gallery_db::changelog::latest_seq(&plain).unwrap(),
+        ChangeSeq(1)
+    );
 }

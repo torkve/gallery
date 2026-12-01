@@ -198,10 +198,21 @@ The check is a middleware on `/api/v1` (`gallery-server/auth.rs`):
   over items"), listings leave it out, and `/changes` leaves out every change that
   concerns only hidden media (the entry records who may see it: its own inserts,
   updates and deletion, and event, person and place changes caused only by hidden
-  media), showing the moment an item becomes hidden as its `delete` and the moment it
-  becomes visible again as an `insert` — with its faces and an update of its event,
-  exactly the entries of a real deletion or a new item. Rows written before the log
-  recorded this are restricted on upgrade when their item is hidden then. Counts, time spans and covers of events, tags, import rolls,
+  media; an event's entry is restricted per event, by the items that changed it; a
+  place's own insert is restricted, and the place is announced with a public `insert`
+  when it becomes listed, i.e. gets its first visible item), showing
+  the moment an item becomes hidden as its `delete` and the moment it becomes visible
+  again as an `insert`. Hiding by `PATCH /media/{id}` or the bulk `set_hidden` writes
+  exactly the entries the deletion of a visible item writes, in the same order and
+  grouping — per item its faces, then the item; then one update per event, in event
+  order — except that an event a deletion empties is deleted, while one whose last
+  visible member is hidden stays (with no visible members). A phone sync delta or a
+  Shotwell import that hides an item writes the same entries but may write further ones
+  in the same transaction (an automatic event re-derived, album links). Unhiding writes
+  the same entries read as inserts; a new upload's entries differ (its faces arrive later, from
+  the face scan). Rows written before the log recorded visibility are restricted on
+  upgrade when their item is hidden then, and every client is made to reload once
+  (`reset`). Counts, time spans and covers of events, tags, import rolls,
   places and people never include hidden media, for admins too; `/duplicates` is
   role-aware (a group needs two members the caller may see). One choke point decides:
   `Principal::visibility()` (`All` for admins, `NotHidden` otherwise), a required
