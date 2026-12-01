@@ -34,6 +34,12 @@ pub enum Origin {
         user_id: UserId,
         /// Uploading device (`None` for browser sessions).
         device_id: Option<DeviceId>,
+        /// Hash of the upload token that authorised this finish; the commit, also a
+        /// replay from the journal after a crash, requires the row to still hold it.
+        /// `None` only in a journal entry written before this field existed: then
+        /// any live token is accepted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_hash: Option<[u8; 32]>,
     },
     /// `gallery import <paths>`.
     Cli,
@@ -78,6 +84,14 @@ impl Origin {
     pub fn upload_id(&self) -> Option<UploadId> {
         match self {
             Origin::Upload { upload_id, .. } => Some(*upload_id),
+            _ => None,
+        }
+    }
+
+    /// The token hash that authorised the finish, when known.
+    pub fn upload_token_hash(&self) -> Option<[u8; 32]> {
+        match self {
+            Origin::Upload { token_hash, .. } => *token_hash,
             _ => None,
         }
     }
@@ -497,6 +511,27 @@ pub fn resolve_capture(t: CaptureTime, hint: &ZoneHint, default_tz: &TimeZone) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_journal_keeps_the_token_a_finish_was_started_with() {
+        let origin = Origin::Upload {
+            upload_id: UploadId(7),
+            user_id: UserId(1),
+            device_id: None,
+            token_hash: Some([9; 32]),
+        };
+        let json = serde_json::to_string(&origin).unwrap();
+        let back: Origin = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, origin);
+        assert_eq!(back.upload_token_hash(), Some([9; 32]));
+        // An entry journaled before the hash was recorded still reads, without one.
+        let old: Origin = serde_json::from_str(
+            r#"{"source":"upload","upload_id":7,"user_id":1,"device_id":null}"#,
+        )
+        .unwrap();
+        assert_eq!(old.upload_id(), Some(UploadId(7)));
+        assert_eq!(old.upload_token_hash(), None);
+    }
 
     #[test]
     fn keywords_become_tag_paths() {

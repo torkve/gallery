@@ -950,6 +950,7 @@ impl Ingest {
             upload_id: id,
             user_id: row.user_id,
             device_id: row.device_id,
+            token_hash: Some(token),
         };
         match self.import_staged(&staged, origin, now).await {
             Ok(super::Committed::Imported(m)) => Ok((FinishState::Imported, m)),

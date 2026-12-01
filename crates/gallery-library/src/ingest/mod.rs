@@ -866,6 +866,40 @@ impl Ingest {
             return Ok(());
         }
         let plan: ImportPlan = serde_json::from_str(&row.plan_json)?;
+        if let (Some(u), Some(authorised)) = (upload, plan.origin.upload_token_hash()) {
+            let superseded = self
+                .inner
+                .db
+                .read(move |tx| commit::upload_token_superseded(tx, u, authorised))
+                .await?;
+            if superseded {
+                // The upload was resumed with a new token (and maybe new client
+                // metadata) after this finish placed the file: that request finishes
+                // it. The file goes back to staging and the upload stays as received.
+                let mode = if staged_exists {
+                    place::PlaceMode::Copied
+                } else {
+                    place::PlaceMode::Renamed
+                };
+                let (root, rel, staged) = (
+                    loc.root.clone(),
+                    loc.rel_path.clone(),
+                    row.staging_path.clone(),
+                );
+                tokio::task::spawn_blocking(move || place::unplace(&staged, &root, &rel, mode))
+                    .await
+                    .map_err(|e| IngestError::Io(std::io::Error::other(e)))??;
+                self.inner
+                    .db
+                    .write(move |tx| -> IngestResult<()> {
+                        tx.execute("DELETE FROM ingest_journal WHERE id = ?1", [id])?;
+                        Ok(())
+                    })
+                    .await?;
+                tracing::info!(upload = %u, path = %row.rel_path, "interrupted finish was superseded by a resumed upload; file returned to staging");
+                return Ok(());
+            }
+        }
         let target = commit::Target {
             root_id: row.root_id,
             rel_path: row.rel_path.clone(),

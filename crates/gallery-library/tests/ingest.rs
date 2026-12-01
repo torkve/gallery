@@ -1080,6 +1080,110 @@ async fn cross_filesystem_room_is_checked_after_dedupe() {
     assert_eq!(state, FinishState::Imported, "copied once there is room");
 }
 
+/// A finish that crashed after placing its file must not be replayed once the upload
+/// was resumed with a new token: the resumed request finishes it, with its metadata.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resumed_upload_supersedes_an_interrupted_finish() {
+    use gallery_library::ingest::uploads::{Created, TokenGrant, Uploader};
+    use gallery_types::api::uploads::{CreateUploadRequest, FinishState};
+    use gallery_types::client_meta::ClientMeta;
+    use gallery_types::{Sha256Digest, UserId};
+
+    let env = Env::new();
+    env.db
+        .write(|tx| -> gallery_db::Result<()> {
+            tx.execute_batch(
+                "INSERT INTO users (id, username, username_key, display_name, role, webauthn_user_id, created_at, updated_at) \
+                 VALUES (1, 'anna', 'anna', 'Anna', 'admin', zeroblob(16), 1, 1);",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let bytes = photo(21, "2023:05:06 12:00:00");
+    let sha: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&bytes).into();
+    let request = |name: &str| CreateUploadRequest {
+        sha256: Sha256Digest(sha),
+        size: bytes.len() as u64,
+        file_name: name.into(),
+        mtime: None,
+        client_meta: ClientMeta::default(),
+    };
+    let who = Uploader {
+        user_id: UserId(1),
+        device_id: None,
+    };
+    let grant = |n: u8| TokenGrant {
+        hash: [n; 32],
+        expires: Timestamp::from_unix_ms(NOW.as_unix_ms() + 86_400_000),
+    };
+
+    let crashed = env.ingest();
+    crashed.testing_crash_after_place(true);
+    let created = crashed
+        .create_upload(who, request("first.jpg"), grant(1), NOW)
+        .await
+        .unwrap();
+    let Created::Upload { id, .. } = created else {
+        panic!("expected a new upload, got {created:?}");
+    };
+    let body =
+        futures_util::stream::iter([Ok::<_, std::io::Error>(bytes::Bytes::from(bytes.clone()))]);
+    crashed
+        .append_upload(id, [1; 32], 0, body, NOW)
+        .await
+        .unwrap();
+    crashed.finish_upload(id, [1; 32], NOW).await.unwrap_err();
+    assert!(env.root.join("2023/05/06/first.jpg").is_file(), "placed");
+
+    // The client comes back, resumes the same upload under a new token and name.
+    let resumed = crashed
+        .create_upload(who, request("second.jpg"), grant(2), NOW)
+        .await
+        .unwrap();
+    assert!(
+        matches!(resumed, Created::Upload { id: r, offset, .. } if r == id && offset == bytes.len() as u64),
+        "{resumed:?}"
+    );
+
+    // The process dies; the next start does not replay the superseded finish.
+    drop(crashed);
+    let next = env.ingest();
+    assert_eq!(next.recover(NOW).await.unwrap(), 1);
+    let (journal, media, state): (i64, i64, String) = env
+        .q(move |tx| {
+            tx.query_row(
+                "SELECT (SELECT count(*) FROM ingest_journal), (SELECT count(*) FROM media), \
+                        (SELECT state FROM uploads WHERE id = ?1)",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+        })
+        .await;
+    assert_eq!((journal, media), (0, 0), "nothing imported by recovery");
+    assert_ne!(state, "failed", "the resumed upload is still usable");
+    assert!(
+        !env.root.join("2023/05/06/first.jpg").exists(),
+        "the placed file went back to staging"
+    );
+
+    // The old token is dead; the new one finishes, under the new name.
+    assert!(matches!(
+        next.finish_upload(id, [1; 32], NOW).await,
+        Err(IngestError::TokenInvalid)
+    ));
+    let (state, m) = next.finish_upload(id, [2; 32], NOW).await.unwrap();
+    assert_eq!(state, FinishState::Imported);
+    let rel: String = env
+        .q(move |tx| {
+            tx.query_row("SELECT rel_path FROM media WHERE id = ?1", [m], |r| {
+                r.get(0)
+            })
+        })
+        .await;
+    assert_eq!(rel, "2023/05/06/second.jpg");
+}
+
 /// Claims and runs every due job of `kind` through `engine`.
 async fn run_due(env: &Env, engine: &JobEngine, kind: &'static str) -> usize {
     let mut n = 0;

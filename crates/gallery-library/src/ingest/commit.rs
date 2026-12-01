@@ -16,7 +16,7 @@ use gallery_types::api::sync::{AlbumMapping, FavoriteMapping, ScreenshotPolicy};
 use gallery_types::client_meta::ResourceRole;
 use gallery_types::{
     ChangeEntity, ChangeOp, DeviceId, EventId, ImportRollId, MediaFileId, MediaFormat, MediaId,
-    MediaKind, RootId, Sha256Digest, Timestamp, UserId,
+    MediaKind, RootId, Sha256Digest, Timestamp, UploadId, UserId,
 };
 
 use super::error::{IngestError, IngestResult};
@@ -251,25 +251,55 @@ fn delete_journal(conn: &Connection, target: &Target) -> IngestResult<()> {
 /// import transaction itself, the authority behind it must still stand: the
 /// uploading device is not revoked (also without a `local_id`, when no device-keyed
 /// row would be written), and the upload's token was not cleared by a revocation,
-/// logout, user disable, demotion or reset (docs/SECURITY.md "Credential lifecycle").
+/// logout, user disable, demotion or reset (docs/SECURITY.md "Credential lifecycle")
+/// nor replaced by a resumed `POST /uploads`, which reissues the token and may carry
+/// new client metadata: only the finish holding the current token commits.
 fn ensure_upload_authority(conn: &Connection, plan: &ImportPlan) -> IngestResult<()> {
     if let Some(device) = device_of(plan) {
         crate::sync::authority::ensure_device_live(conn, device)?;
     }
-    if let Some(id) = plan.origin.upload_id() {
-        let live: bool = conn
-            .query_row(
-                "SELECT token_hash IS NOT NULL FROM uploads WHERE id = ?1",
-                [id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or(false);
-        if !live {
-            return Err(IngestError::TokenInvalid);
-        }
+    if let Some(id) = plan.origin.upload_id()
+        && !upload_token_live(conn, id, plan.origin.upload_token_hash())?
+    {
+        return Err(IngestError::TokenInvalid);
     }
     Ok(())
+}
+
+/// Whether a resumed `POST /uploads` replaced the token `authorised` on upload `id`:
+/// the row still holds a token, another one. That later request owns the upload now.
+pub(super) fn upload_token_superseded(
+    conn: &Connection,
+    id: UploadId,
+    authorised: [u8; 32],
+) -> IngestResult<bool> {
+    let current: Option<Vec<u8>> = conn
+        .query_row("SELECT token_hash FROM uploads WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .flatten();
+    Ok(current.is_some_and(|c| c != authorised))
+}
+
+/// Whether upload `id` still holds a token, and the `authorised` one when the finish
+/// recorded which token it was started with.
+fn upload_token_live(
+    conn: &Connection,
+    id: UploadId,
+    authorised: Option<[u8; 32]>,
+) -> IngestResult<bool> {
+    let current: Option<Vec<u8>> = conn
+        .query_row("SELECT token_hash FROM uploads WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .flatten();
+    Ok(match (current, authorised) {
+        (Some(current), Some(authorised)) => current == authorised,
+        (Some(_), None) => true,
+        (None, _) => false,
+    })
 }
 
 /// Records a duplicate without any file: the asset link with the upload's client
@@ -1296,6 +1326,35 @@ fn attach(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_finish_commits_only_with_the_token_it_was_started_with() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE uploads (id INTEGER PRIMARY KEY, token_hash BLOB);
+             INSERT INTO uploads VALUES (1, x'0101010101010101010101010101010101010101010101010101010101010101');
+             INSERT INTO uploads VALUES (2, NULL);",
+        )
+        .unwrap();
+        let live = |id, authorised| upload_token_live(&conn, UploadId(id), authorised).unwrap();
+        assert!(live(1, Some([1; 32])));
+        // A resumed `POST /uploads` reissued the token while this finish was working.
+        assert!(!live(1, Some([2; 32])), "a stale finish must not commit");
+        // A journal entry from before the hash was recorded: any live token stands.
+        assert!(live(1, None));
+        // Cleared by revocation, logout or reset; or the row is gone.
+        assert!(!live(2, Some([1; 32])));
+        assert!(!live(2, None));
+        assert!(!live(3, Some([1; 32])));
+        let superseded = |id| upload_token_superseded(&conn, UploadId(id), [2; 32]).unwrap();
+        assert!(superseded(1), "another live token");
+        assert!(
+            !superseded(2),
+            "a cleared token is a revocation, not a resume"
+        );
+        assert!(!superseded(3));
+        assert!(!upload_token_superseded(&conn, UploadId(1), [1; 32]).unwrap());
+    }
 
     #[test]
     fn master_choice() {
