@@ -16,6 +16,7 @@ use time::Duration;
 use gallery_types::api::Page;
 use gallery_types::api::common::Cursor;
 use gallery_types::api::events::{EventInfo, UpdateEventRequest};
+use gallery_types::api::media::SortOrder;
 use gallery_types::tags::name_key;
 use gallery_types::{
     ChangeEntity, ChangeOp, EventId, LocalDate, LocalDateTime, MediaId, Timestamp,
@@ -87,13 +88,18 @@ fn exists(conn: &Connection, id: EventId) -> Result<bool> {
 struct EventPosition {
     k: Option<i64>,
     id: i64,
+    /// Direction the cursor was issued for; absent in cursors issued before `order`
+    /// existed, which were all descending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    o: Option<SortOrder>,
 }
 
-/// Events, newest first (by earliest capture time; events without dated media last),
-/// optionally filtered by a case-insensitive name substring.
+/// Events by earliest capture time (`order`; events without dated media last in both
+/// directions), optionally filtered by a case-insensitive name substring.
 pub fn list(
     conn: &Connection,
     q: Option<&str>,
+    order: SortOrder,
     limit: u32,
     cursor: Option<&Cursor>,
 ) -> Result<Page<EventInfo>> {
@@ -104,6 +110,16 @@ pub fn list(
                 .map_err(|_| Error::InvalidCursor)
         })
         .transpose()?;
+    if after
+        .as_ref()
+        .is_some_and(|p| p.o.unwrap_or(SortOrder::Desc) != order)
+    {
+        return Err(Error::InvalidCursor);
+    }
+    let (cmp, dir) = match order {
+        SortOrder::Asc => (">", "ASC"),
+        SortOrder::Desc => ("<", "DESC"),
+    };
     let mut sql = String::from(
         "WITH ev AS (SELECT e.id AS id, (SELECT min(s.taken_utc) FROM media s \
              WHERE s.event_id = e.id AND s.trashed_at IS NULL) AS start FROM events e WHERE 1",
@@ -120,17 +136,21 @@ pub fn list(
     sql.push_str(INFO_COLS);
     sql.push_str(", ev.start FROM ev JOIN events e ON e.id = ev.id WHERE 1");
     match after {
-        Some(EventPosition { k: Some(k), id }) => {
-            sql.push_str(" AND (ev.start < ? OR (ev.start = ? AND ev.id < ?) OR ev.start IS NULL)");
+        Some(EventPosition { k: Some(k), id, .. }) => {
+            sql.push_str(&format!(
+                " AND (ev.start {cmp} ? OR (ev.start = ? AND ev.id {cmp} ?) OR ev.start IS NULL)"
+            ));
             params.extend([k.into(), k.into(), id.into()]);
         }
-        Some(EventPosition { k: None, id }) => {
-            sql.push_str(" AND ev.start IS NULL AND ev.id < ?");
+        Some(EventPosition { k: None, id, .. }) => {
+            sql.push_str(&format!(" AND ev.start IS NULL AND ev.id {cmp} ?"));
             params.push(id.into());
         }
         None => {}
     }
-    sql.push_str(" ORDER BY ev.start IS NULL, ev.start DESC, ev.id DESC LIMIT ?");
+    sql.push_str(&format!(
+        " ORDER BY ev.start IS NULL, ev.start {dir}, ev.id {dir} LIMIT ?"
+    ));
     params.push((i64::from(limit) + 1).into());
     let mut stmt = conn.prepare(&sql)?;
     let mut items = stmt
@@ -142,6 +162,7 @@ pub fn list(
             Cursor::encode(&EventPosition {
                 k: e.start.map(Timestamp::as_unix_ms),
                 id: e.id.get(),
+                o: Some(order),
             })
         })
     } else {

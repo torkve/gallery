@@ -9,7 +9,7 @@ use common::*;
 use gallery_db::rusqlite::{Connection, params};
 use gallery_library::query::{self, FilterParams, MediaFilter};
 use gallery_library::{events, tags};
-use gallery_types::api::media::{BucketsQuery, MediaListQuery, MediaSort, SortOrder};
+use gallery_types::api::media::{BucketsQuery, FoldersQuery, MediaListQuery, MediaSort, SortOrder};
 use gallery_types::{EventId, MediaId, RootId, TagId, Timestamp};
 
 const ITEMS: i64 = 50_000;
@@ -117,7 +117,7 @@ fn generate(conn: &Connection, root: RootId) {
         };
         ins.execute(params![
             root,
-            format!("{}/{name}", 2010 + i % 15),
+            format!("{}/{:02}/{name}", 2010 + i % 15, 1 + (i / 15) % 12),
             name,
             utc,
             local,
@@ -140,6 +140,9 @@ fn generate(conn: &Connection, root: RootId) {
     }
     drop(ins);
     drop(tag);
+    // A few missing files (Shotwell's "offline"), so `media_offline` is selective.
+    tx.execute("UPDATE media SET offline = 1 WHERE id % 97 = 0", [])
+        .unwrap();
     tx.execute_batch("ANALYZE").unwrap();
     tx.commit().unwrap();
 }
@@ -209,6 +212,9 @@ fn indexes_are_used_and_queries_are_fast_on_50k_items() {
     let flagged = filter(&conn, |p| p.flagged = Some(true));
     let p = plan(&conn, &flagged, MediaSort::Taken, SortOrder::Desc);
     assert!(p.contains("media_flagged"), "{p}");
+    let offline = filter(&conn, |p| p.offline = Some(true));
+    let p = plan(&conn, &offline, MediaSort::Taken, SortOrder::Desc);
+    assert!(p.contains("media_offline"), "{p}");
     let bbox = filter(&conn, |p| p.bbox = Some("10,40,30,60".parse().unwrap()));
     let p = plan(&conn, &bbox, MediaSort::Taken, SortOrder::Desc);
     assert!(p.contains("VIRTUAL TABLE INDEX"), "R*Tree is searched: {p}");
@@ -285,13 +291,32 @@ fn indexes_are_used_and_queries_are_fast_on_50k_items() {
         query::buckets(&conn, &BucketsQuery::default()).unwrap()
     });
     assert!(b.buckets.len() > 100);
+    let f = timed("folder tree", || {
+        query::folders(&conn, &FoldersQuery::default()).unwrap()
+    });
+    // 15 years × 12 months, the years and the root.
+    assert_eq!(f.folders.len(), 15 * 12 + 15 + 1);
+    let page = timed("folder page", || {
+        query::list_media(
+            &conn,
+            &MediaListQuery {
+                folder_root: Some(root),
+                folder: Some("2017/05".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    });
+    assert_eq!(page.items.len(), 100);
     let t = timed("tag tree", || tags::list(&conn).unwrap());
     assert_eq!(t.len(), 260);
     assert!(t[0].total_count >= t[0].media_count);
-    let e = timed("events", || events::list(&conn, None, 100, None).unwrap());
+    let e = timed("events", || {
+        events::list(&conn, None, SortOrder::Desc, 100, None).unwrap()
+    });
     assert_eq!(e.items.len(), 100);
     timed("event search", || {
-        events::list(&conn, Some("ДАЧА"), 100, None).unwrap()
+        events::list(&conn, Some("ДАЧА"), SortOrder::Desc, 100, None).unwrap()
     });
 }
 

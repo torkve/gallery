@@ -10,8 +10,8 @@ use gallery_types::api::common::{BulkResult, Cursor, MAX_SELECTION};
 use gallery_types::api::events::{EventInfo, UpdateEventRequest};
 use gallery_types::api::media::{
     BucketsQuery, BucketsResponse, BulkOp, DownloadVariant, DuplicateGroup, EditsResponse,
-    ExportOptions, MEDIA_TAGS_MAX_IDS, MediaDetail, MediaListQuery, MediaSummary, MediaTags,
-    UpdateMediaRequest,
+    ExportOptions, FoldersQuery, FoldersResponse, MEDIA_TAGS_MAX_IDS, MediaDetail, MediaListQuery,
+    MediaSummary, MediaTags, SortOrder, UpdateMediaRequest,
 };
 use gallery_types::api::rolls::ImportRoll;
 use gallery_types::api::searches::{CreateSearchRequest, SavedSearch, UpdateSearchRequest};
@@ -135,6 +135,11 @@ impl Library {
         self.db.read(move |tx| query::buckets(tx, &q)).await
     }
 
+    /// `GET /media/folders`.
+    pub async fn folders(&self, q: FoldersQuery) -> Result<FoldersResponse> {
+        self.db.read(move |tx| query::folders(tx, &q)).await
+    }
+
     /// `GET /media/{id}`.
     pub async fn detail(&self, id: MediaId) -> Result<MediaDetail> {
         self.db.read(move |tx| media::detail(tx, id)).await
@@ -163,6 +168,7 @@ impl Library {
         check_selection(&ids)?;
         let ids = dedup_preserving(&ids);
         let mut total = BulkOutcome::default();
+        let queues_jobs = matches!(op, BulkOp::Enhance);
         let op = Arc::new(op);
         for chunk in ids.chunks(WRITE_CHUNK) {
             let chunk = chunk.to_vec();
@@ -173,6 +179,9 @@ impl Library {
                 .write(move |tx| media::bulk(tx, &chunk, &op, &tz, now))
                 .await?;
             total.extend(o);
+        }
+        if queues_jobs {
+            self.db.notify_jobs();
         }
         Ok(bulk_result(total))
     }
@@ -441,13 +450,29 @@ impl Library {
         kind: DerivativeKind,
         unedited: bool,
     ) -> Result<DerivativeRequest> {
-        let (detail, current, live) = self
+        Ok(self
+            .derivative_request_with(id, kind, unedited, |_| Ok(()))
+            .await?
+            .0)
+    }
+
+    /// Like [`Library::derivative_request`], also returning what `extra` reads in the
+    /// same read transaction.
+    async fn derivative_request_with<T: Send + 'static>(
+        &self,
+        id: MediaId,
+        kind: DerivativeKind,
+        unedited: bool,
+        extra: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T> + Send + 'static,
+    ) -> Result<(DerivativeRequest, T)> {
+        let (detail, current, live, extra) = self
             .db
             .read(move |tx| {
                 Ok::<_, Error>((
                     media::detail(tx, id)?,
                     media::current_file(tx, id)?,
                     media::live_movie(tx, id)?,
+                    extra(tx)?,
                 ))
             })
             .await?;
@@ -461,7 +486,7 @@ impl Library {
                 None => return Err(Error::invalid("id", "not a video or Live Photo")),
             }
         }
-        Ok(DerivativeRequest {
+        let req = DerivativeRequest {
             media_id: id,
             kind,
             edits_rev: detail.summary.edits_rev,
@@ -469,7 +494,8 @@ impl Library {
             unedited,
             source: source.location,
             detail: Box::new(detail),
-        })
+        };
+        Ok((req, extra))
     }
 
     /// Asks the derivative producer for `kind` of item `id`; also returns the item's
@@ -500,16 +526,32 @@ impl Library {
     /// `POST /media/{id}/edits/enhance`: Shotwell's auto-enhance adjustments computed
     /// from the unedited current file (photos only).
     pub async fn enhance(&self, id: MediaId) -> Result<Adjustments> {
-        let req = self
-            .derivative_request(id, DerivativeKind::Preview { webp: false }, true)
+        let (_, adjustments) = self.enhance_raw(id).await?;
+        adjustments.map_err(derivative_error)
+    }
+
+    /// Like [`Library::enhance`], also returning the source the request was built from
+    /// (read in the same transaction) and keeping the producer's error apart (the
+    /// `enhance` job tells a permanent failure from a transient one).
+    pub(crate) async fn enhance_raw(
+        &self,
+        id: MediaId,
+    ) -> Result<(
+        media::EnhanceSource,
+        std::result::Result<Adjustments, DerivativeError>,
+    )> {
+        let (req, from) = self
+            .derivative_request_with(
+                id,
+                DerivativeKind::Preview { webp: false },
+                true,
+                move |tx| media::enhance_source(tx, id)?.ok_or(Error::NotFound("media")),
+            )
             .await?;
         if req.detail.summary.kind != MediaKind::Photo {
             return Err(Error::invalid("id", "not a photo"));
         }
-        self.derivatives
-            .enhance(req)
-            .await
-            .map_err(derivative_error)
+        Ok((from, self.derivatives.enhance(req).await))
     }
 
     /// `POST /media/{id}/render-preview`: renders an unsaved edit state (photos only),
@@ -651,11 +693,12 @@ impl Library {
     pub async fn list_events(
         &self,
         q: Option<String>,
+        order: SortOrder,
         limit: u32,
         cursor: Option<Cursor>,
     ) -> Result<Page<EventInfo>> {
         self.db
-            .read(move |tx| events::list(tx, q.as_deref(), limit, cursor.as_ref()))
+            .read(move |tx| events::list(tx, q.as_deref(), order, limit, cursor.as_ref()))
             .await
     }
 

@@ -95,6 +95,7 @@ sync — are specified in [PROTOCOL.md](PROTOCOL.md). JSON Schemas of every type
 | `GET` | [`/admin/import-report`](#route-get-admin-import-report) | role ≥ admin | Report of the last Shotwell import |
 | `GET` | [`/media`](#route-get-media) | role ≥ viewer | List media (filters, sort, keyset pagination) |
 | `GET` | [`/media/buckets`](#route-get-media-buckets) | role ≥ viewer | Counts per month/day for the timeline scrubber |
+| `GET` | [`/media/folders`](#route-get-media-folders) | role ≥ viewer | Directory tree of the library roots with item counts |
 | `GET` | [`/media/tags`](#route-get-media-tags) | role ≥ viewer | Explicitly attached tags of many media at once |
 | `GET` | [`/media/{id}`](#route-get-media-id) | role ≥ viewer | Media detail |
 | `PATCH` | [`/media/{id}`](#route-patch-media-id) | role ≥ editor | Update title, comment, rating, flag, hidden, time, location, developer, current file |
@@ -120,7 +121,7 @@ sync — are specified in [PROTOCOL.md](PROTOCOL.md). JSON Schemas of every type
 | `POST` | [`/export/tickets`](#route-post-export-tickets) | role ≥ viewer | Prepare a ZIP export for a plain browser download |
 | `GET` | [`/export/tickets/{ticket}`](#route-get-export-tickets-ticket) | role ≥ viewer | Stream a prepared ZIP export (redeems the ticket) |
 | `GET` | [`/duplicates`](#route-get-duplicates) | role ≥ viewer | Groups of media with identical content |
-| `GET` | [`/events`](#route-get-events) | role ≥ viewer | List events, newest first |
+| `GET` | [`/events`](#route-get-events) | role ≥ viewer | List events, newest first (`order=asc`: oldest first) |
 | `POST` | [`/events`](#route-post-events) | role ≥ editor | Create an event from a selection |
 | `GET` | [`/events/{id}`](#route-get-events-id) | role ≥ viewer | Get an event |
 | `PATCH` | [`/events/{id}`](#route-patch-events-id) | role ≥ editor | Rename / comment |
@@ -1540,6 +1541,55 @@ Example response (`200`):
 }
 ```
 
+<a id="route-get-media-folders"></a>
+### `GET /api/v1/media/folders`
+
+Directory tree of the library roots with item counts
+
+- **Auth:** role ≥ viewer
+- **Query:** [`FoldersQuery`](#type-foldersquery)
+- **Response:** `200`, `application/json` [`FoldersResponse`](#type-foldersresponse)
+- **Notes:** Lists every directory holding media that match the filters, its ancestors and one `""` entry per root; `count` is direct, `total` includes subdirectories. Paths are relative to the root (absolute root paths are never sent). Browse a directory with `GET /media?folder_root=&folder=&subfolders=`.
+
+Example request:
+
+```http
+GET /api/v1/media/folders?kind=photo
+```
+
+Example response (`200`):
+
+```json
+{
+  "folders": [
+    {
+      "root": 1,
+      "path": "",
+      "count": 0,
+      "total": 440
+    },
+    {
+      "root": 1,
+      "path": "2024",
+      "count": 0,
+      "total": 440
+    },
+    {
+      "root": 1,
+      "path": "2024/04",
+      "count": 128,
+      "total": 128
+    },
+    {
+      "root": 1,
+      "path": "2024/05",
+      "count": 312,
+      "total": 312
+    }
+  ]
+}
+```
+
 <a id="route-get-media-tags"></a>
 ### `GET /api/v1/media/tags`
 
@@ -2813,7 +2863,7 @@ Example response (`200`):
 <a id="route-get-events"></a>
 ### `GET /api/v1/events`
 
-List events, newest first
+List events, newest first (`order=asc`: oldest first)
 
 - **Auth:** role ≥ viewer
 - **Query:** [`EventListQuery`](#type-eventlistquery)
@@ -5757,6 +5807,36 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
       ],
       "description": "`true` lists only items without capture time, `false` only items with one."
     },
+    "offline": {
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "description": "`true` lists only items whose master file is missing from disk, `false`\nonly items whose file is present."
+    },
+    "folder_root": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int64",
+      "minimum": 1,
+      "description": "Only media in a directory of this library root (see `folder`; alone it means\nthe root's top directory)."
+    },
+    "folder": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Directory relative to `folder_root` (`2024/05`, no leading or trailing `/`;\nrequires `folder_root`)."
+    },
+    "subfolders": {
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "description": "With `folder_root`: include subdirectories (default `false`)."
+    },
     "local_from": {
       "type": [
         "string",
@@ -6232,6 +6312,49 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
         "op"
       ],
       "description": "Remove all edits."
+    },
+    {
+      "type": "object",
+      "properties": {
+        "op": {
+          "type": "string",
+          "const": "set_adjustments"
+        },
+        "args": {
+          "type": "object",
+          "properties": {
+            "adjustments": {
+              "description": "Adjustments (`null` clears).",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Adjustments"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "op",
+        "args"
+      ],
+      "description": "Replace colour adjustments, keeping geometry; `null` clears (videos are skipped)."
+    },
+    {
+      "type": "object",
+      "properties": {
+        "op": {
+          "type": "string",
+          "const": "enhance"
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "description": "Queues auto-enhance per photo (videos are skipped); `affected` = queued. Each\nphoto's computed adjustments replace its colour adjustments, keeping geometry;\nresults arrive via `/changes`."
     }
   ],
   "description": "`POST /media/bulk`: `{\"media\": [...], \"op\": \"...\", \"args\": {...}}`."
@@ -8216,6 +8339,17 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
       ],
       "description": "Name substring (case-insensitive)."
     },
+    "order": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SortOrder"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Direction by earliest capture time (default `desc`); events without dated media\ncome last in both directions."
+    },
     "limit": {
       "type": [
         "integer",
@@ -8234,7 +8368,7 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
       "description": "Cursor."
     }
   },
-  "description": "`GET /events` query (newest first)."
+  "description": "`GET /events` query (newest first unless `order=asc`)."
 }
 ```
 
@@ -8928,6 +9062,272 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
     }
   ],
   "description": "Mirror axis."
+}
+```
+
+<a id="type-folderentry"></a>
+### `FolderEntry`
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "root": {
+      "type": "integer",
+      "format": "int64",
+      "minimum": 1,
+      "description": "Library root."
+    },
+    "path": {
+      "type": "string",
+      "description": "Directory relative to the root (`\"\"` = the root itself)."
+    },
+    "count": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "description": "Matching media directly in this directory."
+    },
+    "total": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "description": "Matching media in this directory and all its subdirectories."
+    }
+  },
+  "required": [
+    "root",
+    "path",
+    "count",
+    "total"
+  ],
+  "description": "A directory of a library root that holds matching media (directly or below it)."
+}
+```
+
+<a id="type-foldersquery"></a>
+### `FoldersQuery`
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "event": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int64",
+      "minimum": 1,
+      "description": "Only media of this event."
+    },
+    "tag": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int64",
+      "minimum": 1,
+      "description": "Only media with this tag or any of its descendants."
+    },
+    "person": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int64",
+      "minimum": 1,
+      "description": "Only media showing this person (confirmed faces)."
+    },
+    "rating_min": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": -1,
+      "maximum": 5,
+      "description": "Minimum rating (−1…5)."
+    },
+    "flagged": {
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "description": "Flag state."
+    },
+    "kind": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/KindFilter"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Kind (`photo`, `video`, `raw`)."
+    },
+    "from": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date-time",
+      "description": "Captured at or after (RFC 3339)."
+    },
+    "to": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date-time",
+      "description": "Captured before (RFC 3339)."
+    },
+    "bbox": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Located inside `min_lon,min_lat,max_lon,max_lat`.",
+      "examples": [
+        "30.2,59.8,30.5,60.0"
+      ]
+    },
+    "place": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int64",
+      "minimum": 1,
+      "description": "Reverse-geocoded to this place."
+    },
+    "q": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Free text (title, comment, tags, event, file name, people, place)."
+    },
+    "search": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int64",
+      "minimum": 1,
+      "description": "Apply a saved search."
+    },
+    "trash": {
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "description": "`true` lists only trashed items; default lists only non-trashed."
+    },
+    "hidden": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/HiddenFilter"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "`true` includes hidden items, `only` lists only hidden items; default\n(`false`) excludes them."
+    },
+    "roll": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int64",
+      "minimum": 1,
+      "description": "Only media of this import roll."
+    },
+    "undated": {
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "description": "`true` lists only items without capture time, `false` only items with one."
+    },
+    "offline": {
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "description": "`true` lists only items whose master file is missing from disk, `false`\nonly items whose file is present."
+    },
+    "folder_root": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int64",
+      "minimum": 1,
+      "description": "Only media in a directory of this library root (see `folder`; alone it means\nthe root's top directory)."
+    },
+    "folder": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Directory relative to `folder_root` (`2024/05`, no leading or trailing `/`;\nrequires `folder_root`)."
+    },
+    "subfolders": {
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "description": "With `folder_root`: include subdirectories (default `false`)."
+    },
+    "local_from": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date",
+      "description": "Captured on or after this local calendar day (`YYYY-MM-DD` of the wall-clock\ncapture time, the day `/media/buckets` counts by)."
+    },
+    "local_to": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date",
+      "description": "Captured before this local calendar day (exclusive; `local_from=2024-05-01&\nlocal_to=2024-06-01` is the bucket `2024-05`)."
+    },
+    "query": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Further criteria: a saved-search AST (`SearchQuery`, see `/searches`) as JSON\ntext, ANDed with the other filters (`query={\"op\":\"no_event\"}`, URL-encoded)."
+    }
+  },
+  "description": "`GET /media/folders` query: the filters restrict which media are counted."
+}
+```
+
+<a id="type-foldersresponse"></a>
+### `FoldersResponse`
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "folders": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/FolderEntry"
+      },
+      "description": "Every directory with matching media, plus its ancestors and one `\"\"` entry per\nroot, in tree pre-order (by root, then path segment by segment)."
+    }
+  },
+  "required": [
+    "folders"
+  ],
+  "description": "`GET /media/folders` response."
 }
 ```
 
@@ -9748,6 +10148,36 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
       ],
       "description": "`true` lists only items without capture time, `false` only items with one."
     },
+    "offline": {
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "description": "`true` lists only items whose master file is missing from disk, `false`\nonly items whose file is present."
+    },
+    "folder_root": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int64",
+      "minimum": 1,
+      "description": "Only media in a directory of this library root (see `folder`; alone it means\nthe root's top directory)."
+    },
+    "folder": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Directory relative to `folder_root` (`2024/05`, no leading or trailing `/`;\nrequires `folder_root`)."
+    },
+    "subfolders": {
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "description": "With `folder_root`: include subdirectories (default `false`)."
+    },
     "local_from": {
       "type": [
         "string",
@@ -10479,6 +10909,36 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
         "null"
       ],
       "description": "`true` lists only items without capture time, `false` only items with one."
+    },
+    "offline": {
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "description": "`true` lists only items whose master file is missing from disk, `false`\nonly items whose file is present."
+    },
+    "folder_root": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int64",
+      "minimum": 1,
+      "description": "Only media in a directory of this library root (see `folder`; alone it means\nthe root's top directory)."
+    },
+    "folder": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Directory relative to `folder_root` (`2024/05`, no leading or trailing `/`;\nrequires `folder_root`)."
+    },
+    "subfolders": {
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "description": "With `folder_root`: include subdirectories (default `false`)."
     },
     "local_from": {
       "type": [
@@ -12767,6 +13227,24 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
       "properties": {
         "op": {
           "type": "string",
+          "const": "offline"
+        },
+        "value": {
+          "type": "boolean",
+          "description": "Wanted state."
+        }
+      },
+      "required": [
+        "op",
+        "value"
+      ],
+      "description": "Whether the master file is missing from disk (Shotwell's \"missing files\")."
+    },
+    {
+      "type": "object",
+      "properties": {
+        "op": {
+          "type": "string",
           "const": "modified"
         },
         "value": {
@@ -13031,6 +13509,36 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
         "roll"
       ],
       "description": "Imported in an import roll."
+    },
+    {
+      "type": "object",
+      "properties": {
+        "op": {
+          "type": "string",
+          "const": "folder"
+        },
+        "root": {
+          "type": "integer",
+          "format": "int64",
+          "minimum": 1,
+          "description": "The library root."
+        },
+        "path": {
+          "type": "string",
+          "description": "Directory relative to the root, `/`-separated, without leading or trailing\n`/`; `\"\"` is the root itself."
+        },
+        "recursive": {
+          "type": "boolean",
+          "description": "Include the directory's subdirectories.",
+          "default": false
+        }
+      },
+      "required": [
+        "op",
+        "root",
+        "path"
+      ],
+      "description": "Master file in a directory of a library root."
     }
   ],
   "description": "A boolean search expression over media."

@@ -12,6 +12,8 @@
 //! so every phase is an index range scan and "items without capture time" come last
 //! in both directions.
 
+use std::collections::BTreeMap;
+
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params_from_iter};
 use serde::{Deserialize, Serialize};
@@ -20,14 +22,14 @@ use gallery_types::api::Page;
 use gallery_types::api::common::{Cursor, effective_limit};
 use gallery_types::api::map::MapClustersQuery;
 use gallery_types::api::media::{
-    Bucket, BucketBy, BucketsQuery, BucketsResponse, HiddenFilter, MediaListQuery, MediaSort,
-    MediaSummary, SortOrder,
+    Bucket, BucketBy, BucketsQuery, BucketsResponse, FolderEntry, FoldersQuery, FoldersResponse,
+    HiddenFilter, MediaListQuery, MediaSort, MediaSummary, SortOrder,
 };
 use gallery_types::search::{Cmp, DateCmp, KindFilter, ModifiedChange, TextField, TextMode};
 use gallery_types::tags::name_key;
 use gallery_types::{
-    BBox, EventId, ImportRollId, LocalDate, PersonId, PlaceId, Rating, SavedSearchId, SearchQuery,
-    TagId, Timestamp,
+    BBox, EventId, ImportRollId, LocalDate, PersonId, PlaceId, Rating, RootId, SavedSearchId,
+    SearchQuery, TagId, Timestamp,
 };
 
 use crate::error::{Error, Result};
@@ -98,6 +100,14 @@ pub struct FilterParams {
     pub roll: Option<ImportRollId>,
     /// `true` = only items without capture time, `false` = only items with one.
     pub undated: Option<bool>,
+    /// `true` = only items whose master file is missing, `false` = only present ones.
+    pub offline: Option<bool>,
+    /// Library root of the folder filter.
+    pub folder_root: Option<RootId>,
+    /// Directory relative to `folder_root` (`None` = the root's top directory).
+    pub folder: Option<String>,
+    /// Include subdirectories of the folder.
+    pub subfolders: Option<bool>,
     /// Local capture day lower bound (inclusive).
     pub local_from: Option<LocalDate>,
     /// Local capture day upper bound (exclusive).
@@ -127,6 +137,10 @@ macro_rules! filter_params_from {
                     hidden: q.hidden,
                     roll: q.roll,
                     undated: q.undated,
+                    offline: q.offline,
+                    folder_root: q.folder_root,
+                    folder: q.folder.clone(),
+                    subfolders: q.subfolders,
                     local_from: q.local_from,
                     local_to: q.local_to,
                     query: q.query.clone(),
@@ -139,6 +153,7 @@ macro_rules! filter_params_from {
 filter_params_from!(MediaListQuery);
 filter_params_from!(BucketsQuery);
 filter_params_from!(MapClustersQuery);
+filter_params_from!(FoldersQuery);
 
 /// A resolved filter: the AST plus the conditions the AST cannot express.
 #[derive(Debug, Clone, PartialEq)]
@@ -233,6 +248,25 @@ impl MediaFilter {
                     of: Box::new(unset),
                 }
             });
+        }
+        if let Some(value) = p.offline {
+            of.push(SearchQuery::Offline { value });
+        }
+        match (p.folder_root, &p.folder) {
+            (Some(root), path) => {
+                let node = SearchQuery::Folder {
+                    root,
+                    path: path.clone().unwrap_or_default(),
+                    recursive: p.subfolders.unwrap_or(false),
+                };
+                node.validate()
+                    .map_err(|e| Error::invalid("folder", e.reason))?;
+                of.push(node);
+            }
+            (None, Some(_)) => {
+                return Err(Error::invalid("folder_root", "required with `folder`"));
+            }
+            (None, None) => {}
         }
         if let Some(json) = &p.query {
             of.push(parse_query_param(json)?);
@@ -401,6 +435,15 @@ pub fn compile(q: &SearchQuery, out: &mut SqlBuf) {
                 "m.flagged = 0"
             });
         }
+        SearchQuery::Offline { value } => {
+            // A literal (not a parameter) lets the planner use the partial index
+            // `media_offline`.
+            out.push(if *value {
+                "m.offline = 1"
+            } else {
+                "m.offline = 0"
+            });
+        }
         SearchQuery::Modified { value } => {
             if !value {
                 out.push("NOT ");
@@ -523,7 +566,37 @@ pub fn compile(q: &SearchQuery, out: &mut SqlBuf) {
         SearchQuery::Roll { roll } => {
             out.push("m.import_roll_id = ").param(roll.get());
         }
+        SearchQuery::Folder {
+            root,
+            path,
+            recursive,
+        } => compile_folder(*root, path, *recursive, out),
     }
+}
+
+/// `rel_path` compares with BINARY collation, so the subtree of `P` is the range
+/// `[P + "/", P + "0")` (`'0'` follows `'/'`), served by the `(root_id, rel_path)`
+/// index. Direct children have no further `/` after the prefix; `substr` counts
+/// characters, not bytes.
+fn compile_folder(root: RootId, path: &str, recursive: bool, out: &mut SqlBuf) {
+    out.push("(m.root_id = ").param(root.get());
+    if path.is_empty() {
+        if !recursive {
+            out.push(" AND instr(m.rel_path, '/') = 0");
+        }
+    } else {
+        out.push(" AND m.rel_path >= ")
+            .param(format!("{path}/"))
+            .push(" AND m.rel_path < ")
+            .param(format!("{path}0"));
+        if !recursive {
+            let after = i64::try_from(path.chars().count() + 2).unwrap_or(i64::MAX);
+            out.push(" AND instr(substr(m.rel_path, ")
+                .param(after)
+                .push("), '/') = 0");
+        }
+    }
+    out.push(")");
 }
 
 fn compile_taken(
@@ -942,6 +1015,59 @@ pub fn buckets(conn: &Connection, q: &BucketsQuery) -> Result<BucketsResponse> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(BucketsResponse { by, buckets })
+}
+
+/// `GET /media/folders`: the directories holding media that match the filters, with
+/// direct and subtree counts, their ancestors and one `""` entry per root, in tree
+/// pre-order.
+pub fn folders(conn: &Connection, q: &FoldersQuery) -> Result<FoldersResponse> {
+    sqlfn::register(conn)?;
+    let filter = MediaFilter::resolve(conn, &FilterParams::from(q))?;
+    let mut sql = SqlBuf::default();
+    // `rtrim` with every non-`/` character of the path strips the file name.
+    sql.push(
+        "SELECT m.root_id, rtrim(m.rel_path, replace(m.rel_path, '/', '')) AS dir, count(*) \
+         FROM media m WHERE ",
+    );
+    filter.to_sql(&mut sql)?;
+    sql.push(" GROUP BY m.root_id, dir");
+    let mut stmt = conn.prepare(&sql.sql)?;
+    let rows = stmt.query_map(params_from_iter(sql.params.iter()), |r| {
+        Ok((
+            r.get::<_, RootId>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    })?;
+    // Keyed by path segments, so a directory sorts right before its subdirectories.
+    let mut tree: BTreeMap<(RootId, Vec<String>), (u64, u64)> = BTreeMap::new();
+    for row in rows {
+        let (root, dir, n) = row?;
+        let n = u64::try_from(n).unwrap_or(0);
+        let dir = dir.strip_suffix('/').unwrap_or(&dir);
+        let segments: Vec<String> = if dir.is_empty() {
+            Vec::new()
+        } else {
+            dir.split('/').map(str::to_owned).collect()
+        };
+        for depth in 0..=segments.len() {
+            let entry = tree.entry((root, segments[..depth].to_vec())).or_default();
+            entry.1 += n;
+            if depth == segments.len() {
+                entry.0 += n;
+            }
+        }
+    }
+    let folders = tree
+        .into_iter()
+        .map(|((root, segments), (count, total))| FolderEntry {
+            root,
+            path: segments.join("/"),
+            count,
+            total,
+        })
+        .collect();
+    Ok(FoldersResponse { folders })
 }
 
 /// Ids of every media item matching `filter` (bulk actions over a search result),

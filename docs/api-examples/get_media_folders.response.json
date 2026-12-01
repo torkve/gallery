@@ -1,0 +1,28 @@
+{
+  "folders": [
+    {
+      "root": 1,
+      "path": "",
+      "count": 0,
+      "total": 440
+    },
+    {
+      "root": 1,
+      "path": "2024",
+      "count": 0,
+      "total": 440
+    },
+    {
+      "root": 1,
+      "path": "2024/04",
+      "count": 128,
+      "total": 128
+    },
+    {
+      "root": 1,
+      "path": "2024/05",
+      "count": 312,
+      "total": 312
+    }
+  ]
+}

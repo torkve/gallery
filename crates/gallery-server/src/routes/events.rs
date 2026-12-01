@@ -9,6 +9,7 @@ use gallery_types::EventId;
 use gallery_types::api::Page;
 use gallery_types::api::common::effective_limit;
 use gallery_types::api::events::*;
+use gallery_types::api::media::SortOrder;
 
 use crate::auth::RequireRole;
 use crate::auth::roles::{Editor, Viewer};
@@ -36,7 +37,10 @@ async fn list(
 ) -> ApiResult<Json<Page<EventInfo>>> {
     let limit = effective_limit(q.limit);
     Ok(Json(
-        state.library().list_events(q.q, limit, q.cursor).await?,
+        state
+            .library()
+            .list_events(q.q, q.order.unwrap_or(SortOrder::Desc), limit, q.cursor)
+            .await?,
     ))
 }
 

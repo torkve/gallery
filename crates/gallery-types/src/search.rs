@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::InvalidValue;
 use crate::geo::BBox;
-use crate::ids::{EventId, ImportRollId, PersonId, PlaceId, TagId};
+use crate::ids::{EventId, ImportRollId, PersonId, PlaceId, RootId, TagId};
 use crate::media::{MediaFormat, Rating};
 use crate::time::LocalDate;
 
@@ -21,6 +21,8 @@ use crate::time::LocalDate;
 pub const MAX_DEPTH: usize = 16;
 /// Maximum number of nodes accepted by [`SearchQuery::validate`].
 pub const MAX_NODES: usize = 256;
+/// Longest accepted [`SearchQuery::Folder`] path, in characters.
+pub const MAX_FOLDER_PATH_CHARS: usize = 1024;
 
 /// A boolean search expression over media.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -64,6 +66,11 @@ pub enum SearchQuery {
     },
     /// Flag state.
     Flagged {
+        /// Wanted state.
+        value: bool,
+    },
+    /// Whether the master file is missing from disk (Shotwell's "missing files").
+    Offline {
         /// Wanted state.
         value: bool,
     },
@@ -139,6 +146,17 @@ pub enum SearchQuery {
     Roll {
         /// The roll.
         roll: ImportRollId,
+    },
+    /// Master file in a directory of a library root.
+    Folder {
+        /// The library root.
+        root: RootId,
+        /// Directory relative to the root, `/`-separated, without leading or trailing
+        /// `/`; `""` is the root itself.
+        path: String,
+        /// Include the directory's subdirectories.
+        #[serde(default)]
+        recursive: bool,
     },
 }
 
@@ -277,6 +295,18 @@ impl SearchQuery {
                     ))
                 }
             }
+            Self::Folder { path, .. } => {
+                if path.chars().count() > MAX_FOLDER_PATH_CHARS {
+                    Err(InvalidValue::new("SearchQuery", "folder path is too long"))
+                } else if path.starts_with('/') || path.ends_with('/') || path.contains("//") {
+                    Err(InvalidValue::new(
+                        "SearchQuery",
+                        "folder path must be relative, without empty segments or a trailing `/`",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
             _ => Ok(()),
         }
     }
@@ -307,6 +337,7 @@ mod tests {
                     until: Some("2020-12-31".parse().unwrap()),
                 },
                 SearchQuery::Untagged,
+                SearchQuery::Offline { value: true },
             ],
         };
         q.validate().unwrap();
@@ -317,6 +348,7 @@ mod tests {
             serde_json::json!({"op":"rating","cmp":"gte","value":3})
         );
         assert_eq!(v["of"][3], serde_json::json!({"op":"untagged"}));
+        assert_eq!(v["of"][4], serde_json::json!({"op":"offline","value":true}));
         assert_eq!(serde_json::from_value::<SearchQuery>(v).unwrap(), q);
     }
 
@@ -328,6 +360,41 @@ mod tests {
             SearchQuery::Tag {
                 tag: TagId(4),
                 descendants: true
+            }
+        );
+    }
+
+    #[test]
+    fn folder_paths() {
+        let folder = |path: &str| SearchQuery::Folder {
+            root: RootId(1),
+            path: path.into(),
+            recursive: false,
+        };
+        for ok in ["", "2024", "2024/05", "Дача/Лето 2024"] {
+            assert!(folder(ok).validate().is_ok(), "{ok:?}");
+        }
+        for bad in ["/2024", "2024/", "2024//05", "/"] {
+            assert!(folder(bad).validate().is_err(), "{bad:?}");
+        }
+        assert!(
+            folder(&"я".repeat(MAX_FOLDER_PATH_CHARS))
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            folder(&"я".repeat(MAX_FOLDER_PATH_CHARS + 1))
+                .validate()
+                .is_err()
+        );
+        let q: SearchQuery =
+            serde_json::from_str(r#"{"op":"folder","root":1,"path":"2024"}"#).unwrap();
+        assert_eq!(
+            q,
+            SearchQuery::Folder {
+                root: RootId(1),
+                path: "2024".into(),
+                recursive: false
             }
         );
     }

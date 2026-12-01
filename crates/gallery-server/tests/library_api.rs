@@ -268,6 +268,62 @@ async fn media_listing_filters_pages_and_buckets() {
     lib.check_roles("GET", "/api/v1/media/buckets", None, "viewer")
         .await;
 
+    // Folders: the tree with direct and subtree counts, and browsing one directory.
+    let root = lib.root_id.0;
+    let tree = ok(&lib.get("viewer", "/api/v1/media/folders").await);
+    assert_eq!(
+        tree,
+        json!({"folders": [
+            {"root": root, "path": "", "count": 0, "total": 2},
+            {"root": root, "path": "2024", "count": 0, "total": 2},
+            {"root": root, "path": "2024/05", "count": 0, "total": 2},
+            {"root": root, "path": "2024/05/17", "count": 1, "total": 1},
+            {"root": root, "path": "2024/05/18", "count": 1, "total": 1}
+        ]})
+    );
+    let tree = ok(&lib.get("viewer", "/api/v1/media/folders?hidden=only").await);
+    assert_eq!(
+        tree["folders"],
+        json!([{"root": root, "path": "", "count": 1, "total": 1}])
+    );
+    let day = ok(&lib
+        .get(
+            "viewer",
+            &format!("/api/v1/media?folder_root={root}&folder=2024%2F05%2F17"),
+        )
+        .await);
+    assert_eq!(ids(&day), [a.0]);
+    let month = ok(&lib
+        .get(
+            "viewer",
+            &format!("/api/v1/media?folder_root={root}&folder=2024/05&subfolders=true"),
+        )
+        .await);
+    assert_eq!(ids(&month), [b.0, a.0]);
+    let direct = ok(&lib
+        .get(
+            "viewer",
+            &format!("/api/v1/media?folder_root={root}&folder=2024/05"),
+        )
+        .await);
+    assert_eq!(ids(&direct), Vec::<i64>::new());
+    for bad in [
+        "/api/v1/media?folder=2024".to_owned(),
+        format!("/api/v1/media?folder_root={root}&folder=2024/"),
+        "/api/v1/media/folders?folder=2024".to_owned(),
+    ] {
+        let r = lib.get("viewer", &bad).await;
+        expect_error(
+            &r,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ErrorCode::ValidationFailed,
+        );
+    }
+    let r = lib.get("viewer", "/api/v1/media?folder_root=0").await;
+    expect_error(&r, StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
+    lib.check_roles("GET", "/api/v1/media/folders", None, "viewer")
+        .await;
+
     // Detail.
     let d = ok(&lib.get("viewer", &format!("/api/v1/media/{}", a.0)).await);
     assert_eq!(d["title"], "Дача на Неве");
@@ -442,6 +498,52 @@ async fn bulk_operations_are_chunked_and_validated() {
         StatusCode::UNPROCESSABLE_ENTITY,
         ErrorCode::ValidationFailed,
     );
+
+    // Pasting colour adjustments: videos are skipped, out-of-range values refused.
+    let v = lib
+        .add("v.mp4", b"v", |f| MediaFixture {
+            kind: MediaKind::Video,
+            format: MediaFormat::Mp4,
+            ..f
+        })
+        .await;
+    let paste = |adj: Value| json!({"media": [a.0, b.0, v.0], "op": "set_adjustments", "args": {"adjustments": adj}});
+    let r = ok(&lib
+        .call(
+            "editor",
+            "POST",
+            "/api/v1/media/bulk",
+            Some(paste(json!({"exposure": 2.0}))),
+        )
+        .await);
+    assert_eq!(r["affected"], 2);
+    assert_eq!(r["skipped"], json!([v.0]));
+    let d = ok(&lib.get("viewer", &format!("/api/v1/media/{}", a.0)).await);
+    assert_eq!(d["edits"]["adjustments"]["exposure"], 2.0);
+    let r = lib
+        .call(
+            "editor",
+            "POST",
+            "/api/v1/media/bulk",
+            Some(paste(json!({"exposure": 99.0}))),
+        )
+        .await;
+    expect_error(
+        &r,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        ErrorCode::ValidationFailed,
+    );
+    let r = ok(&lib
+        .call(
+            "editor",
+            "POST",
+            "/api/v1/media/bulk",
+            Some(paste(Value::Null)),
+        )
+        .await);
+    assert_eq!(r["affected"], 2);
+    let d = ok(&lib.get("viewer", &format!("/api/v1/media/{}", a.0)).await);
+    assert!(d["edits"].is_null(), "{d}");
 }
 
 #[tokio::test]
@@ -726,6 +828,22 @@ async fn originals_and_downloads_support_ranges_and_validators() {
     expect_error(&r, StatusCode::CONFLICT, ErrorCode::MediaOffline);
     let r = lib.get_with("/api/v1/media/999/original", &[]).await;
     expect_error(&r, StatusCode::NOT_FOUND, ErrorCode::NotFound);
+
+    // The "missing files" view lists what reconcile marked offline.
+    let b = lib.add("2024/05/Лето 2.jpg", b"b", |f| f).await;
+    lib.app
+        .state()
+        .db()
+        .write(move |tx| {
+            tx.execute("UPDATE media SET offline = 1 WHERE id = ?1", [a.0])
+                .map_err(gallery_db::Error::from)
+        })
+        .await
+        .unwrap();
+    let missing = ok(&lib.get("viewer", "/api/v1/media?offline=true").await);
+    assert_eq!(ids(&missing), [a.0]);
+    let present = ok(&lib.get("viewer", "/api/v1/media?offline=false").await);
+    assert_eq!(ids(&present), [b.0]);
 }
 
 #[tokio::test]
@@ -975,6 +1093,10 @@ async fn events_routes() {
         .await;
     let list = ok(&lib.get("viewer", "/api/v1/events").await);
     assert_eq!(ids(&list), [e2_id, e1_id], "newest first");
+    let asc = ok(&lib.get("viewer", "/api/v1/events?order=asc").await);
+    assert_eq!(ids(&asc), [e1_id, e2_id], "oldest first");
+    let r = lib.get("viewer", "/api/v1/events?order=sideways").await;
+    expect_error(&r, StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
     let found = ok(&lib
         .get("viewer", "/api/v1/events?q=%D0%91%D0%95%D0%9B%D0%AB%D0%95")
         .await);
@@ -1508,5 +1630,11 @@ async fn device_tokens_need_the_library_scope() {
     let r = lib.get("device:upload,sync", "/api/v1/media").await;
     expect_error(&r, StatusCode::FORBIDDEN, ErrorCode::ScopeMissing);
     let r = lib.get("device:library@viewer", "/api/v1/media").await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = lib.get("device:upload,sync", "/api/v1/media/folders").await;
+    expect_error(&r, StatusCode::FORBIDDEN, ErrorCode::ScopeMissing);
+    let r = lib
+        .get("device:library@viewer", "/api/v1/media/folders")
+        .await;
     assert_eq!(r.status, StatusCode::OK);
 }

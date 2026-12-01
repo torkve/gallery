@@ -496,14 +496,19 @@ POST   /admin/jobs/{id}/retry|cancel    POST /admin/reconcile
 
 ```
 GET  /media?sort=&order=&event=&tag=&person=&rating_min=&flagged=&kind=&from=&to=
-            &bbox=&place=&q=&search=&trash=&hidden=&roll=&undated=&local_from=
-            &local_to=&query=<SearchQuery JSON>
+            &bbox=&place=&q=&search=&trash=&hidden=&roll=&undated=&offline=
+            &local_from=&local_to=&folder_root=&folder=&subfolders=
+            &query=<SearchQuery JSON>
 GET  /media/buckets?by=month|day            counts for the timeline scrubber
+GET  /media/folders                         directory tree of the roots with counts
+                                            (same filters; relative paths only)
 GET  /media/tags?ids=…                      explicit tags of many media at once
 GET  /media/{id}                            detail (exif, tags, event, faces, place, files)
 PATCH /media/{id}                           title, comment, rating, flagged, hidden,
                                             taken_at, location, developer, current_file
-POST /media/bulk                            {media, op, args} — same fields + tag/event ops
+POST /media/bulk                            {media, op, args} — same fields + tag/event ops,
+                                            paste colour adjustments (set_adjustments),
+                                            auto-enhance (enhance: one job per photo)
 PUT  /media/{id}/edits                      full edit state (§4.3), expected_rev
 DELETE /media/{id}/edits                    revert
 POST /media/{id}/edits/enhance              → suggested adjustments (not applied)
@@ -523,7 +528,7 @@ POST /export/tickets → GET /export/tickets/{ticket}   single-use 60 s ticket, 
                                             browser download can stream a large ZIP
 GET  /duplicates
 
-GET|POST /events    GET|PATCH|DELETE /events/{id}
+GET|POST /events (?q=&order=)            GET|PATCH|DELETE /events/{id}
 POST /events/merge  POST /events/{id}/split  POST /events/{id}/primary
 GET|POST /tags (tree)  PATCH|DELETE /tags/{id} (rename, re-parent)  POST /tags/merge
 POST /tags/{id}/attach|detach               {media}

@@ -12,7 +12,9 @@ use gallery_library::settings::{EventMode, EventRules};
 use gallery_library::tags::{self, TagTree};
 use gallery_library::testing::MediaFixture;
 use gallery_library::{Error, media};
+use gallery_types::api::common::Cursor;
 use gallery_types::api::events::UpdateEventRequest;
+use gallery_types::api::media::SortOrder;
 use gallery_types::api::tags::{CreateTagRequest, UpdateTagRequest};
 use gallery_types::tags::name_key;
 use gallery_types::{EventId, MediaId, TagId};
@@ -244,6 +246,67 @@ fn tag_counts_attach_detach_delete_and_merge() {
 }
 
 #[test]
+fn event_list_order() {
+    let (conn, root) = conn();
+    let a = photo(&conn, root, "a.jpg", Some("2024-05-17T10:00:00"));
+    let b = photo(&conn, root, "b.jpg", Some("2023-01-01T00:00:00"));
+    let e_new = events::create(&conn, Some("new"), None, &[a], NOW).unwrap();
+    let e_old = events::create(&conn, Some("old"), None, &[b], NOW).unwrap();
+    let u1 = events::create(&conn, Some("u1"), None, &[], NOW).unwrap();
+    let u2 = events::create(&conn, Some("u2"), None, &[], NOW).unwrap();
+    let all = |order| -> Vec<EventId> {
+        events::list(&conn, None, order, 10, None)
+            .unwrap()
+            .items
+            .iter()
+            .map(|e| e.id)
+            .collect()
+    };
+    let paged = |order| -> Vec<EventId> {
+        let mut out = Vec::new();
+        let mut cursor = None;
+        loop {
+            let p = events::list(&conn, None, order, 1, cursor.as_ref()).unwrap();
+            out.extend(p.items.iter().map(|e| e.id));
+            match p.next {
+                Some(n) => cursor = Some(n),
+                None => return out,
+            }
+        }
+    };
+    // Undated events last in both directions.
+    assert_eq!(all(SortOrder::Desc), vec![e_new, e_old, u2, u1]);
+    assert_eq!(all(SortOrder::Asc), vec![e_old, e_new, u1, u2]);
+    // Paging one by one crosses from the dated phase into the undated one.
+    assert_eq!(paged(SortOrder::Desc), all(SortOrder::Desc));
+    assert_eq!(paged(SortOrder::Asc), all(SortOrder::Asc));
+
+    // A cursor of one direction is rejected by the other.
+    let asc = events::list(&conn, None, SortOrder::Asc, 1, None).unwrap();
+    let desc = events::list(&conn, None, SortOrder::Desc, 1, None).unwrap();
+    assert!(matches!(
+        events::list(&conn, None, SortOrder::Desc, 1, asc.next.as_ref()),
+        Err(Error::InvalidCursor)
+    ));
+    assert!(matches!(
+        events::list(&conn, None, SortOrder::Asc, 1, desc.next.as_ref()),
+        Err(Error::InvalidCursor)
+    ));
+    // Cursors issued before `order` existed carry no direction and mean descending.
+    let start = events::get(&conn, e_new).unwrap().start.unwrap();
+    let legacy = Cursor::encode(&serde_json::json!({"k": start.as_unix_ms(), "id": e_new.0}));
+    let p = events::list(&conn, None, SortOrder::Desc, 10, Some(&legacy)).unwrap();
+    assert_eq!(
+        p.items.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![e_old, u2, u1]
+    );
+    assert!(matches!(
+        events::list(&conn, None, SortOrder::Asc, 10, Some(&legacy)),
+        Err(Error::InvalidCursor)
+    ));
+}
+
+#[test]
 fn event_operations() {
     let (conn, root) = conn();
     let a = photo(&conn, root, "a.jpg", Some("2024-05-17T10:00:00"));
@@ -265,17 +328,17 @@ fn event_operations() {
     assert!(!info.auto);
 
     // Newest first, events without dated media last; name filter is case-insensitive.
-    let page = events::list(&conn, None, 10, None).unwrap();
+    let page = events::list(&conn, None, SortOrder::Desc, 10, None).unwrap();
     let order: Vec<EventId> = page.items.iter().map(|e| e.id).collect();
     assert_eq!(order, vec![e1, e2, empty]);
-    let p1 = events::list(&conn, None, 2, None).unwrap();
-    let p2 = events::list(&conn, None, 2, p1.next.as_ref()).unwrap();
+    let p1 = events::list(&conn, None, SortOrder::Desc, 2, None).unwrap();
+    let p2 = events::list(&conn, None, SortOrder::Desc, 2, p1.next.as_ref()).unwrap();
     assert_eq!(
         p2.items.iter().map(|e| e.id).collect::<Vec<_>>(),
         vec![empty]
     );
     assert!(p2.next.is_none());
-    let found = events::list(&conn, Some("НОЧИ"), 10, None).unwrap();
+    let found = events::list(&conn, Some("НОЧИ"), SortOrder::Desc, 10, None).unwrap();
     assert_eq!(found.items.len(), 1);
 
     // Moving the only member out deletes the event.

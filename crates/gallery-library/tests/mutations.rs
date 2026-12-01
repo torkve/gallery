@@ -17,8 +17,8 @@ use gallery_types::api::media::{
     BulkOp, FlipAxis, RotateDirection, TakenAtInput, UpdateMediaRequest,
 };
 use gallery_types::{
-    CropBox, Dimensions, Edits, GeoPoint, MediaFormat, MediaId, Orientation, Rating, RawDeveloper,
-    Sha256Digest, TagId,
+    Adjustments, CropBox, Dimensions, Edits, GeoPoint, MediaFormat, MediaId, MediaKind,
+    Orientation, Rating, RawDeveloper, Sha256Digest, TagId,
 };
 
 fn tz() -> jiff::tz::TimeZone {
@@ -376,6 +376,259 @@ fn bulk_operations() {
         ),
         Err(Error::Invalid { .. })
     ));
+}
+
+#[test]
+fn bulk_set_adjustments() {
+    let (conn, root) = conn();
+    let a = photo(&conn, root, "a.jpg", None);
+    let b = photo(&conn, root, "b.jpg", None);
+    let mut f = MediaFixture::new(root, "2024/v.mp4");
+    f.kind = MediaKind::Video;
+    f.format = MediaFormat::Mp4;
+    let v = f.insert(&conn, NOW).unwrap();
+    let missing = MediaId(9999);
+    let geometry = Edits {
+        basis: Some(Dimensions {
+            width: 4000,
+            height: 3000,
+        }),
+        crop: Some(CropBox {
+            left: 0,
+            top: 0,
+            right: 999,
+            bottom: 499,
+        }),
+        orientation: Some(Orientation::RightTop),
+        ..Edits::default()
+    };
+    media::put_edits(&conn, a, &geometry, None, NOW).unwrap();
+    let adj = Adjustments {
+        exposure: 1.5,
+        saturation: -2.0,
+        ..Adjustments::default()
+    };
+    let paste = |adjustments| BulkOp::SetAdjustments { adjustments };
+    let rev = |id| media::detail(&conn, id).unwrap().summary.edits_rev;
+
+    let seq = last_seq(&conn);
+    let o = media::bulk(&conn, &[a, b, v, missing], &paste(Some(adj)), &tz(), NOW).unwrap();
+    assert_eq!(o.changed, vec![a, b]);
+    assert_eq!(
+        o.skipped,
+        vec![v, missing],
+        "videos and missing ids are skipped"
+    );
+    let ch = changes_after(&conn, seq);
+    assert!(ch.contains(&("media".into(), a.0, "update".into())));
+    assert!(ch.contains(&("media".into(), b.0, "update".into())));
+    assert!(!ch.iter().any(|c| c.1 == v.0));
+    // Geometry is kept; only the adjustments are replaced.
+    let e = media::detail(&conn, a).unwrap().edits.unwrap();
+    assert_eq!(e.crop, geometry.crop);
+    assert_eq!(e.orientation, Some(Orientation::RightTop));
+    assert_eq!(e.adjustments, Some(adj));
+    assert_eq!(rev(a), 2);
+    assert_eq!(rev(b), 1);
+    assert!(media::detail(&conn, v).unwrap().edits.is_none());
+
+    // The same adjustments again: nothing changes, no new revision.
+    let o = media::bulk(&conn, &[a, b], &paste(Some(adj)), &tz(), NOW).unwrap();
+    assert!(o.changed.is_empty() && o.skipped.is_empty());
+    assert_eq!((rev(a), rev(b)), (2, 1));
+
+    // Identity adjustments clear them like `null`; an item left with no edits is NULL.
+    let o = media::bulk(
+        &conn,
+        &[a, b],
+        &paste(Some(Adjustments::default())),
+        &tz(),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(o.changed, vec![a, b]);
+    let e = media::detail(&conn, a).unwrap().edits.unwrap();
+    assert_eq!((e.adjustments, e.crop), (None, geometry.crop));
+    assert!(media::detail(&conn, b).unwrap().edits.is_none());
+    let o = media::bulk(&conn, &[a, b], &paste(None), &tz(), NOW).unwrap();
+    assert!(o.changed.is_empty());
+
+    // Out of range: the whole request is refused, nothing is written.
+    let bad = Adjustments {
+        exposure: 99.0,
+        ..Adjustments::default()
+    };
+    let before = last_seq(&conn);
+    assert!(matches!(
+        media::bulk(&conn, &[a, b], &paste(Some(bad)), &tz(), NOW),
+        Err(Error::Invalid {
+            field: "adjustments",
+            ..
+        })
+    ));
+    assert_eq!(last_seq(&conn), before);
+    assert_eq!((rev(a), rev(b)), (3, 2));
+}
+
+#[test]
+fn bulk_enhance_queues_one_job_per_photo() {
+    let (conn, root) = conn();
+    let a = photo(&conn, root, "a.jpg", None);
+    let b = photo(&conn, root, "b.jpg", None);
+    let mut f = MediaFixture::new(root, "2024/v.mp4");
+    f.kind = MediaKind::Video;
+    f.format = MediaFormat::Mp4;
+    let v = f.insert(&conn, NOW).unwrap();
+    let jobs = |conn: &Connection| -> Vec<(String, String)> {
+        let mut stmt = conn
+            .prepare("SELECT key, state FROM jobs WHERE kind = 'enhance' ORDER BY key")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let seq = last_seq(&conn);
+    let o = media::bulk(
+        &conn,
+        &[a, v, b, MediaId(9999)],
+        &BulkOp::Enhance,
+        &tz(),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(o.changed, vec![a, b], "queued");
+    assert_eq!(o.skipped, vec![v, MediaId(9999)]);
+    assert_eq!(
+        jobs(&conn),
+        vec![
+            (format!("media:{}", a.0), "queued".to_owned()),
+            (format!("media:{}", b.0), "queued".to_owned()),
+        ]
+    );
+    let payload: String = conn
+        .query_row(
+            "SELECT payload_json FROM jobs WHERE kind = 'enhance' AND key = ?1",
+            [format!("media:{}", a.0)],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&payload).unwrap(),
+        serde_json::json!({"media_id": a.0})
+    );
+    assert!(
+        changes_after(&conn, seq).is_empty(),
+        "nothing changes until a job ran"
+    );
+    // Queuing again reuses the items' jobs.
+    let o = media::bulk(&conn, &[a, b], &BulkOp::Enhance, &tz(), NOW).unwrap();
+    assert_eq!(o.changed, vec![a, b]);
+    assert_eq!(jobs(&conn).len(), 2);
+}
+
+#[test]
+fn enhance_results_are_applied_only_to_an_unchanged_source() {
+    use gallery_library::media::{EnhanceApplied, apply_enhance, enhance_source};
+    let (conn, root) = conn();
+    let a = photo(&conn, root, "a.jpg", None);
+    let geometry = Edits {
+        orientation: Some(Orientation::RightTop),
+        straighten_deg: Some(3.0),
+        ..Edits::default()
+    };
+    media::put_edits(&conn, a, &geometry, None, NOW).unwrap();
+    let adj = Adjustments {
+        exposure: 0.5,
+        shadows: 4.0,
+        ..Adjustments::default()
+    };
+    let from = enhance_source(&conn, a).unwrap().unwrap();
+    let seq = last_seq(&conn);
+    assert_eq!(
+        apply_enhance(&conn, a, &from, adj, NOW).unwrap(),
+        EnhanceApplied::Applied(true)
+    );
+    let e = media::detail(&conn, a).unwrap().edits.unwrap();
+    assert_eq!(e.adjustments, Some(adj));
+    assert_eq!(
+        (e.orientation, e.straighten_deg),
+        (geometry.orientation, geometry.straighten_deg),
+        "geometry is kept"
+    );
+    assert_eq!(
+        changes_after(&conn, seq),
+        vec![("media".into(), a.0, "update".into())]
+    );
+    assert_eq!(
+        apply_enhance(&conn, a, &from, adj, NOW).unwrap(),
+        EnhanceApplied::Applied(false)
+    );
+
+    // A different RAW developer (or current file) means a different source: not applied.
+    conn.execute("UPDATE media SET developer = 'embedded' WHERE id = ?1", [a])
+        .unwrap();
+    let other = Adjustments {
+        exposure: -1.0,
+        ..Adjustments::default()
+    };
+    let rev = media::detail(&conn, a).unwrap().summary.edits_rev;
+    assert_eq!(
+        apply_enhance(&conn, a, &from, other, NOW).unwrap(),
+        EnhanceApplied::SourceChanged
+    );
+    let d = media::detail(&conn, a).unwrap();
+    assert_eq!(d.edits.unwrap().adjustments, Some(adj));
+    assert_eq!(d.summary.edits_rev, rev);
+    // So does a replaced master (another file or other content).
+    conn.execute("UPDATE media SET developer = NULL WHERE id = ?1", [a])
+        .unwrap();
+    let from = enhance_source(&conn, a).unwrap().unwrap();
+    conn.execute("UPDATE media SET sha256 = zeroblob(32) WHERE id = ?1", [a])
+        .unwrap();
+    assert_eq!(
+        apply_enhance(&conn, a, &from, other, NOW).unwrap(),
+        EnhanceApplied::SourceChanged
+    );
+    assert_eq!(
+        apply_enhance(&conn, MediaId(9999), &from, other, NOW).unwrap(),
+        EnhanceApplied::Gone
+    );
+
+    // An item rendered from a separate current file (edited version): an in-place
+    // update of that row (another file, other content, gone offline) is a change too.
+    conn.execute(
+        "INSERT INTO media_files (media_id, role, root_id, rel_path, size, format, created_at) \
+         VALUES (?1, 'edited', ?2, '2024/a_modified.jpg', 10, 'jpeg', 0)",
+        params![a, root],
+    )
+    .unwrap();
+    let fid = conn.last_insert_rowid();
+    conn.execute(
+        "UPDATE media SET current_file_id = ?2 WHERE id = ?1",
+        params![a, fid],
+    )
+    .unwrap();
+    for change in [
+        "UPDATE media_files SET rel_path = '2024/a_modified_1.jpg' WHERE id = ?1",
+        "UPDATE media_files SET size = 11 WHERE id = ?1",
+        "UPDATE media_files SET sha256 = zeroblob(32) WHERE id = ?1",
+        "UPDATE media_files SET offline = 1 WHERE id = ?1",
+    ] {
+        let from = enhance_source(&conn, a).unwrap().unwrap();
+        conn.execute(change, [fid]).unwrap();
+        assert_eq!(
+            apply_enhance(&conn, a, &from, other, NOW).unwrap(),
+            EnhanceApplied::SourceChanged,
+            "{change}"
+        );
+    }
+    let from = enhance_source(&conn, a).unwrap().unwrap();
+    assert_eq!(
+        apply_enhance(&conn, a, &from, other, NOW).unwrap(),
+        EnhanceApplied::Applied(true),
+        "unchanged source"
+    );
 }
 
 #[test]

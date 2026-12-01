@@ -4,16 +4,21 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::api::common::{Cursor, double_option};
+use crate::api::media::SortOrder;
 use crate::example::{Example, example_time};
 use crate::ids::{EventId, MediaId};
 use crate::time::Timestamp;
 
-/// `GET /events` query (newest first).
+/// `GET /events` query (newest first unless `order=asc`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct EventListQuery {
     /// Name substring (case-insensitive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub q: Option<String>,
+    /// Direction by earliest capture time (default `desc`); events without dated media
+    /// come last in both directions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<SortOrder>,
     /// Page size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,

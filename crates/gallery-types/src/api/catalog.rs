@@ -377,6 +377,10 @@ pub fn routes() -> Vec<RouteSpec> {
         r(Get, "/media/buckets", VIEWER, "Counts per month/day for the timeline scrubber")
             .query::<media::BucketsQuery>()
             .resp::<media::BucketsResponse>(),
+        r(Get, "/media/folders", VIEWER, "Directory tree of the library roots with item counts")
+            .query::<media::FoldersQuery>()
+            .resp::<media::FoldersResponse>()
+            .notes("Lists every directory holding media that match the filters, its ancestors and one `\"\"` entry per root; `count` is direct, `total` includes subdirectories. Paths are relative to the root (absolute root paths are never sent). Browse a directory with `GET /media?folder_root=&folder=&subfolders=`."),
         r(Get, "/media/tags", VIEWER, "Explicitly attached tags of many media at once")
             .query::<media::MediaTagsQuery>()
             .resp::<media::MediaTagsResponse>(),
@@ -457,7 +461,7 @@ pub fn routes() -> Vec<RouteSpec> {
             .query::<common::PageQuery>()
             .resp::<common::Page<media::DuplicateGroup>>(),
         // --- events ---
-        r(Get, "/events", VIEWER, "List events, newest first")
+        r(Get, "/events", VIEWER, "List events, newest first (`order=asc`: oldest first)")
             .query::<events::EventListQuery>()
             .resp::<common::Page<events::EventInfo>>(),
         r(Post, "/events", EDITOR, "Create an event from a selection")

@@ -890,6 +890,94 @@ async fn enhance_render_preview_and_unedited_preview() {
     assert_eq!(thumb.status, StatusCode::OK);
 }
 
+/// `POST /media/bulk` `enhance` queues one job per photo; the job, run through the real
+/// media worker, stores what `POST /media/{id}/edits/enhance` suggests and keeps geometry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bulk_enhance_applies_the_suggested_adjustments() {
+    let lib = Lib::new().await;
+    let a = jpeg_item(&lib, "2024/a.jpg", 9).await;
+    let b = jpeg_item(&lib, "2024/b.jpg", 200).await;
+    let v = lib
+        .add("2024/v.mp4", b"not really a video", |f| MediaFixture {
+            kind: gallery_types::MediaKind::Video,
+            format: gallery_types::MediaFormat::Mp4,
+            ..f
+        })
+        .await;
+    // `a` has geometry that must survive.
+    ok(&lib
+        .call(
+            "editor",
+            "PUT",
+            &format!("/api/v1/media/{a}/edits"),
+            Some(json!({"edits": {"version": 1, "orientation": 6}})),
+        )
+        .await);
+
+    let r = ok(&lib
+        .call(
+            "editor",
+            "POST",
+            "/api/v1/media/bulk",
+            Some(json!({"media": [a.0, b.0, v.0], "op": "enhance"})),
+        )
+        .await);
+    assert_eq!(r["affected"], 2, "{r}");
+    assert_eq!(r["skipped"], json!([v.0]));
+
+    let state = lib.app.state();
+    let engine = gallery_server::serve::register_job_handlers(state).unwrap();
+    let now = lib.app.now();
+    let mut ran = 0;
+    loop {
+        let job = state
+            .db()
+            .write(move |tx| {
+                gallery_db::jobs::claim(
+                    tx,
+                    "enhance",
+                    "test",
+                    std::time::Duration::from_secs(600),
+                    now,
+                )
+            })
+            .await
+            .unwrap();
+        let Some(job) = job else { break };
+        engine.dispatch(job).await.unwrap();
+        ran += 1;
+    }
+    assert_eq!(ran, 2);
+    let done: i64 = state
+        .db()
+        .read(|tx| {
+            tx.query_row(
+                "SELECT count(*) FROM jobs WHERE kind = 'enhance' AND state = 'done'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(gallery_db::Error::from)
+        })
+        .await
+        .unwrap();
+    assert_eq!(done, 2, "each job completed with its write");
+
+    for id in [a, b] {
+        let suggested = ok(&lib
+            .call(
+                "editor",
+                "POST",
+                &format!("/api/v1/media/{id}/edits/enhance"),
+                None,
+            )
+            .await);
+        let d = ok(&lib.get("viewer", &format!("/api/v1/media/{id}")).await);
+        assert_eq!(d["edits"]["adjustments"], suggested["adjustments"], "{d}");
+    }
+    let d = ok(&lib.get("viewer", &format!("/api/v1/media/{a}")).await);
+    assert_eq!(d["edits"]["orientation"], 6, "geometry is kept: {d}");
+}
+
 fn walk_count(dir: &std::path::Path) -> usize {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return 0;

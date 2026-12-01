@@ -65,6 +65,11 @@ pub const MIGRATIONS: MigrationSet = MigrationSet {
             name: "content_id",
             sql: include_str!("../migrations/library/0002_content_id.sql"),
         },
+        Migration {
+            version: 3,
+            name: "offline_index",
+            sql: include_str!("../migrations/library/0003_offline_index.sql"),
+        },
     ],
 };
 

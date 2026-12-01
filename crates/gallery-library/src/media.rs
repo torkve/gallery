@@ -13,9 +13,9 @@ use gallery_types::api::media::{
     RotateDirection, TakenAtInput, UpdateMediaRequest,
 };
 use gallery_types::{
-    ChangeEntity, ChangeOp, Edits, EventId, FaceBox, FileRole, GeoPoint, Md5Digest, MediaFileId,
-    MediaFormat, MediaId, Orientation, PlaceId, Rating, RawDeveloper, RootId, Sha256Digest,
-    TakenAt, Timestamp,
+    Adjustments, ChangeEntity, ChangeOp, Edits, EventId, FaceBox, FileRole, GeoPoint, Md5Digest,
+    MediaFileId, MediaFormat, MediaId, MediaKind, Orientation, PlaceId, Rating, RawDeveloper,
+    RootId, Sha256Digest, TakenAt, Timestamp,
 };
 
 use crate::error::{Error, Result};
@@ -723,6 +723,157 @@ fn reorient(
     Ok(changed)
 }
 
+/// Replaces the colour adjustments of an item, keeping its geometry (`None` or identity
+/// clears them). Bumps `edits_rev` only when the stored edits change; returns whether
+/// they did. The caller validates `adjustments` and records the change.
+pub fn set_adjustments(
+    conn: &Connection,
+    id: MediaId,
+    adjustments: Option<Adjustments>,
+) -> Result<bool> {
+    let (_, edits, _) = load_edits(conn, id)?;
+    let mut e = edits.unwrap_or_default();
+    e.adjustments = adjustments.filter(|a| *a != Adjustments::default());
+    let (_, _, changed) = store_edits(conn, id, Some(e))?;
+    Ok(changed)
+}
+
+/// What an item's auto-enhance is computed from: its master file (location, size,
+/// content hash), current file (id and the same facts plus its offline flag) and RAW
+/// developer. An `enhance` job applies its result
+/// only while these are unchanged (a SHA-256 filled in meanwhile by the backfill also
+/// counts as a change; the job then simply runs again).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnhanceSource {
+    root_id: i64,
+    rel_path: String,
+    size: i64,
+    sha256: Option<Vec<u8>>,
+    current_file_id: Option<i64>,
+    developer: Option<String>,
+    /// The current file row (RAW development, edited version) when the item has one:
+    /// root, path, size, SHA-256 and offline flag, so an in-place update of that row
+    /// also counts as a change.
+    current_file: Option<FileFingerprint>,
+}
+
+/// Facts of a `media_files` row that identify what it renders from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileFingerprint {
+    root_id: i64,
+    rel_path: String,
+    size: i64,
+    sha256: Option<Vec<u8>>,
+    offline: bool,
+}
+
+/// The [`EnhanceSource`] of an item, `None` when it does not exist.
+pub fn enhance_source(conn: &Connection, id: MediaId) -> Result<Option<EnhanceSource>> {
+    Ok(conn
+        .query_row(
+            "SELECT m.root_id, m.rel_path, m.size, m.sha256, m.current_file_id, m.developer, \
+                 f.id, f.root_id, f.rel_path, f.size, f.sha256, f.offline \
+             FROM media m LEFT JOIN media_files f ON f.id = m.current_file_id \
+             WHERE m.id = ?1",
+            [id],
+            |r| {
+                let current_file = match r.get::<_, Option<i64>>(6)? {
+                    Some(_) => Some(FileFingerprint {
+                        root_id: r.get(7)?,
+                        rel_path: r.get(8)?,
+                        size: r.get(9)?,
+                        sha256: r.get(10)?,
+                        offline: r.get(11)?,
+                    }),
+                    None => None,
+                };
+                Ok(EnhanceSource {
+                    root_id: r.get(0)?,
+                    rel_path: r.get(1)?,
+                    size: r.get(2)?,
+                    sha256: r.get(3)?,
+                    current_file_id: r.get(4)?,
+                    developer: r.get(5)?,
+                    current_file,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Outcome of [`apply_enhance`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnhanceApplied {
+    /// Stored (`true`) or already equal (`false`).
+    Applied(bool),
+    /// The source changed since the adjustments were computed; nothing was written.
+    SourceChanged,
+    /// The item no longer exists.
+    Gone,
+}
+
+/// Write half of the `enhance` job: replaces the item's colour adjustments with
+/// `adjustments` computed from `from`, keeping geometry, unless the source changed
+/// meanwhile. Records the change.
+pub fn apply_enhance(
+    conn: &Connection,
+    id: MediaId,
+    from: &EnhanceSource,
+    adjustments: Adjustments,
+    now: Timestamp,
+) -> Result<EnhanceApplied> {
+    match enhance_source(conn, id)? {
+        None => return Ok(EnhanceApplied::Gone),
+        Some(s) if s != *from => return Ok(EnhanceApplied::SourceChanged),
+        Some(_) => {}
+    }
+    Edits {
+        adjustments: Some(adjustments),
+        ..Edits::default()
+    }
+    .validate()
+    .map_err(|e| Error::invalid("adjustments", e.to_string()))?;
+    let changed = set_adjustments(conn, id, Some(adjustments))?;
+    if changed {
+        record(conn, &[id], now)?;
+    }
+    Ok(EnhanceApplied::Applied(changed))
+}
+
+/// Queues one `enhance` job per existing photo (a queued job of the item is reused);
+/// videos and missing ids are skipped.
+fn enqueue_enhance(conn: &Connection, ids: &[MediaId], now: Timestamp) -> Result<BulkOutcome> {
+    use crate::ingest::jobs::{MediaPayload, kinds};
+    use gallery_db::jobs::{NewJob, enqueue, priority};
+
+    let (present, mut skipped) = split_existing(conn, ids)?;
+    let mut changed = Vec::new();
+    for id in present {
+        if !is_photo(conn, id)? {
+            skipped.push(id);
+            continue;
+        }
+        let job = NewJob {
+            kind: kinds::ENHANCE.into(),
+            key: format!("media:{id}"),
+            payload: serde_json::to_value(MediaPayload { media_id: id })?,
+            priority: priority::NORMAL,
+            run_after: None,
+            max_attempts: 3,
+        };
+        enqueue(conn, &job, now)?;
+        changed.push(id);
+    }
+    skipped.sort_unstable();
+    Ok(BulkOutcome { changed, skipped })
+}
+
+fn is_photo(conn: &Connection, id: MediaId) -> Result<bool> {
+    let kind: MediaKind =
+        conn.query_row("SELECT kind FROM media WHERE id = ?1", [id], |r| r.get(0))?;
+    Ok(kind == MediaKind::Photo)
+}
+
 /// Applies a bulk operation to one chunk of ids. Tag and event operations fail as a
 /// whole when a referenced tag/event does not exist.
 pub fn bulk(
@@ -742,6 +893,8 @@ pub fn bulk(
             let (changed, skipped) = events::move_media(conn, ids, *event, now)?;
             return Ok(BulkOutcome { changed, skipped });
         }
+        // Nothing changes yet: the jobs record their results.
+        BulkOp::Enhance => return enqueue_enhance(conn, ids, now),
         _ => {}
     }
     // Values computed once for the whole selection.
@@ -762,6 +915,14 @@ pub fn bulk(
     if let BulkOp::SetLocation { location: Some(p) } = op {
         p.validate()
             .map_err(|e| Error::invalid("location", e.reason))?;
+    }
+    if let BulkOp::SetAdjustments { adjustments } = op {
+        Edits {
+            adjustments: *adjustments,
+            ..Edits::default()
+        }
+        .validate()
+        .map_err(|e| Error::invalid("adjustments", e.to_string()))?;
     }
     let (present, mut skipped) = split_existing(conn, ids)?;
     let mut changed = Vec::new();
@@ -812,9 +973,17 @@ pub fn bulk(
                 FlipAxis::Vertical => o.flip_vertical(),
             })?),
             BulkOp::RevertEdits => Some(store_edits(conn, id, None)?.2),
-            BulkOp::AddTags { .. } | BulkOp::RemoveTags { .. } | BulkOp::SetEvent { .. } => {
-                Some(false)
+            BulkOp::SetAdjustments { adjustments } => {
+                if is_photo(conn, id)? {
+                    Some(set_adjustments(conn, id, *adjustments)?)
+                } else {
+                    None
+                }
             }
+            BulkOp::AddTags { .. }
+            | BulkOp::RemoveTags { .. }
+            | BulkOp::SetEvent { .. }
+            | BulkOp::Enhance => Some(false),
         };
         match applied {
             Some(true) => changed.push(id),

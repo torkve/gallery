@@ -9,7 +9,9 @@ use gallery_library::query::{self, MediaFilter};
 use gallery_library::searches;
 use gallery_library::testing::{MediaFixture, insert_roll};
 use gallery_types::api::common::Cursor;
-use gallery_types::api::media::{BucketBy, BucketsQuery, MediaListQuery, MediaSort, SortOrder};
+use gallery_types::api::media::{
+    BucketBy, BucketsQuery, FoldersQuery, MediaListQuery, MediaSort, SortOrder,
+};
 use gallery_types::api::searches::CreateSearchRequest;
 use gallery_types::search::{Cmp, DateCmp, KindFilter, TextField, TextMode};
 use gallery_types::{BBox, EventId, MediaFormat, MediaId, MediaKind, Rating, SearchQuery, TagId};
@@ -305,6 +307,12 @@ fn request_filters() {
         vec![a.0]
     );
     assert_eq!(run(&conn, |q| q.roll = Some(roll)), vec![a.0]);
+    conn.execute("UPDATE media SET offline = 1 WHERE id = ?1", [b])
+        .unwrap();
+    assert_eq!(run(&conn, |q| q.offline = Some(true)), vec![b.0]);
+    assert_eq!(run(&conn, |q| q.offline = Some(false)), vec![a.0, c.0]);
+    conn.execute("UPDATE media SET offline = 0 WHERE id = ?1", [b])
+        .unwrap();
     // Free text: tag of an ancestor, event name, person, place, Cyrillic case folding.
     assert_eq!(run(&conn, |q| q.q = Some("albums".into())), vec![a.0]);
     assert_eq!(run(&conn, |q| q.q = Some("ДАЧА".into())), vec![a.0]);
@@ -438,6 +446,23 @@ fn ast_operators_and_shotwell_criteria() {
         search(&conn, SearchQuery::HasLocation { value: true }),
         vec![a.0]
     );
+    conn.execute("UPDATE media SET offline = 1 WHERE id = ?1", [c])
+        .unwrap();
+    assert_eq!(
+        search(&conn, SearchQuery::Offline { value: true }),
+        vec![c.0]
+    );
+    assert_eq!(
+        search(
+            &conn,
+            SearchQuery::Not {
+                of: Box::new(SearchQuery::Offline { value: true })
+            }
+        ),
+        vec![a.0, b.0]
+    );
+    conn.execute("UPDATE media SET offline = 0 WHERE id = ?1", [c])
+        .unwrap();
     assert_eq!(
         search(
             &conn,
@@ -635,4 +660,188 @@ fn duplicate_groups_never_overlap() {
     all.sort_unstable();
     all.dedup();
     assert_eq!(all.len(), n, "an item is in at most one group");
+}
+
+#[test]
+fn folders_tree_and_filter() {
+    let (conn, root) = conn();
+    let other_root = gallery_library::roots::ensure_root(
+        &conn,
+        std::path::Path::new("/other"),
+        gallery_library::roots::RootKind::Library,
+        NOW,
+    )
+    .unwrap();
+    let add = |root, rel: &str| MediaFixture::new(root, rel).insert(&conn, NOW).unwrap();
+    let top = add(root, "top.jpg");
+    let may = add(root, "2024/05/a.jpg");
+    let may_deep = add(root, "2024/05/17/b.jpg");
+    let may_x = add(root, "2024/05x/c.jpg");
+    let dash = add(root, "2024-05/d.jpg");
+    let dot = add(root, "2024.05/e.jpg");
+    let year = add(root, "2024/f.jpg");
+    let summer = add(root, "Дача/Лето/g.jpg");
+    let dacha = add(root, "Дача/h.jpg");
+    let elsewhere = add(other_root, "2024/05/i.jpg");
+    let mut f = MediaFixture::new(root, "2024/05/trashed.jpg");
+    f.trashed_at = Some(NOW);
+    f.insert(&conn, NOW).unwrap();
+    let mut f = MediaFixture::new(root, "2024/05/hidden.jpg");
+    f.hidden = true;
+    let hidden = f.insert(&conn, NOW).unwrap();
+
+    let folder = |r: gallery_types::RootId, path: &str, recursive: bool| {
+        search(
+            &conn,
+            SearchQuery::Folder {
+                root: r,
+                path: path.into(),
+                recursive,
+            },
+        )
+    };
+    // The range of `2024/05` does not reach its neighbours `2024/05x`, `2024-05`, `2024.05`.
+    assert_eq!(folder(root, "2024/05", false), vec![may.0]);
+    assert_eq!(folder(root, "2024/05", true), vec![may.0, may_deep.0]);
+    assert_eq!(folder(root, "2024", false), vec![year.0]);
+    assert_eq!(
+        folder(root, "2024", true),
+        vec![may.0, may_deep.0, may_x.0, year.0]
+    );
+    assert_eq!(folder(root, "2024-05", true), vec![dash.0]);
+    assert_eq!(folder(root, "2024.05", false), vec![dot.0]);
+    assert_eq!(folder(root, "", false), vec![top.0]);
+    assert_eq!(
+        folder(root, "", true),
+        vec![
+            top.0, may.0, may_deep.0, may_x.0, dash.0, dot.0, year.0, summer.0, dacha.0
+        ]
+    );
+    // Cyrillic names: `substr` counts characters.
+    assert_eq!(folder(root, "Дача", false), vec![dacha.0]);
+    assert_eq!(folder(root, "Дача", true), vec![summer.0, dacha.0]);
+    assert_eq!(folder(root, "Дача/Лето", false), vec![summer.0]);
+    assert_eq!(folder(other_root, "2024/05", false), vec![elsewhere.0]);
+    assert_eq!(folder(root, "2023", true), Vec::<i64>::new());
+
+    // Request parameters.
+    assert_eq!(
+        run(&conn, |q| {
+            q.folder_root = Some(root);
+            q.folder = Some("2024/05".into());
+            q.subfolders = Some(true);
+        }),
+        vec![may.0, may_deep.0]
+    );
+    assert_eq!(
+        run(&conn, |q| {
+            q.folder_root = Some(root);
+            q.folder = Some("2024/05".into());
+            q.hidden = Some(gallery_types::api::media::HiddenFilter::Include);
+        }),
+        vec![may.0, hidden.0]
+    );
+    assert_eq!(run(&conn, |q| q.folder_root = Some(root)), vec![top.0]);
+    let err = |f: fn(&mut MediaListQuery)| {
+        let mut q = MediaListQuery::default();
+        f(&mut q);
+        query::list_media(&conn, &q).unwrap_err()
+    };
+    assert!(matches!(
+        err(|q| q.folder = Some("2024".into())),
+        Error::Invalid {
+            field: "folder_root",
+            ..
+        }
+    ));
+    for bad in ["/2024", "2024/", "2024//05"] {
+        let mut q = MediaListQuery {
+            folder_root: Some(root),
+            folder: Some(bad.into()),
+            ..Default::default()
+        };
+        assert!(
+            matches!(
+                query::list_media(&conn, &q),
+                Err(Error::Invalid {
+                    field: "folder",
+                    ..
+                })
+            ),
+            "{bad}"
+        );
+        q.folder = None;
+        q.query = Some(format!(
+            r#"{{"op":"folder","root":{},"path":"{bad}"}}"#,
+            root.0
+        ));
+        assert!(query::list_media(&conn, &q).is_err(), "{bad}");
+    }
+
+    // The tree: direct and subtree counts, ancestors, one "" entry per root, pre-order.
+    let tree = |q: &FoldersQuery| -> Vec<(i64, String, u64, u64)> {
+        query::folders(&conn, q)
+            .unwrap()
+            .folders
+            .into_iter()
+            .map(|e| (e.root.0, e.path, e.count, e.total))
+            .collect()
+    };
+    let r = root.0;
+    let o = other_root.0;
+    let e = |root: i64, p: &str, c: u64, t: u64| (root, p.to_owned(), c, t);
+    assert_eq!(
+        tree(&FoldersQuery::default()),
+        vec![
+            e(r, "", 1, 9),
+            e(r, "2024", 1, 4),
+            e(r, "2024/05", 1, 2),
+            e(r, "2024/05/17", 1, 1),
+            e(r, "2024/05x", 1, 1),
+            e(r, "2024-05", 1, 1),
+            e(r, "2024.05", 1, 1),
+            e(r, "Дача", 1, 2),
+            e(r, "Дача/Лето", 1, 1),
+            e(o, "", 0, 1),
+            e(o, "2024", 0, 1),
+            e(o, "2024/05", 1, 1),
+        ]
+    );
+    // Filters apply: hidden items counted only on request, trashed ones only in the trash.
+    let with_hidden = tree(&FoldersQuery {
+        hidden: Some(gallery_types::api::media::HiddenFilter::Include),
+        ..Default::default()
+    });
+    assert!(with_hidden.contains(&e(r, "2024/05", 2, 3)));
+    let trash = tree(&FoldersQuery {
+        trash: Some(true),
+        ..Default::default()
+    });
+    assert_eq!(
+        trash,
+        vec![e(r, "", 0, 1), e(r, "2024", 0, 1), e(r, "2024/05", 1, 1)]
+    );
+    let within = tree(&FoldersQuery {
+        folder_root: Some(root),
+        folder: Some("Дача".into()),
+        subfolders: Some(true),
+        ..Default::default()
+    });
+    assert_eq!(
+        within,
+        vec![e(r, "", 0, 2), e(r, "Дача", 1, 2), e(r, "Дача/Лето", 1, 1)]
+    );
+    assert!(matches!(
+        query::folders(
+            &conn,
+            &FoldersQuery {
+                folder: Some("x".into()),
+                ..Default::default()
+            }
+        ),
+        Err(Error::Invalid {
+            field: "folder_root",
+            ..
+        })
+    ));
 }

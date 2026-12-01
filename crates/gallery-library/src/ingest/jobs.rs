@@ -11,6 +11,7 @@
 //! | `trash_retention` | `trash` | purges media trashed longer than the retention, empties the server trash directory (daily) |
 //! | `cache_eviction` | `derivatives` | trims the derivative cache to its budget (start-up, then every 10 min) |
 //! | `video_probe` | `media:<id>` | dimensions, orientation and duration of a video imported without a probe (Shotwell) |
+//! | `enhance` | `media:<id>` | auto-enhance of a photo (`POST /media/bulk` `enhance`): replaces its colour adjustments |
 //!
 //! `geo` and `faces` rows are enqueued by the pipeline for the packages that handle
 //! them; without a registered handler the engine never claims them, so they wait.
@@ -55,6 +56,8 @@ pub mod kinds {
     pub const CACHE_EVICTION: &str = "cache_eviction";
     /// Probe of a video imported without one.
     pub const VIDEO_PROBE: &str = "video_probe";
+    /// Auto-enhance of a photo, queued by the bulk `enhance` operation.
+    pub const ENHANCE: &str = "enhance";
 }
 
 /// Period of `staging_gc`.
@@ -282,6 +285,12 @@ pub fn register_handlers(
         },
         settings.kind(kinds::TRASH_RETENTION, 1, ten_min),
     );
+    engine.register(
+        EnhanceJob {
+            library: library.clone(),
+        },
+        settings.kind(kinds::ENHANCE, 1, ten_min),
+    );
     // Commits now trim the cache themselves when it crosses the budget.
     ingest
         .media()
@@ -340,6 +349,56 @@ impl JobHandler for CacheEvictionJob {
             "derivatives",
             CACHE_EVICTION_EVERY,
         )
+        .await
+    }
+}
+
+/// `enhance`: computes a photo's auto-enhance adjustments from its unedited current
+/// file and stores them in place of its colour adjustments (geometry is kept; the last
+/// writer wins). The result is dropped and the job retried when the current file or RAW
+/// developer changed meanwhile; a missing item, a video or an offline file completes
+/// without work.
+pub struct EnhanceJob {
+    /// Library (renders through its derivative producer).
+    pub library: Library,
+}
+
+fn library_job_error(e: crate::Error) -> JobError {
+    match e {
+        crate::Error::Db(e) => JobError::Db(e),
+        other => retry(other.to_string()),
+    }
+}
+
+impl JobHandler for EnhanceJob {
+    const KIND: &'static str = kinds::ENHANCE;
+    type Payload = MediaPayload;
+
+    async fn run(&self, ctx: JobContext, p: MediaPayload) -> Result<(), JobError> {
+        let id = p.media_id;
+        // `from` is read in the transaction that picked the rendered file, so the
+        // write below compares against exactly what was enhanced.
+        let (from, adjustments) = match self.library.enhance_raw(id).await {
+            Ok((from, Ok(a))) => (from, a),
+            Ok((_, Err(e))) => return derivative_job_error(e),
+            Err(
+                crate::Error::NotFound(_) | crate::Error::Invalid { .. } | crate::Error::Offline,
+            ) => {
+                return Ok(());
+            }
+            Err(e) => return Err(library_job_error(e)),
+        };
+        let now = ctx.now();
+        ctx.complete_with(move |tx| -> Result<(), JobError> {
+            match crate::media::apply_enhance(tx, id, &from, adjustments, now) {
+                Ok(crate::media::EnhanceApplied::SourceChanged) => {
+                    Err(retry("the source changed while enhancing"))
+                }
+                Ok(_) => Ok(()),
+                Err(crate::Error::Invalid { message, .. }) => Err(JobError::Fatal(message)),
+                Err(e) => Err(library_job_error(e)),
+            }
+        })
         .await
     }
 }

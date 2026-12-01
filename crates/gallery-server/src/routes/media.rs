@@ -36,6 +36,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/media", get(list))
         .route("/media/buckets", get(buckets))
+        .route("/media/folders", get(folders))
         .route("/media/tags", get(media_tags))
         .route("/media/bulk", post(bulk))
         .route("/media/trash", post(trash))
@@ -74,6 +75,14 @@ async fn buckets(
     ApiQuery(q): ApiQuery<BucketsQuery>,
 ) -> ApiResult<Json<BucketsResponse>> {
     Ok(Json(state.library().buckets(q).await?))
+}
+
+async fn folders(
+    State(state): State<AppState>,
+    _p: RequireRole<Viewer>,
+    ApiQuery(q): ApiQuery<FoldersQuery>,
+) -> ApiResult<Json<FoldersResponse>> {
+    Ok(Json(state.library().folders(q).await?))
 }
 
 async fn detail(

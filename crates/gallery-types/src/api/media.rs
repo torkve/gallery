@@ -107,6 +107,21 @@ macro_rules! media_filter_query {
             /// `true` lists only items without capture time, `false` only items with one.
             #[serde(default, skip_serializing_if = "Option::is_none")]
             pub undated: Option<bool>,
+            /// `true` lists only items whose master file is missing from disk, `false`
+            /// only items whose file is present.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub offline: Option<bool>,
+            /// Only media in a directory of this library root (see `folder`; alone it means
+            /// the root's top directory).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub folder_root: Option<$crate::ids::RootId>,
+            /// Directory relative to `folder_root` (`2024/05`, no leading or trailing `/`;
+            /// requires `folder_root`).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub folder: Option<String>,
+            /// With `folder_root`: include subdirectories (default `false`).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub subfolders: Option<bool>,
             /// Captured on or after this local calendar day (`YYYY-MM-DD` of the wall-clock
             /// capture time, the day `/media/buckets` counts by).
             #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -192,6 +207,60 @@ impl Example for BucketsQuery {
         Self {
             by: Some(BucketBy::Month),
             ..Self::default()
+        }
+    }
+}
+
+media_filter_query! {
+    /// `GET /media/folders` query: the filters restrict which media are counted.
+    pub struct FoldersQuery {}
+}
+
+impl Example for FoldersQuery {
+    fn example() -> Self {
+        Self {
+            kind: Some(KindFilter::Photo),
+            ..Self::default()
+        }
+    }
+}
+
+/// A directory of a library root that holds matching media (directly or below it).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FolderEntry {
+    /// Library root.
+    pub root: RootId,
+    /// Directory relative to the root (`""` = the root itself).
+    pub path: String,
+    /// Matching media directly in this directory.
+    pub count: u64,
+    /// Matching media in this directory and all its subdirectories.
+    pub total: u64,
+}
+
+/// `GET /media/folders` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FoldersResponse {
+    /// Every directory with matching media, plus its ancestors and one `""` entry per
+    /// root, in tree pre-order (by root, then path segment by segment).
+    pub folders: Vec<FolderEntry>,
+}
+
+impl Example for FoldersResponse {
+    fn example() -> Self {
+        let e = |path: &str, count, total| FolderEntry {
+            root: RootId(1),
+            path: path.into(),
+            count,
+            total,
+        };
+        Self {
+            folders: vec![
+                e("", 0, 440),
+                e("2024", 0, 440),
+                e("2024/04", 128, 128),
+                e("2024/05", 312, 312),
+            ],
         }
     }
 }
@@ -674,6 +743,15 @@ pub enum BulkOp {
     },
     /// Remove all edits.
     RevertEdits,
+    /// Replace colour adjustments, keeping geometry; `null` clears (videos are skipped).
+    SetAdjustments {
+        /// Adjustments (`null` clears).
+        adjustments: Option<Adjustments>,
+    },
+    /// Queues auto-enhance per photo (videos are skipped); `affected` = queued. Each
+    /// photo's computed adjustments replace its colour adjustments, keeping geometry;
+    /// results arrive via `/changes`.
+    Enhance,
 }
 
 /// `POST /media/bulk`: `{"media": [...], "op": "...", "args": {...}}`.
@@ -1027,6 +1105,30 @@ mod tests {
         let revert: BulkRequest =
             serde_json::from_str(r#"{"media":[1],"op":"revert_edits"}"#).unwrap();
         assert_eq!(revert.op, BulkOp::RevertEdits);
+        let paste = BulkRequest {
+            media: vec![MediaId(1)],
+            op: BulkOp::SetAdjustments {
+                adjustments: Some(Adjustments {
+                    exposure: 1.5,
+                    ..Adjustments::default()
+                }),
+            },
+        };
+        let v = serde_json::to_value(&paste).unwrap();
+        assert_eq!(v["op"], "set_adjustments");
+        assert_eq!(v["args"]["adjustments"]["exposure"], 1.5);
+        assert_eq!(serde_json::from_value::<BulkRequest>(v).unwrap(), paste);
+        let clear: BulkRequest = serde_json::from_str(
+            r#"{"media":[1],"op":"set_adjustments","args":{"adjustments":null}}"#,
+        )
+        .unwrap();
+        assert_eq!(clear.op, BulkOp::SetAdjustments { adjustments: None });
+        let enhance: BulkRequest = serde_json::from_str(r#"{"media":[1],"op":"enhance"}"#).unwrap();
+        assert_eq!(enhance.op, BulkOp::Enhance);
+        assert_eq!(
+            serde_json::to_value(&enhance).unwrap(),
+            serde_json::json!({"media": [1], "op": "enhance"})
+        );
     }
 
     #[test]
