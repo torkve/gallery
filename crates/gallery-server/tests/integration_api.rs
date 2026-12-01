@@ -1118,3 +1118,410 @@ async fn live_photo_movie_streams() {
         ErrorCode::ValidationFailed,
     );
 }
+
+// --- exports through the real media worker ---
+
+/// Entries `(name, data)` of a STORED ZIP archive without ZIP64 records.
+fn zip_entries(zip: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let u16_at = |o: usize| usize::from(u16::from_le_bytes([zip[o], zip[o + 1]]));
+    let u32_at = |o: usize| u32::from_le_bytes(zip[o..o + 4].try_into().unwrap()) as usize;
+    let eocd = zip.len() - 22;
+    assert_eq!(&zip[eocd..eocd + 4], b"PK\x05\x06");
+    let mut at = u32_at(eocd + 16);
+    let mut out = Vec::new();
+    for _ in 0..u16_at(eocd + 10) {
+        assert_eq!(&zip[at..at + 4], b"PK\x01\x02");
+        let size = u32_at(at + 20);
+        let (n, e, c) = (u16_at(at + 28), u16_at(at + 30), u16_at(at + 32));
+        let name = String::from_utf8(zip[at + 46..at + 46 + n].to_vec()).unwrap();
+        let local = u32_at(at + 42);
+        let data = local + 30 + u16_at(local + 26) + u16_at(local + 28);
+        out.push((name, zip[data..data + size].to_vec()));
+        at += 46 + n + e + c;
+    }
+    out
+}
+
+async fn export_zip(lib: &Lib, media: &[MediaId], options: Value) -> Vec<(String, Vec<u8>)> {
+    let ids: Vec<i64> = media.iter().map(|m| m.0).collect();
+    let r = lib
+        .call(
+            "viewer",
+            "POST",
+            "/api/v1/export",
+            Some(json!({"media": ids, "options": options})),
+        )
+        .await;
+    assert_eq!(
+        r.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+    zip_entries(&r.body)
+}
+
+/// Width and height of a PNG (its IHDR).
+fn png_dims(data: &[u8]) -> (u32, u32) {
+    assert!(data.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let be = |o: usize| u32::from_be_bytes(data[o..o + 4].try_into().unwrap());
+    (be(16), be(20))
+}
+
+fn metadata_of(data: &[u8], format: gallery_types::MediaFormat) -> gallery_media::Metadata {
+    let mut md = gallery_media::Metadata::default();
+    gallery_media::metadata::image_metadata_from_bytes(data, format, &mut md);
+    md
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn export_formats_sizes_and_metadata() {
+    use gallery_types::media::Orientation;
+    use gallery_types::{MediaFormat, MediaKind};
+
+    let lib = Lib::new().await;
+    let p = jpeg_item(&lib, "2024/p.jpg", 21).await;
+    let original = std::fs::read(lib.root.join("2024/p.jpg")).unwrap();
+    // 96×64 stored, displayed 64×96.
+    let turned = fixtures::jpeg_with_exif(
+        &fixtures::quadrants(96, 64),
+        &ExifSpec {
+            orientation: 6,
+            ..ExifSpec::default()
+        },
+    );
+    let r = lib
+        .add("2024/r.jpg", &turned, |mut f| {
+            f.size = i64::try_from(turned.len()).unwrap();
+            f.sha256 = Some(gallery_types::Sha256Digest([22; 32]));
+            // The library's time and place differ from the file's.
+            f.location = Some((-33.8568, 151.2153));
+            f.taken("2020-01-02T03:04:05")
+        })
+        .await;
+
+    // Unedited, nothing asked for: sent as stored.
+    let e = export_zip(&lib, &[p], json!({"variant": "current"})).await;
+    assert_eq!(e, [("p.jpg".to_owned(), original.clone())]);
+    // A size bound renders even an unedited JPEG.
+    let e = export_zip(&lib, &[p], json!({"variant": "current", "max_width": 48})).await;
+    assert_eq!(e[0].0, "p.jpg");
+    assert_eq!(jpeg_dims(&e[0].1), (48, 32));
+    // Other formats: `.png` entries.
+    let e = export_zip(
+        &lib,
+        &[p, r],
+        json!({"variant": "current", "format": "png", "max_height": 48}),
+    )
+    .await;
+    let names: Vec<&str> = e.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["p.png", "r.png"]);
+    assert_eq!(png_dims(&e[0].1), (72, 48));
+    assert_eq!(png_dims(&e[1].1), (32, 48));
+    for (format, magic, ext) in [("tiff", &b"II*\0"[..], "tif"), ("bmp", &b"BM"[..], "bmp")] {
+        let e = export_zip(&lib, &[p], json!({"variant": "current", "format": format})).await;
+        assert_eq!(e[0].0, format!("p.{ext}"));
+        assert!(e[0].1.starts_with(magic), "{format}");
+    }
+
+    // Metadata on: the EXIF is copied with orientation 1; off: none.
+    for (format, kind) in [("jpeg", MediaFormat::Jpeg), ("png", MediaFormat::Png)] {
+        let with = export_zip(
+            &lib,
+            &[r],
+            json!({"variant": "current", "format": format, "include_metadata": true}),
+        )
+        .await;
+        let md = metadata_of(&with[0].1, kind);
+        assert_eq!(md.camera_make.as_deref(), Some("TestCam"), "{format}");
+        assert_eq!(md.orientation, Some(Orientation::TopLeft), "{format}");
+        // The library's time and place, not the file's.
+        let gps = md.gps.unwrap();
+        assert!(
+            (gps.lat + 33.8568).abs() < 1e-5 && (gps.lon - 151.2153).abs() < 1e-5,
+            "{format}: {gps:?}"
+        );
+        assert_eq!(
+            md.taken
+                .and_then(|t| t.local)
+                .map(|t| t.to_string())
+                .as_deref(),
+            Some("2020-01-02T03:04:05"),
+            "{format}"
+        );
+        let without = export_zip(
+            &lib,
+            &[r],
+            json!({"variant": "current", "format": format, "include_metadata": false}),
+        )
+        .await;
+        let md = metadata_of(&without[0].1, kind);
+        assert_eq!(md.camera_make, None, "{format}");
+        assert_eq!(md.orientation, None, "{format}");
+    }
+    let e = export_zip(
+        &lib,
+        &[r],
+        json!({"variant": "current", "format": "jpeg", "include_metadata": true}),
+    )
+    .await;
+    assert_eq!(jpeg_dims(&e[0].1), (64, 96));
+
+    // An item without a time or place in the library exports without them.
+    let e = export_zip(&lib, &[p], json!({"variant": "current", "format": "png"})).await;
+    let md = metadata_of(&e[0].1, MediaFormat::Png);
+    assert_eq!(md.camera_make.as_deref(), Some("TestCam"));
+    assert_eq!(md.gps, None);
+    assert_eq!(md.taken, None);
+    // Without metadata even an unedited JPEG is rendered, and carries none.
+    let e = export_zip(
+        &lib,
+        &[p],
+        json!({"variant": "current", "include_metadata": false}),
+    )
+    .await;
+    assert_eq!(e[0].0, "p.jpg");
+    assert_ne!(e[0].1, original);
+    assert_eq!(metadata_of(&e[0].1, MediaFormat::Jpeg).camera_make, None);
+
+    // A location cleared in the library: the unedited JPEG is rendered without GPS
+    // (it is sent as stored while the library still agrees with the file).
+    let cleared = jpeg_item(&lib, "2024/cleared.jpg", 24).await;
+    let e = export_zip(&lib, &[cleared], json!({"variant": "current"})).await;
+    assert!(
+        metadata_of(&e[0].1, MediaFormat::Jpeg).gps.is_some(),
+        "stored as is"
+    );
+    ok(&lib
+        .call(
+            "editor",
+            "PATCH",
+            &format!("/api/v1/media/{cleared}"),
+            Some(json!({"location": null})),
+        )
+        .await);
+    let e = export_zip(&lib, &[cleared], json!({"variant": "current"})).await;
+    assert_eq!(e[0].0, "cleared.jpg");
+    let md = metadata_of(&e[0].1, MediaFormat::Jpeg);
+    assert_eq!(md.gps, None);
+    assert_eq!(md.camera_make.as_deref(), Some("TestCam"));
+
+    // Originals ignore the rendering options.
+    let e = export_zip(
+        &lib,
+        &[p],
+        json!({"variant": "original", "format": "png", "max_width": 10}),
+    )
+    .await;
+    assert_eq!(e, [("p.jpg".to_owned(), original)]);
+
+    // A video ships its stored file, even when it carries edits.
+    let v = lib
+        .add("2024/v.mp4", b"video bytes", |f| MediaFixture {
+            kind: MediaKind::Video,
+            format: MediaFormat::Mp4,
+            ..f
+        })
+        .await;
+    ok(&lib
+        .call(
+            "editor",
+            "PUT",
+            &format!("/api/v1/media/{v}/edits"),
+            Some(json!({"edits": {"version": 1, "orientation": 6}})),
+        )
+        .await);
+    let e = export_zip(&lib, &[v], json!({"variant": "current", "format": "png"})).await;
+    assert_eq!(e, [("v.mp4".to_owned(), b"video bytes".to_vec())]);
+    let d = lib
+        .get(
+            "viewer",
+            &format!("/api/v1/media/{v}/download?variant=current"),
+        )
+        .await;
+    assert_eq!(d.status, StatusCode::OK);
+    assert_eq!(&d.body[..], b"video bytes");
+
+    // A missing file to render fails the request before anything is streamed.
+    let gone = jpeg_item(&lib, "2024/gone.jpg", 23).await;
+    std::fs::remove_file(lib.root.join("2024/gone.jpg")).unwrap();
+    let ids = [p.0, gone.0];
+    let r = lib
+        .call(
+            "viewer",
+            "POST",
+            "/api/v1/export",
+            Some(json!({"media": ids, "options": {"variant": "current", "format": "png"}})),
+        )
+        .await;
+    assert!(!r.status.is_success(), "{}", r.status);
+    assert_eq!(r.error_code(), ErrorCode::MediaOffline);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_exports_of_one_item_in_two_formats() {
+    let lib = Lib::new().await;
+    let p = jpeg_item(&lib, "2024/c.jpg", 31).await;
+    let jpeg = json!({"variant": "current", "format": "jpeg", "max_width": 40});
+    let png = json!({"variant": "current", "format": "png", "max_width": 40});
+    let one = [p];
+    for _ in 0..3 {
+        let (a, b) = tokio::join!(
+            export_zip(&lib, &one, jpeg.clone()),
+            export_zip(&lib, &one, png.clone())
+        );
+        assert_eq!(a[0].0, "c.jpg");
+        assert_eq!(jpeg_dims(&a[0].1), (40, 27));
+        assert_eq!(b[0].0, "c.png");
+        assert_eq!(png_dims(&b[0].1), (40, 27));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exports_render_lazily_within_a_small_cache_budget() {
+    use futures_util::{StreamExt, TryStreamExt};
+    use gallery_types::api::media::{DownloadVariant, ExportFormat, ExportOptions};
+
+    let lib = Lib::with(|c| c.cache.derivatives_mb = 1).await;
+    let big = fixtures::jpeg_with_exif(&fixtures::quadrants(600, 400), &ExifSpec::default());
+    let mut ids = Vec::new();
+    for i in 0..5u8 {
+        let rel = format!("2024/big{i}.jpg");
+        ids.push(
+            lib.add(&rel, &big, |mut f| {
+                f.size = i64::try_from(big.len()).unwrap();
+                f.sha256 = Some(gallery_types::Sha256Digest([40 + i; 32]));
+                f
+            })
+            .await,
+        );
+    }
+    let options = |format| ExportOptions {
+        variant: DownloadVariant::Current,
+        format: Some(format),
+        max_dimension: None,
+        max_width: None,
+        max_height: None,
+        quality: None,
+        include_metadata: false,
+    };
+    let library = lib.app.state().library();
+    let cached = || {
+        walk_count(
+            &lib.app
+                .state()
+                .config()
+                .paths
+                .cache_dir
+                .join("derivatives/d"),
+        )
+    };
+    // 5 uncompressed TIFFs of 600×400 (720 KB each) against a 1 MiB budget.
+    let entries = library
+        .export_entries(ids.clone(), options(ExportFormat::Tiff))
+        .await
+        .unwrap();
+    assert_eq!(cached(), 0, "nothing is rendered before streaming");
+    let chunks: Vec<bytes::Bytes> = library.export_stream(entries).try_collect().await.unwrap();
+    let e = zip_entries(&chunks.concat());
+    assert_eq!(e.len(), 5);
+    for (i, (name, data)) in e.iter().enumerate() {
+        assert_eq!(name, &format!("big{i}.tif"));
+        assert!(data.starts_with(b"II*\0"));
+        assert!(data.len() >= 600 * 400 * 3, "{name}: {}", data.len());
+    }
+
+    // Entries render the rendition resolved when the export was prepared: edits
+    // saved or reverted while it streams do not change the archive.
+    let edited = jpeg_item(&lib, "2024/edited.jpg", 61).await;
+    let plain = jpeg_item(&lib, "2024/plain.jpg", 62).await;
+    let edits_path = |id: MediaId| format!("/api/v1/media/{id}/edits");
+    let turn = json!({"edits": {"version": 1, "orientation": 6}});
+    ok(&lib
+        .call("editor", "PUT", &edits_path(edited), Some(turn.clone()))
+        .await);
+    let entries = library
+        .export_entries(vec![edited, plain], options(ExportFormat::Png))
+        .await
+        .unwrap();
+    ok(&lib
+        .call("editor", "DELETE", &edits_path(edited), None)
+        .await);
+    ok(&lib
+        .call("editor", "PUT", &edits_path(plain), Some(turn))
+        .await);
+    let chunks: Vec<bytes::Bytes> = library.export_stream(entries).try_collect().await.unwrap();
+    let e = zip_entries(&chunks.concat());
+    assert_eq!(e[0].0, "edited.png");
+    assert_eq!(
+        png_dims(&e[0].1),
+        (64, 96),
+        "rendered with the edits selected"
+    );
+    assert_eq!(e[1].0, "plain.png");
+    assert_eq!(
+        png_dims(&e[1].1),
+        (96, 64),
+        "rendered without the later edits"
+    );
+
+    // Removing the item from the library while the archive streams does not change
+    // its entry: the render uses the files resolved when the export was prepared.
+    let gone = jpeg_item(&lib, "2024/removed.jpg", 63).await;
+    let entries = library
+        .export_entries(vec![gone], options(ExportFormat::Png))
+        .await
+        .unwrap();
+    ok(&lib
+        .call(
+            "editor",
+            "POST",
+            "/api/v1/media/remove",
+            Some(json!({"media": [gone.0], "delete_files": false})),
+        )
+        .await);
+    assert!(
+        !lib.get("viewer", &format!("/api/v1/media/{gone}"))
+            .await
+            .status
+            .is_success()
+    );
+    let chunks: Vec<bytes::Bytes> = library.export_stream(entries).try_collect().await.unwrap();
+    let e = zip_entries(&chunks.concat());
+    assert_eq!(e[0].0, "removed.png");
+    assert_eq!(png_dims(&e[0].1), (96, 64));
+
+    // A render that fails mid-stream ends the stream with an error after the entries
+    // before it (the client sees a truncated download).
+    let bad = lib
+        .add("2024/bad.jpg", b"not a jpeg at all", |mut f| {
+            f.size = 17;
+            f.sha256 = Some(gallery_types::Sha256Digest([60; 32]));
+            f
+        })
+        .await;
+    let entries = library
+        .export_entries(vec![ids[0], bad, ids[1]], options(ExportFormat::Png))
+        .await
+        .unwrap();
+    let mut s = Box::pin(library.export_stream(entries));
+    let mut sent = Vec::new();
+    let err = loop {
+        match s.next().await {
+            Some(Ok(b)) => sent.extend_from_slice(&b),
+            Some(Err(e)) => break e,
+            None => panic!("the stream ended without an error"),
+        }
+    };
+    assert!(s.next().await.is_none());
+    assert!(!err.to_string().is_empty());
+    assert!(sent.starts_with(b"PK\x03\x04"));
+    assert!(
+        sent.windows(4).any(|w| w == b"\x89PNG"),
+        "the first entry was sent"
+    );
+    assert!(
+        !sent.windows(4).any(|w| w == b"PK\x01\x02"),
+        "no central directory"
+    );
+}

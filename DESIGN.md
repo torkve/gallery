@@ -134,7 +134,9 @@ tract-onnx (default face engine, pure Rust) with `ort` behind the `faces-ort` fe
 webauthn-rs 0.6, argon2, an own RFC 6238 TOTP on hmac/sha1, cap-std (beneath-root path
 resolution), landlock + seccompiler (worker sandbox), rust-embed, qrcode, time, tracing,
 clap, thiserror/anyhow. RAW: an own TIFF-structure extractor of the embedded preview
-(`rawler` was not needed). Derivatives are JPEG (previews also WebP by `Accept`).
+(`rawler` was not needed). Derivatives are JPEG (previews also WebP by `Accept`); export
+renders are JPEG, PNG, TIFF or BMP through `image`'s encoders, and the EXIF they carry
+on request is re-encoded with kamadak-exif's writer.
 
 ### 3.3 Process model: the media worker
 
@@ -377,8 +379,14 @@ database is the owner's step and has not been done (KNOWN-LIMITATIONS.md).
 - **Rendering**: the §4.3 pipeline, colour math ported from Shotwell's
   `ColorTransformation` so imported edits look the same; golden-image tests.
 - **Derivatives** (cache keyed by source SHA-256 + `edits_rev` + variant): thumbnails
-  256/512, preview 2048 (JPEG or WebP by `Accept`), face crops. The cache has a size
-  budget (`cache.derivatives_mb`); an hourly job evicts the least recently used files.
+  256/512, preview 2048 (JPEG or WebP by `Accept`), face crops, and full renders for
+  downloads and exports of `current` (JPEG, PNG, TIFF or BMP; bounded by longest edge,
+  width and/or height as one box, never upscaled; optionally with the source's EXIF —
+  read by a bounded walker, orientation reset, dimensions corrected, thumbnail and maker
+  note dropped, capture time and GPS replaced by the library's — in JPEG and PNG). The
+  variant name covers format, bounds, quality and a digest of the EXIF overrides. The cache has a
+  size budget (`cache.derivatives_mb`); an hourly job evicts the least recently used
+  files. A ZIP export renders each entry right before writing it.
 - **Video**: poster frame and thumbnails; originals served with HTTP Range; codecs or
   containers a browser cannot play (AVI, MTS, HEVC) get a cached H.264/AAC MP4 produced
   once by a job, in separate transcode workers with their own wall-clock and CPU limits

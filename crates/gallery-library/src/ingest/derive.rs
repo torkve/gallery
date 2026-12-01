@@ -7,10 +7,14 @@
 use std::sync::Arc;
 
 use gallery_db::jobs::{self, NewJob, priority};
-use gallery_media::derive::Variant;
+use gallery_media::derive::{OutputFormat, Variant};
+use gallery_media::metadata::exif_out::ExifFacts;
 use gallery_media::singleflight::SingleFlight;
 use gallery_media::video::Playability;
 use gallery_media::{ErrorKind, ProduceError, Source, WorkerError};
+use gallery_types::GeoPoint;
+use gallery_types::api::media::ExportFormat;
+use gallery_types::time::TakenAt;
 use gallery_types::{
     ChangeEntity, ChangeOp, MediaFormat, MediaId, MediaKind, Sha256Digest, Timestamp,
 };
@@ -20,7 +24,7 @@ use super::commit::kinds;
 use super::{Ingest, IngestError, TRANSCODE_MAX_EDGE};
 use crate::derivatives::{
     Derivative, DerivativeError, DerivativeKind, DerivativeRequest, DerivativeSource, DeriveFuture,
-    EnhanceFuture, RenderFuture,
+    EnhanceFuture, ExportRender, RenderFuture,
 };
 use crate::files::FileLocation;
 use crate::media::StoredFile;
@@ -316,27 +320,53 @@ impl MediaDerivatives {
                 return Err(DerivativeError::Failed(format!("no {n} px thumbnail")));
             }
             DerivativeKind::Preview { .. } => Variant::Preview2048,
-            DerivativeKind::Full {
-                max_dimension,
-                quality,
-                ..
-            } => Variant::Full {
-                max_edge: max_dimension,
-                quality: quality.unwrap_or(FULL_QUALITY),
-            },
+            k @ DerivativeKind::Full { .. } => {
+                full_variant(k, req.detail.summary.taken_at, req.detail.location)?
+            }
             DerivativeKind::Stream => {
                 return self.stream(&src.sha256, &master, req.media_id).await;
             }
         };
+        self.finish(&src, variant).await
+    }
+
+    /// Renders an export entry from its snapshot ([`ExportRender`]): no database read
+    /// beyond storing a missing content hash.
+    async fn produce_export(&self, req: ExportRender) -> Result<Derivative, DerivativeError> {
+        let variant = full_variant(req.kind, req.taken, req.location)?;
+        let master = &req.master;
+        self.ingest
+            .media()
+            .allow_read_paths(&[master.location.root.clone(), req.source.root.clone()]);
+        let sha256 = self
+            .master_sha256(req.media_id, master, Timestamp::now())
+            .await?;
+        let src = Source {
+            sha256,
+            edits_rev: i64::from(req.edits_rev),
+            kind: MediaKind::Photo,
+            input: master.location.display_path(),
+            development: (req.source != master.location).then(|| req.source.display_path()),
+            edits: req.edits,
+        };
+        self.finish(&src, variant).await
+    }
+
+    /// Produces (or finds cached) `variant` of `src`.
+    async fn finish(&self, src: &Source, variant: Variant) -> Result<Derivative, DerivativeError> {
         let p = self
             .ingest
             .media()
-            .derivative(&src, variant)
+            .derivative(src, variant)
             .await
             .map_err(produce_error)?;
+        let content_type = match variant {
+            Variant::Full { format, .. } => format.content_type(),
+            _ => "image/jpeg",
+        };
         Ok(Derivative {
             path: p.path,
-            content_type: "image/jpeg".into(),
+            content_type: content_type.into(),
             etag: Some(format!(
                 "\"{}-{}-{}\"",
                 src.sha256,
@@ -351,6 +381,10 @@ impl MediaDerivatives {
 impl DerivativeSource for MediaDerivatives {
     fn derive(&self, req: DerivativeRequest) -> DeriveFuture<'_> {
         Box::pin(self.produce(req))
+    }
+
+    fn render_export(&self, req: ExportRender) -> DeriveFuture<'_> {
+        Box::pin(self.produce_export(req))
     }
 
     fn enhance(&self, req: DerivativeRequest) -> EnhanceFuture<'_> {
@@ -391,6 +425,50 @@ impl DerivativeSource for MediaDerivatives {
                 .await
                 .map_err(produce_error)
         })
+    }
+}
+
+/// The worker variant of a [`DerivativeKind::Full`]; with `include_metadata` the
+/// item's capture time and location replace the file's in the copied EXIF.
+fn full_variant(
+    kind: DerivativeKind,
+    taken: Option<TakenAt>,
+    location: Option<GeoPoint>,
+) -> Result<Variant, DerivativeError> {
+    let DerivativeKind::Full {
+        max_dimension,
+        max_width,
+        max_height,
+        format,
+        quality,
+        include_metadata,
+    } = kind
+    else {
+        return Err(DerivativeError::Failed(format!(
+            "{kind:?} is not a full render"
+        )));
+    };
+    Ok(Variant::Full {
+        max_edge: max_dimension,
+        max_width,
+        max_height,
+        quality: quality.unwrap_or(FULL_QUALITY),
+        format: output_format(format),
+        exif: include_metadata.then(|| ExifFacts {
+            taken: taken.map(|t| t.local),
+            offset_min: taken.and_then(|t| t.offset_min),
+            location,
+        }),
+    })
+}
+
+/// The media worker's encoding of an export format (`None`: JPEG).
+pub fn output_format(format: Option<ExportFormat>) -> OutputFormat {
+    match format {
+        None | Some(ExportFormat::Jpeg) => OutputFormat::Jpeg,
+        Some(ExportFormat::Png) => OutputFormat::Png,
+        Some(ExportFormat::Tiff) => OutputFormat::Tiff,
+        Some(ExportFormat::Bmp) => OutputFormat::Bmp,
     }
 }
 

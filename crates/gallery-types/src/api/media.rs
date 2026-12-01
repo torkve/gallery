@@ -731,12 +731,12 @@ pub enum BulkOp {
         /// Event.
         event: Option<EventId>,
     },
-    /// Rotate by a quarter turn (updates the orientation edit).
+    /// Rotate by a quarter turn (updates the orientation edit; videos are skipped).
     Rotate {
         /// Direction.
         direction: RotateDirection,
     },
-    /// Mirror (updates the orientation edit).
+    /// Mirror (updates the orientation edit; videos are skipped).
     Flip {
         /// Axis.
         axis: FlipAxis,
@@ -976,7 +976,9 @@ string_enum! {
     pub enum DownloadVariant {
         /// The master file, byte for byte.
         Original => "original",
-        /// Full-resolution JPEG with edits applied (or the current file when unedited).
+        /// The current rendition. A download renders an edited photo as JPEG and sends
+        /// anything else as stored (an unedited RAW as the RAW; videos always). An
+        /// export renders more photos: see [`ExportOptions`].
         Current => "current",
     }
 }
@@ -997,25 +999,71 @@ impl Example for DownloadQuery {
     }
 }
 
-/// Export options.
+string_enum! {
+    /// File format of rendered export entries.
+    pub enum ExportFormat {
+        /// JPEG (`.jpg`).
+        Jpeg => "jpeg",
+        /// PNG, 8-bit RGB (`.png`).
+        Png => "png",
+        /// Uncompressed TIFF, 8-bit RGB (`.tif`).
+        Tiff => "tiff",
+        /// 24-bit BMP (`.bmp`).
+        Bmp => "bmp",
+    }
+}
+
+/// Export options. Everything but `variant` applies to `current` only and is ignored
+/// for `original`.
+///
+/// A `current` photo is rendered (edits applied, then fitted and encoded) when it is
+/// edited, when any of `format`, `max_dimension`, `max_width`, `max_height` or
+/// `quality` is given, when `include_metadata` is `false`, when its current file is a
+/// camera RAW (rendered from its embedded preview), or when its location in the
+/// library may differ from the file's (set or cleared by hand, or supplied by a
+/// device); otherwise its current file is sent as stored. A capture time changed in
+/// the library does not by itself cause a render: the library does not record where
+/// the time came from. Videos, and every file of an `original` export, are always sent as
+/// stored with whatever metadata they contain. The size bounds apply together, as one
+/// box, and never enlarge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ExportOptions {
     /// Variant (default `original`).
     #[serde(default = "default_variant")]
     pub variant: DownloadVariant,
-    /// Scale `current` renditions so the long edge is at most this many pixels.
+    /// File format of rendered entries (default `jpeg`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<ExportFormat>,
+    /// Scale rendered entries so that neither side exceeds this many pixels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_dimension: Option<u32>,
-    /// JPEG quality 1…100 for `current` (default 90).
+    /// Scale rendered entries so the width is at most this many pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_width: Option<u32>,
+    /// Scale rendered entries so the height is at most this many pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_height: Option<u32>,
+    /// JPEG quality 1…100 (default 92); ignored by the other formats.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality: Option<u8>,
-    /// Write title/comment/tags/rating into the exported JPEGs (`current` only).
-    #[serde(default)]
+    /// Metadata of `current` photos (default `true`). `true`: rendered JPEG and PNG
+    /// entries get the photo file's EXIF (camera, exposure, …) with the library's
+    /// capture time and location (no location: no GPS tags), `Orientation` reset to 1,
+    /// the pixel dimensions set to the output's and the embedded thumbnail and maker
+    /// note left out; nothing when the file has no EXIF, or when a JPEG's block would
+    /// exceed one APP1 segment (64 KiB). `false`: every photo is rendered, without
+    /// metadata. Rendered TIFF and BMP entries never carry metadata. Title, comment,
+    /// tags and rating are not written.
+    #[serde(default = "default_include_metadata")]
     pub include_metadata: bool,
 }
 
 fn default_variant() -> DownloadVariant {
     DownloadVariant::Original
+}
+
+fn default_include_metadata() -> bool {
+    true
 }
 
 /// `POST /export`: streams `application/zip`.
@@ -1034,7 +1082,10 @@ impl Example for ExportRequest {
             media: MediaSelection::example().media,
             options: ExportOptions {
                 variant: DownloadVariant::Current,
+                format: Some(ExportFormat::Jpeg),
                 max_dimension: Some(2048),
+                max_width: None,
+                max_height: None,
                 quality: Some(90),
                 include_metadata: true,
             },
@@ -1169,6 +1220,21 @@ mod tests {
     fn export_defaults() {
         let r: ExportRequest = serde_json::from_str(r#"{"media":[1],"options":{}}"#).unwrap();
         assert_eq!(r.options.variant, DownloadVariant::Original);
-        assert!(!r.options.include_metadata);
+        assert!(r.options.include_metadata);
+        assert_eq!(r.options.format, None);
+        assert_eq!((r.options.max_width, r.options.max_height), (None, None));
+        let r: ExportRequest = serde_json::from_str(
+            r#"{"media":[1],"options":{"variant":"current","format":"png","max_width":800,"max_height":600}}"#,
+        )
+        .unwrap();
+        assert_eq!(r.options.format, Some(ExportFormat::Png));
+        assert_eq!(
+            (r.options.max_width, r.options.max_height),
+            (Some(800), Some(600))
+        );
+        assert!(
+            serde_json::from_str::<ExportRequest>(r#"{"media":[1],"options":{"format":"gif"}}"#)
+                .is_err()
+        );
     }
 }

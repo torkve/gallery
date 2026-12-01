@@ -4,11 +4,16 @@
 //! purpose flags "data descriptor follows" (the CRC is known only after streaming the
 //! file) and "UTF-8 names". Entries of 4 GiB or more, offsets beyond 4 GiB and more
 //! than 65 534 entries use the ZIP64 extensions. Files are opened one at a time, so an
-//! export holds one descriptor regardless of its size.
+//! export holds one descriptor regardless of its size. Rendered entries
+//! ([`EntrySource::Render`]) are produced when the stream reaches them and opened at
+//! once, so a render is never left waiting in the derivative cache (whose eviction
+//! spares files only briefly) while earlier entries stream.
 
 use std::collections::{HashSet, VecDeque};
+use std::future::Future;
 use std::io;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -18,6 +23,7 @@ use tokio::io::AsyncReadExt;
 use gallery_types::LocalDateTime;
 use gallery_types::tags::name_key;
 
+use crate::derivatives::ExportRender;
 use crate::files::{FileLocation, LibraryFiles, split_name};
 
 /// Size of the chunks the stream yields while copying file content.
@@ -27,16 +33,27 @@ const U32_LIMIT: u64 = 0xFFFF_FFFF;
 const U16_LIMIT: u64 = 0xFFFF;
 
 /// Where the bytes of an entry come from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum EntrySource {
     /// A library file, opened beneath its root.
     Library(FileLocation),
     /// A server-owned file (derivative cache).
     Path(PathBuf),
+    /// A render of an item, produced by the stream's [`RenderEntry`] when the entry
+    /// is reached, from the rendition (source file, edits, revision) resolved when the
+    /// export was prepared.
+    Render(Box<ExportRender>),
 }
 
+/// Future of a [`RenderEntry`] call: the path of the produced file.
+pub type RenderFuture = Pin<Box<dyn Future<Output = io::Result<PathBuf>> + Send>>;
+
+/// Produces the file of an [`EntrySource::Render`] entry; the stream opens it right
+/// after the future resolves.
+pub type RenderEntry = Arc<dyn Fn(ExportRender) -> RenderFuture + Send + Sync>;
+
 /// One archive member.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ZipEntry {
     /// Name inside the archive (see [`unique_names`]).
     pub name: String,
@@ -114,6 +131,7 @@ struct Current {
 struct State {
     entries: VecDeque<ZipEntry>,
     files: Arc<dyn LibraryFiles>,
+    render: Option<RenderEntry>,
     offset: u64,
     central: Vec<Central>,
     current: Option<Current>,
@@ -256,12 +274,22 @@ fn central_directory(central: &[Central], cd_offset: u64, zip64_at: u64) -> Byte
 
 async fn open_entry(
     files: &Arc<dyn LibraryFiles>,
+    render: Option<&RenderEntry>,
     source: EntrySource,
 ) -> io::Result<std::fs::File> {
+    let source = match source {
+        EntrySource::Render(req) => {
+            let render =
+                render.ok_or_else(|| io::Error::other("this export cannot render entries"))?;
+            EntrySource::Path(render(*req).await?)
+        }
+        s => s,
+    };
     let files = files.clone();
     tokio::task::spawn_blocking(move || match source {
         EntrySource::Library(loc) => files.open(&loc),
         EntrySource::Path(p) => std::fs::File::open(p),
+        EntrySource::Render(_) => Err(io::Error::other("unresolved render")),
     })
     .await
     .map_err(io::Error::other)?
@@ -295,7 +323,7 @@ impl State {
             return Ok(Some((dd, self)));
         }
         if let Some(entry) = self.entries.pop_front() {
-            let file = open_entry(&self.files, entry.source).await?;
+            let file = open_entry(&self.files, self.render.as_ref(), entry.source).await?;
             let expected = file.metadata()?.len();
             let (time, date) = dos_datetime(entry.modified);
             let zip64 = expected >= self.zip64_at;
@@ -332,11 +360,13 @@ impl State {
 fn stream_with_threshold(
     entries: Vec<ZipEntry>,
     files: Arc<dyn LibraryFiles>,
+    render: Option<RenderEntry>,
     zip64_at: u64,
 ) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
     let state = State {
         entries: entries.into(),
         files,
+        render,
         offset: 0,
         central: Vec::new(),
         current: None,
@@ -346,13 +376,16 @@ fn stream_with_threshold(
     futures_util::stream::try_unfold(state, State::step)
 }
 
-/// The archive of `entries` as a byte stream. An I/O error ends the stream with that
-/// error (the client sees a truncated download).
+/// The archive of `entries` as a byte stream; `render` produces the
+/// [`EntrySource::Render`] entries (without it they fail). An error opening or
+/// rendering an entry, or reading it, ends the stream with that error after the
+/// entries before it (the client sees a truncated download).
 pub fn zip_stream(
     entries: Vec<ZipEntry>,
     files: Arc<dyn LibraryFiles>,
+    render: Option<RenderEntry>,
 ) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
-    stream_with_threshold(entries, files, U32_LIMIT)
+    stream_with_threshold(entries, files, render, U32_LIMIT)
 }
 
 #[cfg(test)]
@@ -415,7 +448,7 @@ mod tests {
             });
         }
         let files: Arc<dyn LibraryFiles> = Arc::new(LocalFiles::new(dir.path().join("trash")));
-        let chunks: Vec<Bytes> = stream_with_threshold(entries, files, threshold)
+        let chunks: Vec<Bytes> = stream_with_threshold(entries, files, None, threshold)
             .try_collect()
             .await
             .unwrap();
@@ -458,7 +491,110 @@ mod tests {
                 rel_path: "missing.jpg".into(),
             }),
         }];
-        let r: io::Result<Vec<Bytes>> = zip_stream(entries, files).try_collect().await;
+        let r: io::Result<Vec<Bytes>> = zip_stream(entries, files, None).try_collect().await;
+        assert!(r.is_err());
+    }
+
+    #[tokio::test]
+    async fn renders_are_produced_in_order_and_a_failure_ends_the_stream() {
+        use crate::derivatives::DerivativeKind;
+        use crate::media::StoredFile;
+        use futures_util::StreamExt;
+        use gallery_types::MediaId;
+        use std::sync::Mutex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let files: Arc<dyn LibraryFiles> = Arc::new(LocalFiles::new(dir.path().join("t")));
+        let out = dir.path().to_path_buf();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let log = calls.clone();
+        // Item 3 fails to render; the others render to `<id>.jpg`.
+        let render: RenderEntry = Arc::new(move |req: ExportRender| {
+            let (out, log, id) = (out.clone(), log.clone(), req.media_id);
+            Box::pin(async move {
+                log.lock().unwrap().push(id.0);
+                if id.0 == 3 {
+                    return Err(io::Error::other("corrupt"));
+                }
+                let p = out.join(format!("{}.jpg", id.0));
+                std::fs::write(&p, format!("render {}", id.0)).unwrap();
+                Ok(p)
+            }) as RenderFuture
+        });
+        let entry = |id: i64| ZipEntry {
+            name: format!("{id}.jpg"),
+            modified: None,
+            source: EntrySource::Render(Box::new(ExportRender {
+                media_id: MediaId(id),
+                kind: DerivativeKind::FULL,
+                master: StoredFile {
+                    location: FileLocation {
+                        root: PathBuf::from("/lib"),
+                        rel_path: format!("{id}.jpg"),
+                    },
+                    file_name: format!("{id}.jpg"),
+                    format: gallery_types::MediaFormat::Jpeg,
+                    size: 1,
+                    sha256: None,
+                    offline: false,
+                },
+                source: FileLocation {
+                    root: PathBuf::from("/lib"),
+                    rel_path: format!("{id}.jpg"),
+                },
+                edits: None,
+                edits_rev: 0,
+                taken: None,
+                location: None,
+            })),
+        };
+        let entries = vec![entry(1), entry(2)];
+        let chunks: Vec<Bytes> = zip_stream(entries, files.clone(), Some(render.clone()))
+            .try_collect()
+            .await
+            .unwrap();
+        check(
+            chunks.concat(),
+            &[
+                ("1.jpg".into(), b"render 1".to_vec()),
+                ("2.jpg".into(), b"render 2".to_vec()),
+            ],
+        );
+        // Lazily: nothing is rendered before the stream is polled, and the second
+        // entry only after the first one's header went out.
+        calls.lock().unwrap().clear();
+        let mut s = Box::pin(zip_stream(
+            vec![entry(1), entry(3), entry(4)],
+            files.clone(),
+            Some(render),
+        ));
+        assert!(calls.lock().unwrap().is_empty());
+        let first = s.next().await.unwrap().unwrap();
+        assert!(first.starts_with(b"PK\x03\x04"));
+        assert_eq!(*calls.lock().unwrap(), [1]);
+        let mut rest = Vec::new();
+        let err = loop {
+            match s.next().await {
+                Some(Ok(b)) => rest.push(b),
+                Some(Err(e)) => break e,
+                None => panic!("the stream ended without the render error"),
+            }
+        };
+        assert_eq!(err.to_string(), "corrupt");
+        assert!(s.next().await.is_none());
+        // Entry 1 was written completely (data and descriptor); entry 4 was never
+        // rendered.
+        let mut sent = first.to_vec();
+        for b in &rest {
+            sent.extend_from_slice(b);
+        }
+        let has = |needle: &[u8]| sent.windows(needle.len()).any(|w| w == needle);
+        assert!(has(b"render 1"));
+        assert!(has(b"PK\x07\x08"));
+        assert!(!has(b"PK\x01\x02"), "no central directory");
+        assert_eq!(*calls.lock().unwrap(), [1, 3]);
+        // Without a renderer a render entry fails the stream.
+        let r: io::Result<Vec<Bytes>> = zip_stream(vec![entry(1)], files, None).try_collect().await;
         assert!(r.is_err());
     }
 }

@@ -117,11 +117,10 @@ impl std::fmt::Debug for Derivatives {
 
 fn variant_ext(v: &Variant) -> &'static str {
     match v {
-        Variant::Thumb256
-        | Variant::Thumb512
-        | Variant::Preview2048
-        | Variant::FaceCrop { .. }
-        | Variant::Full { .. } => "jpg",
+        Variant::Thumb256 | Variant::Thumb512 | Variant::Preview2048 | Variant::FaceCrop { .. } => {
+            "jpg"
+        }
+        Variant::Full { format, .. } => format.extension(),
         Variant::Rgb { .. } => "rgb",
     }
 }
@@ -475,10 +474,7 @@ impl Derivatives {
                     .unsaved_slots
                     .try_acquire()
                     .map_err(|_| ProduceError::Busy)?;
-                let variant = Variant::Full {
-                    max_edge: Some(max_edge),
-                    quality,
-                };
+                let variant = Variant::full_jpeg(Some(max_edge), quality);
                 let path = self
                     .inner
                     .cache

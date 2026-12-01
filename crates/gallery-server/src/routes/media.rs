@@ -9,7 +9,6 @@ use axum::{Json, Router};
 use futures_util::TryStreamExt;
 
 use gallery_library::derivatives::DerivativeKind;
-use gallery_library::export::zip_stream;
 use gallery_library::files::split_name;
 use gallery_library::media::{CurrentFile, StoredFile};
 use gallery_types::api::common::effective_limit;
@@ -528,12 +527,7 @@ async fn download(
         DownloadVariant::Current => match lib.current(id).await? {
             CurrentFile::Stored(f) => serve_stored(&state, &headers, f, "attachment").await,
             CurrentFile::Render { source, .. } => {
-                let kind = DerivativeKind::Full {
-                    max_dimension: None,
-                    quality: None,
-                    include_metadata: false,
-                };
-                let (d, _) = lib.derive(id, kind).await?;
+                let (d, _) = lib.derive(id, DerivativeKind::FULL).await?;
                 let file = open_derivative(&d).await?;
                 let (stem, _) = split_name(&source.file_name);
                 serve_file(
@@ -555,6 +549,9 @@ async fn download(
     }
 }
 
+/// Largest export size bound (pixels per side; the JPEG limit).
+const MAX_EXPORT_BOUND: u32 = 65_535;
+
 fn validate_export(r: &ExportRequest) -> ApiResult<()> {
     if r.media.is_empty() {
         return Err(ApiError::new(
@@ -568,6 +565,20 @@ fn validate_export(r: &ExportRequest) -> ApiResult<()> {
             ApiError::new(ErrorCode::ValidationFailed, "options.quality: 1…100")
                 .with_details(serde_json::json!({ "field": "options.quality" })),
         );
+    }
+    let bounds = [
+        ("max_dimension", r.options.max_dimension),
+        ("max_width", r.options.max_width),
+        ("max_height", r.options.max_height),
+    ];
+    for (name, bound) in bounds {
+        if bound.is_some_and(|b| !(1..=MAX_EXPORT_BOUND).contains(&b)) {
+            return Err(ApiError::new(
+                ErrorCode::ValidationFailed,
+                format!("options.{name}: 1…{MAX_EXPORT_BOUND}"),
+            )
+            .with_details(serde_json::json!({ "field": format!("options.{name}") })));
+        }
     }
     if r.media.len() > gallery_types::api::common::MAX_SELECTION {
         return Err(ApiError::new(
@@ -595,7 +606,7 @@ async fn export(
 async fn zip_response(state: &AppState, r: ExportRequest) -> ApiResult<Response> {
     let lib = state.library();
     let entries = lib.export_entries(r.media, r.options).await?;
-    let stream = zip_stream(entries, lib.files().clone()).inspect_err(|e| {
+    let stream = lib.export_stream(entries).inspect_err(|e| {
         tracing::warn!(error = %e, "export stream aborted");
     });
     Response::builder()

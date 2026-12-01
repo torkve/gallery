@@ -2720,6 +2720,7 @@ POST /api/v1/export
   ],
   "options": {
     "variant": "current",
+    "format": "jpeg",
     "max_dimension": 2048,
     "quality": 90,
     "include_metadata": true
@@ -2752,6 +2753,7 @@ POST /api/v1/export/tickets
   ],
   "options": {
     "variant": "current",
+    "format": "jpeg",
     "max_dimension": 2048,
     "quality": 90,
     "include_metadata": true
@@ -6272,7 +6274,7 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
         "op",
         "args"
       ],
-      "description": "Rotate by a quarter turn (updates the orientation edit)."
+      "description": "Rotate by a quarter turn (updates the orientation edit; videos are skipped)."
     },
     {
       "type": "object",
@@ -6298,7 +6300,7 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
         "op",
         "args"
       ],
-      "description": "Mirror (updates the orientation edit)."
+      "description": "Mirror (updates the orientation edit; videos are skipped)."
     },
     {
       "type": "object",
@@ -7684,7 +7686,7 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
     {
       "type": "string",
       "const": "current",
-      "description": "Full-resolution JPEG with edits applied (or the current file when unedited)."
+      "description": "The current rendition. A download renders an edited photo as JPEG and sends\nanything else as stored (an unedited RAW as the RAW; videos always). An\nexport renders more photos: see [`ExportOptions`]."
     }
   ],
   "description": "Which rendition to download or export."
@@ -8466,6 +8468,37 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
 }
 ```
 
+<a id="type-exportformat"></a>
+### `ExportFormat`
+
+```json
+{
+  "oneOf": [
+    {
+      "type": "string",
+      "const": "jpeg",
+      "description": "JPEG (`.jpg`)."
+    },
+    {
+      "type": "string",
+      "const": "png",
+      "description": "PNG, 8-bit RGB (`.png`)."
+    },
+    {
+      "type": "string",
+      "const": "tiff",
+      "description": "Uncompressed TIFF, 8-bit RGB (`.tif`)."
+    },
+    {
+      "type": "string",
+      "const": "bmp",
+      "description": "24-bit BMP (`.bmp`)."
+    }
+  ],
+  "description": "File format of rendered export entries."
+}
+```
+
 <a id="type-exportoptions"></a>
 ### `ExportOptions`
 
@@ -8478,6 +8511,17 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
       "description": "Variant (default `original`).",
       "default": "original"
     },
+    "format": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ExportFormat"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "File format of rendered entries (default `jpeg`)."
+    },
     "max_dimension": {
       "type": [
         "integer",
@@ -8485,7 +8529,25 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
       ],
       "format": "uint32",
       "minimum": 0,
-      "description": "Scale `current` renditions so the long edge is at most this many pixels."
+      "description": "Scale rendered entries so that neither side exceeds this many pixels."
+    },
+    "max_width": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0,
+      "description": "Scale rendered entries so the width is at most this many pixels."
+    },
+    "max_height": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0,
+      "description": "Scale rendered entries so the height is at most this many pixels."
     },
     "quality": {
       "type": [
@@ -8495,15 +8557,15 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
       "format": "uint8",
       "minimum": 0,
       "maximum": 255,
-      "description": "JPEG quality 1…100 for `current` (default 90)."
+      "description": "JPEG quality 1…100 (default 92); ignored by the other formats."
     },
     "include_metadata": {
       "type": "boolean",
-      "description": "Write title/comment/tags/rating into the exported JPEGs (`current` only).",
-      "default": false
+      "description": "Metadata of `current` photos (default `true`). `true`: rendered JPEG and PNG\nentries get the photo file's EXIF (camera, exposure, …) with the library's\ncapture time and location (no location: no GPS tags), `Orientation` reset to 1,\nthe pixel dimensions set to the output's and the embedded thumbnail and maker\nnote left out; nothing when the file has no EXIF, or when a JPEG's block would\nexceed one APP1 segment (64 KiB). `false`: every photo is rendered, without\nmetadata. Rendered TIFF and BMP entries never carry metadata. Title, comment,\ntags and rating are not written.",
+      "default": true
     }
   },
-  "description": "Export options."
+  "description": "Export options. Everything but `variant` applies to `current` only and is ignored\nfor `original`.\n\nA `current` photo is rendered (edits applied, then fitted and encoded) when it is\nedited, when any of `format`, `max_dimension`, `max_width`, `max_height` or\n`quality` is given, when `include_metadata` is `false`, when its current file is a\ncamera RAW (rendered from its embedded preview), or when its location in the\nlibrary may differ from the file's (set or cleared by hand, or supplied by a\ndevice); otherwise its current file is sent as stored. A capture time changed in\nthe library does not by itself cause a render: the library does not record where\nthe time came from. Videos, and every file of an `original` export, are always sent as\nstored with whatever metadata they contain. The size bounds apply together, as one\nbox, and never enlarge."
 }
 ```
 

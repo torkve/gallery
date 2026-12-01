@@ -132,7 +132,10 @@ mod tests {
             media: vec![MediaId(1)],
             options: ExportOptions {
                 variant: DownloadVariant::Original,
+                format: None,
                 max_dimension: None,
+                max_width: None,
+                max_height: None,
                 quality: None,
                 include_metadata: false,
             },

@@ -379,6 +379,50 @@ fn bulk_operations() {
 }
 
 #[test]
+fn rotate_and_flip_skip_videos_and_videos_are_delivered_as_stored() {
+    let (conn, root) = conn();
+    let a = photo(&conn, root, "a.jpg", None);
+    let mut f = MediaFixture::new(root, "2024/v.mp4");
+    f.kind = MediaKind::Video;
+    f.format = MediaFormat::Mp4;
+    let v = f.insert(&conn, NOW).unwrap();
+    let run = |op: BulkOp| media::bulk(&conn, &[a, v], &op, &tz(), NOW).unwrap();
+    let o = run(BulkOp::Rotate {
+        direction: RotateDirection::Cw,
+    });
+    assert_eq!((o.changed, o.skipped), (vec![a], vec![v]));
+    let o = run(BulkOp::Flip {
+        axis: FlipAxis::Vertical,
+    });
+    assert_eq!((o.changed, o.skipped), (vec![a], vec![v]));
+    assert!(media::detail(&conn, v).unwrap().edits.is_none());
+    // A video edited otherwise (an older import) still downloads as its stored file.
+    media::put_edits(
+        &conn,
+        v,
+        &Edits {
+            orientation: Some(Orientation::RightTop),
+            ..Edits::default()
+        },
+        None,
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(
+        media::current_file(&conn, v).unwrap(),
+        CurrentFile::Render { .. }
+    ));
+    match media::delivered_current(&conn, v).unwrap() {
+        CurrentFile::Stored(s) => assert_eq!(s.location.rel_path, "2024/v.mp4"),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        media::delivered_current(&conn, a).unwrap(),
+        CurrentFile::Render { .. }
+    ));
+}
+
+#[test]
 fn bulk_set_adjustments() {
     let (conn, root) = conn();
     let a = photo(&conn, root, "a.jpg", None);

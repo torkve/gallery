@@ -296,8 +296,24 @@ mod tests {
         let out = OutputSpec {
             variant: Variant::Full {
                 max_edge: Some(100),
+                max_width: Some(80),
+                max_height: None,
                 quality: 90,
+                format: crate::derive::OutputFormat::Png,
+                exif: Some(crate::metadata::exif_out::ExifFacts {
+                    taken: Some("2024-05-17T15:00:00".parse().unwrap()),
+                    offset_min: Some(180),
+                    location: Some(gallery_types::GeoPoint {
+                        lat: 59.9,
+                        lon: 30.3,
+                        alt: Some(12.5),
+                    }),
+                }),
             },
+            path: "/o/x.png".into(),
+        };
+        let jpeg = OutputSpec {
+            variant: Variant::full_jpeg(None, 85),
             path: "/o/x.jpg".into(),
         };
         let requests = vec![
@@ -309,7 +325,7 @@ mod tests {
                 input: "/i/a.nef".into(),
                 development: Some("/i/a.jpg".into()),
                 edits: Some(Edits::default()),
-                outputs: vec![out.clone()],
+                outputs: vec![out.clone(), jpeg],
             },
             Request::RawPreview {
                 input: "/i/a.nef".into(),

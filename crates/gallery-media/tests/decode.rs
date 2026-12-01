@@ -379,10 +379,7 @@ fn derivative_variants_and_face_crops() {
             path: d.out("face.jpg"),
         },
         OutputSpec {
-            variant: Variant::Full {
-                max_edge: None,
-                quality: 90,
-            },
+            variant: Variant::full_jpeg(None, 90),
             path: d.out("full.jpg"),
         },
     ];
@@ -425,6 +422,217 @@ fn derivative_variants_and_face_crops() {
     ];
     assert!(derive::render_derivatives(&p, None, None, &partial, &opts(&d.output, None)).is_err());
     assert!(!d.out("new.jpg").exists());
+}
+
+/// The EXIF of an encoded file, if it carries one.
+fn exif_of(path: &std::path::Path) -> Option<exif::Exif> {
+    let mut r = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+    exif::Reader::new().read_from_container(&mut r).ok()
+}
+
+#[test]
+fn full_renders_in_every_format_with_and_without_exif() {
+    use gallery_media::derive::OutputFormat;
+    use gallery_media::fixtures::{Ifd, TiffBuilder, Val, tag};
+    use gallery_media::metadata::exif_out::ExifFacts;
+
+    let facts = ExifFacts {
+        taken: Some("2021-07-04T13:45:10".parse().unwrap()),
+        offset_min: None,
+        location: Some(gallery_types::GeoPoint {
+            lat: 10.5,
+            lon: -20.25,
+            alt: None,
+        }),
+    };
+    let d = Dirs::new();
+    // 96×64 stored, orientation 6 (displayed 64×96), with an EXIF thumbnail in IFD1.
+    let spec = ExifSpec {
+        orientation: 6,
+        ..ExifSpec::default()
+    };
+    let thumb = fixtures::jpeg(&fixtures::quadrants(8, 8), 80);
+    let ifd0 = fixtures::exif_ifd0(&spec).then(
+        Ifd::new()
+            .with(tag::COMPRESSION, Val::Short(vec![6]))
+            .with(tag::JPEG_IF_OFFSET, Val::BlobOffset(thumb.clone()))
+            .with(tag::JPEG_IF_LENGTH, Val::Long(vec![thumb.len() as u32])),
+    );
+    let mut app1 = b"Exif\0\0".to_vec();
+    app1.extend(TiffBuilder::default().build(&ifd0));
+    let jpeg =
+        fixtures::jpeg_insert_app(&fixtures::jpeg(&fixtures::quadrants(96, 64), 90), 1, &app1);
+    let src = d.put("src.jpg", &jpeg);
+    let plain = d.put(
+        "plain.jpg",
+        &fixtures::jpeg(&fixtures::quadrants(96, 64), 90),
+    );
+
+    let formats = [
+        (OutputFormat::Jpeg, &b"\xff\xd8"[..], ImageFormat::Jpeg),
+        (OutputFormat::Png, &b"\x89PNG"[..], ImageFormat::Png),
+        (OutputFormat::Tiff, &b"II*\0"[..], ImageFormat::Tiff),
+        (OutputFormat::Bmp, &b"BM"[..], ImageFormat::Bmp),
+    ];
+    for (format, magic, image_format) in formats {
+        for exif in [true, false] {
+            let name = format!("{format:?}-{exif}.{}", format.extension());
+            let outputs = [OutputSpec {
+                variant: Variant::Full {
+                    max_edge: None,
+                    max_width: Some(32),
+                    max_height: None,
+                    quality: 90,
+                    format,
+                    exif: exif.then_some(facts),
+                },
+                path: d.out(&name),
+            }];
+            let report =
+                derive::render_derivatives(&src, None, None, &outputs, &opts(&d.output, None))
+                    .unwrap();
+            assert_eq!(
+                (report.outputs[0].width, report.outputs[0].height),
+                (32, 48),
+                "{name}"
+            );
+            let bytes = std::fs::read(d.out(&name)).unwrap();
+            assert!(bytes.starts_with(magic), "{name}");
+            let img = image::load_from_memory_with_format(&bytes, image_format)
+                .unwrap()
+                .to_rgb8();
+            assert_eq!(img.dimensions(), (32, 48), "{name}");
+            assert_quadrants(&img, DISPLAYED[5], 60, &name);
+            let found = exif_of(&d.out(&name));
+            let has_make = found
+                .as_ref()
+                .is_some_and(|e| e.get_field(exif::Tag::Make, exif::In::PRIMARY).is_some());
+            if exif && format.carries_exif() {
+                assert!(has_make, "{name}");
+                let e = found.unwrap();
+                let uint = |t| e.get_field(t, exif::In::PRIMARY).unwrap().value.get_uint(0);
+                assert_eq!(uint(exif::Tag::Orientation), Some(1), "{name}");
+                assert_eq!(uint(exif::Tag::PixelXDimension), Some(32), "{name}");
+                assert_eq!(uint(exif::Tag::PixelYDimension), Some(48), "{name}");
+                assert!(
+                    e.get_field(exif::Tag::GPSLatitude, exif::In::PRIMARY)
+                        .is_some(),
+                    "{name}"
+                );
+                assert!(e.fields().all(|f| f.ifd_num == exif::In::PRIMARY), "{name}");
+            } else {
+                assert!(!has_make, "{name}");
+            }
+        }
+    }
+
+    // A source without EXIF gives none; so does a RAW without asking. A RAW's EXIF is
+    // copied without its image-structure tags.
+    let outputs = [OutputSpec {
+        variant: Variant::Full {
+            max_edge: Some(40),
+            max_width: None,
+            max_height: None,
+            quality: 90,
+            format: OutputFormat::Jpeg,
+            exif: Some(facts),
+        },
+        path: d.out("plain-out.jpg"),
+    }];
+    derive::render_derivatives(&plain, None, None, &outputs, &opts(&d.output, None)).unwrap();
+    assert!(exif_of(&d.out("plain-out.jpg")).is_none());
+    let raw = d.put(
+        "a.nef",
+        &fixtures::raw_file(
+            RawKind::Nef,
+            &fixtures::quadrants(96, 64),
+            &ExifSpec::default(),
+        ),
+    );
+    let outputs = [OutputSpec {
+        path: d.out("raw-out.jpg"),
+        ..outputs[0].clone()
+    }];
+    derive::render_derivatives(&raw, None, None, &outputs, &opts(&d.output, None)).unwrap();
+    let e = exif_of(&d.out("raw-out.jpg")).unwrap();
+    assert!(e.get_field(exif::Tag::Model, exif::In::PRIMARY).is_some());
+    for gone in [
+        exif::Tag::StripOffsets,
+        exif::Tag::Compression,
+        exif::Tag::ImageWidth,
+    ] {
+        assert!(e.get_field(gone, exif::In::PRIMARY).is_none(), "{gone}");
+    }
+    assert!(e.fields().all(|f| f.tag.number() != 0x014a), "SubIFDs");
+
+    // The delivered file's EXIF wins over the master's, unless the master is a RAW.
+    let make_of = |out: &str| {
+        exif_of(&d.out(out))
+            .and_then(|e| {
+                e.get_field(exif::Tag::Make, exif::In::PRIMARY)
+                    .map(|f| f.display_value().to_string())
+            })
+            .unwrap_or_default()
+    };
+    let with_make = |make: &'static str| {
+        fixtures::jpeg_with_exif(
+            &fixtures::quadrants(96, 64),
+            &ExifSpec {
+                make,
+                ..ExifSpec::default()
+            },
+        )
+    };
+    let master = d.put("m.jpg", &with_make("Master"));
+    let dev = d.put("m-dev.jpg", &with_make("Dev"));
+    for (input, name) in [(&master, "dev-out.jpg"), (&raw, "raw-dev-out.jpg")] {
+        let outputs = [OutputSpec {
+            path: d.out(name),
+            ..outputs[0].clone()
+        }];
+        derive::render_derivatives(input, Some(&dev), None, &outputs, &opts(&d.output, None))
+            .unwrap();
+    }
+    assert!(
+        make_of("dev-out.jpg").contains("Dev"),
+        "{}",
+        make_of("dev-out.jpg")
+    );
+    assert!(
+        make_of("raw-dev-out.jpg").contains("TestCam"),
+        "{}",
+        make_of("raw-dev-out.jpg")
+    );
+
+    // A block beyond one JPEG APP1 segment: the JPEG gets none, the PNG all of it.
+    let big = fixtures::exif_ifd0(&ExifSpec::default())
+        .with(tag::IMAGE_DESCRIPTION, Val::Ascii("d".repeat(40_000)));
+    let big = TiffBuilder::default().build(&big.with(0x013b, Val::Ascii("a".repeat(40_000))));
+    let png =
+        fixtures::png_insert_chunk(&fixtures::png(&fixtures::quadrants(96, 64)), b"eXIf", &big);
+    let src = d.put("big.png", &png);
+    for (format, name) in [
+        (OutputFormat::Jpeg, "big.jpg"),
+        (OutputFormat::Png, "big-out.png"),
+    ] {
+        let outputs = [OutputSpec {
+            variant: Variant::Full {
+                max_edge: None,
+                max_width: None,
+                max_height: None,
+                quality: 90,
+                format,
+                exif: Some(facts),
+            },
+            path: d.out(name),
+        }];
+        derive::render_derivatives(&src, None, None, &outputs, &opts(&d.output, None)).unwrap();
+    }
+    assert!(exif_of(&d.out("big.jpg")).is_none());
+    let e = exif_of(&d.out("big-out.png")).unwrap();
+    assert!(e.get_field(exif::Tag::Artist, exif::In::PRIMARY).is_some());
+    let jpeg = image::open(d.out("big.jpg")).unwrap();
+    assert_eq!(jpeg.width(), 96);
 }
 
 #[test]

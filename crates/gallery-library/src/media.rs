@@ -355,6 +355,44 @@ pub fn current_file(conn: &Connection, id: MediaId) -> Result<CurrentFile> {
     }
 }
 
+/// What `GET /media/{id}/download?variant=current` and exports of `current` deliver:
+/// [`current_file`], except that a video is always its stored file (only photos are
+/// rendered; a video's edits orient its poster frame).
+pub fn delivered_current(conn: &Connection, id: MediaId) -> Result<CurrentFile> {
+    match current_file(conn, id)? {
+        CurrentFile::Render { source, .. } if !is_photo(conn, id)? => {
+            Ok(CurrentFile::Stored(source))
+        }
+        f => Ok(f),
+    }
+}
+
+/// The item's location, as the library records it.
+pub fn location(conn: &Connection, id: MediaId) -> Result<Option<GeoPoint>> {
+    let (lat, lon, alt): (Option<f64>, Option<f64>, Option<f64>) = conn
+        .query_row("SELECT lat, lon, alt FROM media WHERE id = ?1", [id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()?
+        .ok_or(Error::NotFound("media"))?;
+    Ok(lat.zip(lon).map(|(lat, lon)| GeoPoint { lat, lon, alt }))
+}
+
+/// Whether the library's location of an item may differ from what its file records:
+/// set by hand or supplied by a device (`location_source` `manual`/`device`), or
+/// cleared by hand (no location, and the geo scan records the decision). A location
+/// read from the file (`exif`) or a file that never had one does not differ.
+pub fn location_differs_from_file(conn: &Connection, id: MediaId) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT ifnull(m.location_source IN ('manual', 'device'), 0) \
+             OR (m.lat IS NULL AND EXISTS (SELECT 1 FROM geo_media g \
+                 WHERE g.media_id = m.id AND g.scan_result = 'decided')) \
+         FROM media m WHERE m.id = ?1",
+        [id],
+        |r| r.get(0),
+    )?)
+}
+
 /// The `media_files` row `fid` of item `id`: its role and location.
 fn file_row(
     conn: &Connection,
@@ -964,6 +1002,7 @@ pub fn bulk(
                 Err(Error::Invalid { .. }) => None,
                 Err(e) => return Err(e),
             },
+            BulkOp::Rotate { .. } | BulkOp::Flip { .. } if !is_photo(conn, id)? => None,
             BulkOp::Rotate { direction } => Some(reorient(conn, id, |o| match direction {
                 RotateDirection::Cw => o.rotate_cw(),
                 RotateDirection::Ccw => o.rotate_ccw(),

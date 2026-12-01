@@ -49,10 +49,7 @@ fn full_size_straighten_without_crop_is_bounded_by_the_source_size() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("full.jpg");
     let outputs = [OutputSpec {
-        variant: Variant::Full {
-            max_edge: None,
-            quality: 80,
-        },
+        variant: Variant::full_jpeg(None, 80),
         path: out.clone(),
     }];
 

@@ -976,6 +976,10 @@ async fn export_streams_a_zip() {
     for bad in [
         json!({"media": [], "options": {}}),
         json!({"media": [a.0], "options": {"variant": "current", "quality": 0}}),
+        json!({"media": [a.0], "options": {"variant": "current", "max_width": 0}}),
+        json!({"media": [a.0], "options": {"variant": "current", "max_height": 65536}}),
+        json!({"media": [a.0], "options": {"variant": "current", "max_dimension": 0}}),
+        json!({"media": [a.0], "options": {"variant": "current", "format": "gif"}}),
         json!({"media": [999], "options": {}}),
     ] {
         let r = lib

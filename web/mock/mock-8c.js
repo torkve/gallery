@@ -475,9 +475,24 @@ function handleMediaTags(method, path, q, json, error) {
   return json(200, { items });
 }
 
+/** The server's checks of export options: the field at fault, or null. */
+function exportOptionsError(o) {
+  if (o == null || typeof o !== 'object' || Array.isArray(o)) return 'options';
+  if (o.variant !== undefined && !['original', 'current'].includes(o.variant)) return 'options.variant';
+  if (o.format !== undefined && !['jpeg', 'png', 'tiff', 'bmp'].includes(o.format)) return 'options.format';
+  for (const k of ['max_dimension', 'max_width', 'max_height']) {
+    if (o[k] !== undefined && !(Number.isInteger(o[k]) && o[k] >= 1 && o[k] <= 65535)) return `options.${k}`;
+  }
+  if (o.quality !== undefined && !(Number.isInteger(o.quality) && o.quality >= 1 && o.quality <= 100)) return 'options.quality';
+  if (o.include_metadata !== undefined && typeof o.include_metadata !== 'boolean') return 'options.include_metadata';
+  return null;
+}
+
 function handleExportTickets(method, path, body, json, error) {
   if (method !== 'POST' || path !== '/export/tickets') return null;
   if (!Array.isArray(body?.media) || !body.media.length) return error(422, 'validation_failed', 'media: must not be empty');
+  const bad = exportOptionsError(body.options);
+  if (bad) return error(422, 'validation_failed', `${bad}: invalid`);
   const ticket = Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, '0')).join('');
   return json(201, { ticket, url: `/api/v1/export/tickets/${ticket}`, expires_at: new Date(Date.now() + 60000).toISOString().replace(/\.\d{3}Z$/, 'Z') });
 }

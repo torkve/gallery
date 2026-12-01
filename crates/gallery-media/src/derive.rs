@@ -1,20 +1,80 @@
 //! Derivatives (DESIGN.md §6): JPEG thumbnails 256/512, preview 2048 and face crops,
-//! produced from one decode + render.
+//! and full renders (JPEG, PNG, TIFF or BMP) for downloads and exports, produced from
+//! one decode + render.
 
 use std::borrow::Cow;
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use gallery_types::edits::Edits;
 use gallery_types::faces::FaceBox;
-use image::RgbImage;
+use gallery_types::media::MediaFormat;
+use image::{ImageEncoder, RgbImage};
 use serde::{Deserialize, Serialize};
 
 use crate::decode::{self, DecodeOptions, SourceKind};
 use crate::error::{MediaError, Result};
+use crate::metadata::exif_out::{self, ExifFacts, SourceExif};
 use crate::render::{self, ColorTransform, Prepared, RenderOptions};
 use crate::resize;
+use crate::sniff;
+
+/// File format of a [`Variant::Full`] render.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputFormat {
+    /// Baseline JPEG.
+    #[default]
+    Jpeg,
+    /// PNG, 8-bit RGB.
+    Png,
+    /// Uncompressed TIFF, 8-bit RGB.
+    Tiff,
+    /// 24-bit BMP.
+    Bmp,
+}
+
+impl OutputFormat {
+    /// File name extension.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Jpeg => "jpg",
+            Self::Png => "png",
+            Self::Tiff => "tif",
+            Self::Bmp => "bmp",
+        }
+    }
+
+    /// Media type.
+    pub fn content_type(self) -> &'static str {
+        match self {
+            Self::Jpeg => "image/jpeg",
+            Self::Png => "image/png",
+            Self::Tiff => "image/tiff",
+            Self::Bmp => "image/bmp",
+        }
+    }
+
+    /// Whether renders in this format carry the source's EXIF when asked to (JPEG APP1,
+    /// PNG `eXIf`).
+    pub fn carries_exif(self) -> bool {
+        matches!(self, Self::Jpeg | Self::Png)
+    }
+
+    fn is_jpeg(&self) -> bool {
+        *self == Self::Jpeg
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Jpeg => "jpeg",
+            Self::Png => "png",
+            Self::Tiff => "tiff",
+            Self::Bmp => "bmp",
+        }
+    }
+}
 
 /// One derivative kind.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -36,13 +96,28 @@ pub enum Variant {
     },
     /// Full-resolution render (downloads, exports of the edited version); a
     /// straightened window larger than the source comes out at the source's pixel
-    /// count ([`crate::render::render`]).
+    /// count ([`crate::render::render`]). The bounds apply together, as a box, and
+    /// never upscale.
     Full {
         /// Longest edge; `None` keeps the rendered size.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_edge: Option<u32>,
-        /// JPEG quality 1…100.
+        /// Width limit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_width: Option<u32>,
+        /// Height limit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_height: Option<u32>,
+        /// JPEG quality 1…100 (ignored by the other formats).
         quality: u8,
+        /// File format.
+        #[serde(default, skip_serializing_if = "OutputFormat::is_jpeg")]
+        format: OutputFormat,
+        /// Copy the source's EXIF into the output, with the library's capture time
+        /// and location ([`crate::metadata::exif_out`]; JPEG and PNG only); `None`
+        /// writes no metadata.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exif: Option<ExifFacts>,
     },
     /// Raw pixels of the oriented, uncropped image (like [`Variant::FaceCrop`], no
     /// other edits), longest edge at most `max_edge` (never up): `width · height · 3`
@@ -56,16 +131,55 @@ pub enum Variant {
 }
 
 impl Variant {
-    /// Longest edge of the output.
+    /// A JPEG [`Variant::Full`] bounded by `max_edge` only, without metadata.
+    pub fn full_jpeg(max_edge: Option<u32>, quality: u8) -> Self {
+        Self::Full {
+            max_edge,
+            max_width: None,
+            max_height: None,
+            quality,
+            format: OutputFormat::Jpeg,
+            exif: None,
+        }
+    }
+
+    /// Upper bound of the output's longest edge (`u32::MAX` when a [`Variant::Full`]
+    /// bounds at most one side: its long edge is known only after crop and
+    /// orientation).
     pub fn max_edge(&self) -> u32 {
         match self {
             Self::Thumb256 => 256,
             Self::Thumb512 => 512,
             Self::Preview2048 => 2048,
             Self::FaceCrop { size, .. } => (*size).clamp(1, 4096),
-            Self::Full { max_edge, .. } => max_edge.map_or(u32::MAX, |m| m.max(1)),
+            Self::Full { .. } => {
+                let (w, h) = self.bounds();
+                w.max(h)
+            }
             Self::Rgb { max_edge } => (*max_edge).clamp(1, 8192),
         }
+    }
+
+    /// The box (width, height) the output is fitted into; `u32::MAX` is unbounded.
+    pub fn bounds(&self) -> (u32, u32) {
+        match self {
+            Self::Full {
+                max_edge,
+                max_width,
+                max_height,
+                ..
+            } => {
+                let edge = max_edge.map_or(u32::MAX, |m| m.max(1));
+                let side = |b: &Option<u32>| b.map_or(u32::MAX, |m| m.max(1)).min(edge);
+                (side(max_width), side(max_height))
+            }
+            v => (v.max_edge(), v.max_edge()),
+        }
+    }
+
+    /// Whether the output gets the source's EXIF.
+    pub fn wants_exif(&self) -> bool {
+        matches!(self, Self::Full { format, exif: Some(_), .. } if format.carries_exif())
     }
 
     /// JPEG quality.
@@ -93,10 +207,40 @@ impl Variant {
                 rect.w.to_bits(),
                 rect.h.to_bits()
             ),
-            Self::Full { max_edge, quality } => match max_edge {
-                Some(m) => format!("full-{m}-q{}", (*quality).clamp(1, 100)),
-                None => format!("full-q{}", (*quality).clamp(1, 100)),
-            },
+            Self::Full {
+                max_edge,
+                max_width,
+                max_height,
+                quality,
+                format,
+                ..
+            } => {
+                let mut n = String::from("full");
+                if let Some(m) = max_edge {
+                    n.push_str(&format!("-{m}"));
+                }
+                if let Some(w) = max_width {
+                    n.push_str(&format!("-w{w}"));
+                }
+                if let Some(h) = max_height {
+                    n.push_str(&format!("-h{h}"));
+                }
+                match format {
+                    OutputFormat::Jpeg => n.push_str(&format!("-q{}", (*quality).clamp(1, 100))),
+                    f => {
+                        n.push('-');
+                        n.push_str(f.name());
+                    }
+                }
+                if let Self::Full {
+                    exif: Some(facts), ..
+                } = self
+                    && self.wants_exif()
+                {
+                    n.push_str(&format!("-exif{:016x}", facts.digest()));
+                }
+                n
+            }
             Self::Rgb { max_edge } => format!("rgb-{}", (*max_edge).clamp(1, 8192)),
         }
     }
@@ -153,6 +297,21 @@ pub fn render_derivatives(
     outputs: &[OutputSpec],
     opts: &DecodeOptions<'_>,
 ) -> Result<RenderReport> {
+    // The EXIF of the file whose pixels are delivered (a development or version),
+    // else the master's; a RAW master's own EXIF comes first.
+    let exif = if outputs.iter().any(|o| o.variant.wants_exif()) {
+        let read = |p: &Path| exif_out::read_source_exif(p, &opts.limits);
+        let raw_master = sniff::sniff_path(input)
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.format == MediaFormat::Raw);
+        match development {
+            Some(dev) if !raw_master => read(dev).or_else(|| read(input)),
+            _ => read(input).or_else(|| development.and_then(read)),
+        }
+    } else {
+        None
+    };
     let decoded = decode::decode_still(input, development, opts)?;
     let source = decoded.source;
     let is_face =
@@ -189,7 +348,7 @@ pub fn render_derivatives(
     };
     let prepared = render::prepare(decoded, edits, render_opts)?;
     let (width, height) = edited_size.unwrap_or(prepared.full_size);
-    let outputs = write_prepared(prepared, outputs)?;
+    let outputs = write_prepared_with(prepared, outputs, exif.as_ref())?;
     Ok(RenderReport {
         outputs,
         source,
@@ -201,7 +360,7 @@ pub fn render_derivatives(
 /// Writes each requested variant of a display-ready image. On failure the files this
 /// call created are removed again.
 pub fn write_variants(img: &RgbImage, outputs: &[OutputSpec]) -> Result<Vec<OutputInfo>> {
-    write_outputs(Cow::Borrowed(img), None, None, outputs)
+    write_outputs(Cow::Borrowed(img), None, None, outputs, None)
 }
 
 /// Writes each requested variant of a [`Prepared`] render: resize, then the colour
@@ -209,6 +368,16 @@ pub fn write_variants(img: &RgbImage, outputs: &[OutputSpec]) -> Result<Vec<Outp
 /// from the prepared buffer itself (adjusted in place when it is the last one to read
 /// it), not from a copy.
 pub fn write_prepared(p: Prepared, outputs: &[OutputSpec]) -> Result<Vec<OutputInfo>> {
+    write_prepared_with(p, outputs, None)
+}
+
+/// [`write_prepared`], copying `exif` into the outputs that ask for it
+/// ([`Variant::wants_exif`]).
+pub fn write_prepared_with(
+    p: Prepared,
+    outputs: &[OutputSpec],
+    exif: Option<&SourceExif>,
+) -> Result<Vec<OutputInfo>> {
     let Prepared {
         image,
         color,
@@ -220,13 +389,14 @@ pub fn write_prepared(p: Prepared, outputs: &[OutputSpec]) -> Result<Vec<OutputI
         unedited.as_ref(),
         color.as_ref(),
         outputs,
+        exif,
     )
 }
 
-/// `img` resized to fit `max_edge`, borrowed when it already fits.
-fn fitted(img: &RgbImage, max_edge: u32) -> Result<Cow<'_, RgbImage>> {
+/// `img` resized to fit the `(width, height)` box, borrowed when it already fits.
+fn fitted(img: &RgbImage, (max_w, max_h): (u32, u32)) -> Result<Cow<'_, RgbImage>> {
     let (w, h) = img.dimensions();
-    let (nw, nh) = resize::fit(w, h, max_edge);
+    let (nw, nh) = resize::fit_box(w, h, max_w, max_h);
     if (nw, nh) == (w, h) {
         Ok(Cow::Borrowed(img))
     } else {
@@ -239,6 +409,7 @@ fn write_outputs(
     unedited: Option<&RgbImage>,
     color: Option<&ColorTransform>,
     outputs: &[OutputSpec],
+    exif: Option<&SourceExif>,
 ) -> Result<Vec<OutputInfo>> {
     let reads_main = |v: &Variant| match v {
         Variant::FaceCrop { .. } | Variant::Rgb { .. } => unedited.is_none(),
@@ -265,10 +436,10 @@ fn write_outputs(
                         Some(u) => u,
                         None => main.as_deref().ok_or_else(consumed)?,
                     };
-                    fitted(faces, spec.variant.max_edge())?
+                    fitted(faces, spec.variant.bounds())?
                 }
                 v => match (
-                    fitted(main.as_deref().ok_or_else(consumed)?, v.max_edge())?,
+                    fitted(main.as_deref().ok_or_else(consumed)?, v.bounds())?,
                     color,
                 ) {
                     (s, None) => s,
@@ -290,6 +461,17 @@ fn write_outputs(
             };
             let bytes = match spec.variant {
                 Variant::Rgb { .. } => write_raw_new(&spec.path, &scaled)?,
+                Variant::Full {
+                    format,
+                    exif: facts,
+                    ..
+                } => {
+                    let block = exif
+                        .zip(facts)
+                        .filter(|_| spec.variant.wants_exif())
+                        .and_then(|(e, f)| e.for_output(scaled.width(), scaled.height(), &f));
+                    write_image_new(&spec.path, &scaled, format, spec.variant.quality(), block)?
+                }
                 _ => write_jpeg_new(&spec.path, &scaled, spec.variant.quality())?,
             };
             done.push(OutputInfo {
@@ -368,6 +550,62 @@ pub fn raw_len(width: u32, height: u32, max_edge: u32) -> Result<u64> {
 
 /// Creates `path` (failing if it exists) and writes `img` as JPEG; returns its size.
 pub fn write_jpeg_new(path: &Path, img: &RgbImage, quality: u8) -> Result<u64> {
+    write_image_new(path, img, OutputFormat::Jpeg, quality, None)
+}
+
+/// Encodes `img` in `format` into `out`; `exif` (a TIFF-structured block) goes into a
+/// JPEG APP1 segment or a PNG `eXIf` chunk and is ignored by the other formats. A
+/// block too large for a JPEG segment is left out.
+pub fn encode_image<W: Write + Seek>(
+    img: &RgbImage,
+    format: OutputFormat,
+    quality: u8,
+    exif: Option<Vec<u8>>,
+    out: W,
+) -> Result<()> {
+    let (w, h) = img.dimensions();
+    let rgb = image::ExtendedColorType::Rgb8;
+    let encode = |e: image::ImageError| MediaError::Encode(format!("{}: {e}", format.name()));
+    let unsupported = |e: image::error::UnsupportedError| {
+        MediaError::Encode(format!("{} metadata: {e}", format.name()))
+    };
+    match format {
+        OutputFormat::Jpeg => {
+            let mut enc =
+                image::codecs::jpeg::JpegEncoder::new_with_quality(out, quality.clamp(1, 100));
+            if let Some(block) = exif.filter(|b| b.len() <= exif_out::MAX_JPEG_EXIF) {
+                enc.set_exif_metadata(block).map_err(unsupported)?;
+            }
+            enc.write_image(img.as_raw(), w, h, rgb).map_err(encode)
+        }
+        OutputFormat::Png => {
+            let mut enc = image::codecs::png::PngEncoder::new(out);
+            if let Some(block) = exif {
+                enc.set_exif_metadata(block).map_err(unsupported)?;
+            }
+            enc.write_image(img.as_raw(), w, h, rgb).map_err(encode)
+        }
+        OutputFormat::Tiff => image::codecs::tiff::TiffEncoder::new(out)
+            .write_image(img.as_raw(), w, h, rgb)
+            .map_err(encode),
+        OutputFormat::Bmp => {
+            let mut out = out;
+            image::codecs::bmp::BmpEncoder::new(&mut out)
+                .write_image(img.as_raw(), w, h, rgb)
+                .map_err(encode)
+        }
+    }
+}
+
+/// Creates `path` (failing if it exists) and writes `img` in `format` (see
+/// [`encode_image`]); returns its size.
+pub fn write_image_new(
+    path: &Path,
+    img: &RgbImage,
+    format: OutputFormat,
+    quality: u8,
+    exif: Option<Vec<u8>>,
+) -> Result<u64> {
     let file = File::options()
         .write(true)
         .create_new(true)
@@ -375,7 +613,7 @@ pub fn write_jpeg_new(path: &Path, img: &RgbImage, quality: u8) -> Result<u64> {
         .map_err(|e| MediaError::io(path, e))?;
     let write = || -> Result<u64> {
         let mut w = BufWriter::new(file);
-        resize::encode_jpeg(img, quality, &mut w)?;
+        encode_image(img, format, quality, exif, &mut w)?;
         w.flush().map_err(|e| MediaError::io(path, e))?;
         let file = w
             .into_inner()
@@ -413,5 +651,112 @@ mod tests {
         };
         assert_ne!(a.cache_name(), b.cache_name());
         assert_eq!(a.cache_name(), a.cache_name());
+    }
+
+    fn full(
+        edge: Option<u32>,
+        w: Option<u32>,
+        h: Option<u32>,
+        format: OutputFormat,
+        exif: bool,
+    ) -> Variant {
+        Variant::Full {
+            max_edge: edge,
+            max_width: w,
+            max_height: h,
+            quality: 90,
+            format,
+            exif: exif.then(ExifFacts::default),
+        }
+    }
+
+    #[test]
+    fn full_cache_names_cover_format_bounds_and_exif() {
+        use OutputFormat::{Bmp, Jpeg, Png, Tiff};
+        // The plain JPEG names are unchanged, and so is the wire form.
+        assert_eq!(
+            Variant::full_jpeg(Some(2048), 90).cache_name(),
+            "full-2048-q90"
+        );
+        assert_eq!(Variant::full_jpeg(None, 85).cache_name(), "full-q85");
+        assert_eq!(
+            serde_json::to_value(Variant::full_jpeg(Some(100), 90)).unwrap(),
+            serde_json::json!({"kind": "full", "max_edge": 100, "quality": 90})
+        );
+        let variants = [
+            full(None, None, None, Jpeg, false),
+            full(None, None, None, Jpeg, true),
+            full(None, None, None, Png, false),
+            full(None, None, None, Png, true),
+            full(None, None, None, Tiff, false),
+            full(None, None, None, Bmp, false),
+            full(Some(800), None, None, Jpeg, false),
+            full(None, Some(800), None, Jpeg, false),
+            full(None, None, Some(800), Jpeg, false),
+            full(None, Some(800), Some(600), Jpeg, false),
+            full(Some(800), Some(600), None, Png, false),
+        ];
+        let names: std::collections::HashSet<String> =
+            variants.iter().map(Variant::cache_name).collect();
+        assert_eq!(names.len(), variants.len(), "{names:?}");
+        assert!(
+            names
+                .iter()
+                .all(|n| n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        );
+        // Quality does not apply to the lossless formats, EXIF not to TIFF/BMP.
+        let png = |quality: u8| Variant::Full {
+            max_edge: None,
+            max_width: None,
+            max_height: None,
+            quality,
+            format: Png,
+            exif: None,
+        };
+        assert_eq!(png(50).cache_name(), png(90).cache_name());
+        assert_eq!(
+            full(None, None, None, Tiff, true).cache_name(),
+            full(None, None, None, Tiff, false).cache_name()
+        );
+        assert!(!full(None, None, None, Bmp, true).wants_exif());
+        // Different library facts never share a file.
+        let with = |facts: ExifFacts| {
+            Variant::Full {
+                max_edge: None,
+                max_width: None,
+                max_height: None,
+                quality: 90,
+                format: Jpeg,
+                exif: Some(facts),
+            }
+            .cache_name()
+        };
+        let moved = ExifFacts {
+            location: Some(gallery_types::GeoPoint {
+                lat: 1.0,
+                lon: 2.0,
+                alt: None,
+            }),
+            ..ExifFacts::default()
+        };
+        assert_ne!(with(ExifFacts::default()), with(moved));
+    }
+
+    #[test]
+    fn full_bounds_form_a_box() {
+        const U: u32 = u32::MAX;
+        let v = |e, w, h| full(e, w, h, OutputFormat::Jpeg, false);
+        assert_eq!(v(None, None, None).bounds(), (U, U));
+        assert_eq!(v(None, None, None).max_edge(), U);
+        assert_eq!(v(Some(1000), None, None).bounds(), (1000, 1000));
+        assert_eq!(v(Some(1000), None, None).max_edge(), 1000);
+        // One side alone cannot bound the long edge before crop and orientation.
+        assert_eq!(v(None, Some(800), None).bounds(), (800, U));
+        assert_eq!(v(None, Some(800), None).max_edge(), U);
+        assert_eq!(v(None, Some(800), Some(600)).max_edge(), 800);
+        assert_eq!(v(Some(500), Some(800), None).bounds(), (500, 500));
+        assert_eq!(v(Some(1000), Some(800), None).bounds(), (800, 1000));
+        assert_eq!(v(Some(1000), Some(800), None).max_edge(), 1000);
+        assert_eq!(Variant::Thumb256.bounds(), (256, 256));
     }
 }

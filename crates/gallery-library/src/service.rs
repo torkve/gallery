@@ -18,14 +18,16 @@ use gallery_types::api::searches::{CreateSearchRequest, SavedSearch, UpdateSearc
 use gallery_types::api::tags::{CreateTagRequest, TagInfo, UpdateTagRequest};
 use gallery_types::api::{MediaSelection, Page};
 use gallery_types::edits::Adjustments;
-use gallery_types::{Edits, EventId, MediaId, MediaKind, SavedSearchId, TagId, Timestamp};
+use gallery_types::{
+    Edits, EventId, MediaFormat, MediaId, MediaKind, SavedSearchId, TagId, Timestamp,
+};
 use gallery_types::{FileRole, MediaFileId};
 
 use crate::derivatives::{
-    Derivative, DerivativeError, DerivativeKind, DerivativeRequest, DerivativeSource,
+    Derivative, DerivativeError, DerivativeKind, DerivativeRequest, DerivativeSource, ExportRender,
 };
 use crate::error::{Error, Result};
-use crate::export::{EntrySource, ZipEntry, unique_names};
+use crate::export::{EntrySource, RenderEntry, RenderFuture, ZipEntry, unique_names, zip_stream};
 use crate::files::{FileLocation, LibraryFiles, split_name};
 use crate::media::{self, BulkOutcome, CurrentFile, StoredFile};
 use crate::settings::LibrarySettings;
@@ -436,9 +438,12 @@ impl Library {
         self.db.read(move |tx| media::master_file(tx, id)).await
     }
 
-    /// The current rendition of an item.
+    /// The current rendition of an item as downloads deliver it
+    /// ([`media::delivered_current`]: a video is always its stored file).
     pub async fn current(&self, id: MediaId) -> Result<CurrentFile> {
-        self.db.read(move |tx| media::current_file(tx, id)).await
+        self.db
+            .read(move |tx| media::delivered_current(tx, id))
+            .await
     }
 
     /// The producer request for `kind` of item `id` (`unedited`: without the saved
@@ -615,8 +620,17 @@ impl Library {
             .await
     }
 
-    /// Resolves the archive members of an export (renders are requested from the
-    /// derivative producer up front, so the stream itself cannot fail on them).
+    /// Resolves the archive members of an export. Unknown ids and missing files of
+    /// entries to render fail here, before anything is streamed; the renders
+    /// themselves are produced by [`Library::export_stream`] while streaming, one
+    /// entry at a time.
+    ///
+    /// `original` sends every master as stored. `current` sends a photo's current
+    /// file as stored unless it must be rendered: when it is edited, when any of
+    /// `format`, `max_dimension`, `max_width`, `max_height` or `quality` is given, when
+    /// `include_metadata` is off, when the current file is a camera RAW, or when the
+    /// library's location differs from the file's
+    /// ([`media::location_differs_from_file`]). Videos are always sent as stored.
     pub async fn export_entries(
         &self,
         ids: Vec<MediaId>,
@@ -624,9 +638,18 @@ impl Library {
     ) -> Result<Vec<ZipEntry>> {
         check_selection(&ids)?;
         let ids = dedup_preserving(&ids);
+        let render = DerivativeKind::export(&options);
+        let ext = crate::ingest::derive::output_format(options.format).extension();
+        let convert = options.format.is_some()
+            || options.max_dimension.is_some()
+            || options.max_width.is_some()
+            || options.max_height.is_some()
+            || options.quality.is_some()
+            || !options.include_metadata;
         let mut names = Vec::with_capacity(ids.len());
         let mut sources = Vec::with_capacity(ids.len());
         let mut times = Vec::with_capacity(ids.len());
+        let mut to_check = Vec::new();
         for chunk in ids.chunks(WRITE_CHUNK) {
             let chunk = chunk.to_vec();
             let variant = options.variant;
@@ -643,38 +666,63 @@ impl Library {
                             DownloadVariant::Original => {
                                 CurrentFile::Stored(media::master_file(tx, id)?)
                             }
-                            DownloadVariant::Current => media::current_file(tx, id)?,
+                            DownloadVariant::Current => media::delivered_current(tx, id)?,
                         };
-                        out.push((id, s.taken_at.map(|t| t.local), file));
+                        let rendered = match &file {
+                            CurrentFile::Render { .. } => true,
+                            CurrentFile::Stored(f) => {
+                                variant == DownloadVariant::Current
+                                    && s.kind == MediaKind::Photo
+                                    && (convert
+                                        || f.format == MediaFormat::Raw
+                                        || media::location_differs_from_file(tx, id)?)
+                            }
+                        };
+                        let master = if rendered {
+                            Some((media::master_file(tx, id)?, media::location(tx, id)?))
+                        } else {
+                            None
+                        };
+                        out.push((id, s, file, master));
                     }
                     Ok(out)
                 })
                 .await?;
-            for (id, taken, file) in rows {
-                match file {
-                    CurrentFile::Stored(s) => {
-                        names.push(s.file_name.clone());
-                        sources.push(EntrySource::Library(s.location));
+            for (id, summary, file, master) in rows {
+                let (stored, edits) = match file {
+                    CurrentFile::Stored(s) => (s, None),
+                    CurrentFile::Render { source, edits, .. } => (source, Some(edits)),
+                };
+                match master {
+                    None => {
+                        names.push(stored.file_name.clone());
+                        sources.push(EntrySource::Library(stored.location));
                     }
-                    CurrentFile::Render { source, .. } => {
-                        let (d, _) = self
-                            .derive(
-                                id,
-                                DerivativeKind::Full {
-                                    max_dimension: options.max_dimension,
-                                    quality: options.quality,
-                                    include_metadata: options.include_metadata,
-                                },
-                            )
-                            .await?;
-                        let (stem, _) = split_name(&source.file_name);
-                        names.push(format!("{stem}.jpg"));
-                        sources.push(EntrySource::Path(d.path));
+                    Some((master, location)) => {
+                        let (stem, _) = split_name(&stored.file_name);
+                        names.push(format!("{stem}.{ext}"));
+                        if master.location != stored.location {
+                            to_check.push(master.location.clone());
+                        }
+                        to_check.push(stored.location.clone());
+                        // The rendition as resolved now, whatever changes while the
+                        // archive streams.
+                        sources.push(EntrySource::Render(Box::new(ExportRender {
+                            media_id: id,
+                            kind: render,
+                            master,
+                            source: stored.location,
+                            edits,
+                            edits_rev: summary.edits_rev,
+                            taken: summary.taken_at,
+                            location,
+                        })));
                     }
                 }
-                times.push(taken);
+                times.push(summary.taken_at.map(|t| t.local));
             }
         }
+        self.check_present(to_check).await?;
         Ok(unique_names(names)
             .into_iter()
             .zip(sources)
@@ -685,6 +733,44 @@ impl Library {
                 source,
             })
             .collect())
+    }
+
+    /// Fails with [`Error::Offline`] unless every file in `locations` can be opened.
+    async fn check_present(&self, locations: Vec<FileLocation>) -> Result<()> {
+        if locations.is_empty() {
+            return Ok(());
+        }
+        let files = self.files.clone();
+        tokio::task::spawn_blocking(move || {
+            locations
+                .iter()
+                .try_for_each(|loc| files.open(loc).map(drop))
+        })
+        .await
+        .map_err(|e| Error::Io(std::io::Error::other(e)))?
+        .map_err(map_open_error)
+    }
+
+    /// The ZIP archive of `entries` ([`Library::export_entries`]) as a byte stream;
+    /// rendered entries are produced from their resolved requests when the stream
+    /// reaches them. An entry that cannot be produced or read ends the stream with that
+    /// error ([`zip_stream`]).
+    pub fn export_stream(
+        &self,
+        entries: Vec<ZipEntry>,
+    ) -> impl futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + Send + 'static {
+        let derivatives = self.derivatives.clone();
+        let render: RenderEntry = Arc::new(move |req| {
+            let derivatives = derivatives.clone();
+            Box::pin(async move {
+                derivatives
+                    .render_export(req)
+                    .await
+                    .map(|d| d.path)
+                    .map_err(|e| std::io::Error::other(derivative_error(e)))
+            }) as RenderFuture
+        });
+        zip_stream(entries, self.files.clone(), Some(render))
     }
 
     // --- events ---

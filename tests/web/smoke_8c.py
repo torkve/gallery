@@ -285,19 +285,75 @@ def mock_steps(s):
         return "picker → new event with the selection"
 
     def export_dialog():
-        select_tiles(1)
-        b.click("$('[data-testid=bulk-bar] [data-action=\"export.zip\"]')")
-        b.wait("topDialog() && topDialog().querySelector('select[name=variant]')", what="export dialog")
+        def open_dialog():
+            select_tiles(1)
+            b.click("$('[data-testid=bulk-bar] [data-action=\"export.zip\"]')")
+            b.wait("topDialog() && topDialog().querySelector('select[name=variant]')", what="export dialog")
+
+        def tickets():
+            return [x for x in mlog() if x["path"] == "/export/tickets" and x["method"] == "POST"]
+
+        def export_with(setup_js):
+            """Opens the dialog, picks `current`, runs `setup_js` and exports; returns the request body."""
+            n = len(tickets())
+            open_dialog()
+            b.js("fill(topDialog().querySelector('select[name=variant]'), 'current'); return true;")
+            if setup_js:
+                b.js(setup_js + " return true;")
+            b.click("$('[data-action=export-go]')")
+            wait_toast(b, "The download has started")
+            t = tickets()
+            check(len(t) == n + 1, f"one more ticket request: {t}")
+            return t[-1]["body"]
+
+        open_dialog()
+        orig_meta = b.js("const i = topDialog().querySelector('input[name=include_metadata]'); return { disabled: i.disabled, hint: norm(i.closest('.field-inline').querySelector('.hint').textContent) };")
+        check(orig_meta["disabled"] and "Originals are exported unchanged" in orig_meta["hint"], f"original: metadata switch {orig_meta}")
         hidden = b.js("return topDialog().querySelector('.export-current').hidden;")
         b.js("fill(topDialog().querySelector('select[name=variant]'), 'current'); return true;")
         shown = b.js("return !topDialog().querySelector('.export-current').hidden;")
         check(hidden and shown, "current-only options toggle")
+        ui = b.js("""const d = topDialog(), q = (s) => d.querySelector(s);
+          const vis = (n) => !q(`[name=${n}]`).closest('.field').hidden;
+          const formats = [...q('select[name=format]').options].map((o) => o.value);
+          const constraints = [...q('select[name=constraint]').options].map((o) => o.value);
+          const before = { pixels: vis('pixels'), quality: vis('quality') };
+          fill(q('select[name=constraint]'), 'width'); fill(q('select[name=format]'), 'jpeg');
+          const after = { pixels: vis('pixels'), quality: vis('quality') };
+          fill(q('select[name=format]'), 'bmp');
+          const bmp = { disabled: q('input[name=include_metadata]').disabled, hint: norm(q('input[name=include_metadata]').closest('.field-inline').querySelector('.hint').textContent), quality: vis('quality') };
+          return { formats, constraints, before, after, bmp };""")
+        check(ui["formats"] == ["", "jpeg", "png", "tiff", "bmp"], f"formats {ui}")
+        check(ui["constraints"] == ["original", "edge", "width", "height"], f"constraints {ui}")
+        check(ui["before"] == {"pixels": False, "quality": False}, f"defaults hide pixels and quality: {ui}")
+        check(ui["after"] == {"pixels": True, "quality": True}, f"width + JPEG show pixels and quality: {ui}")
+        check(ui["bmp"]["disabled"] and "without metadata" in ui["bmp"]["hint"] and not ui["bmp"]["quality"], f"BMP: {ui}")
+        dialog_button(b, "Cancel")
+        b.wait("!topDialog()", what="dialog closed")
+
+        q = "const q = (s) => topDialog().querySelector(s);"
+        body = export_with("")
+        check(body["options"] == {"variant": "current", "include_metadata": True} and len(body["media"]) == 1, f"defaults: {body}")
+        body = export_with(q + " fill(q('select[name=format]'), 'png'); fill(q('select[name=constraint]'), 'width'); fill(q('input[name=pixels]'), '800');")
+        check(body["options"] == {"variant": "current", "format": "png", "max_width": 800, "include_metadata": True}, f"png/width: {body}")
+        body = export_with(q + " fill(q('select[name=format]'), 'tiff'); fill(q('select[name=constraint]'), 'edge'); fill(q('input[name=pixels]'), '1024');")
+        check(body["options"] == {"variant": "current", "format": "tiff", "max_dimension": 1024, "include_metadata": False}, f"tiff/edge: {body}")
+        body = export_with(q + " fill(q('select[name=format]'), 'jpeg'); fill(q('select[name=constraint]'), 'height'); fill(q('input[name=pixels]'), '600'); fill(q('input[name=quality]'), '75'); q('input[name=include_metadata]').click();")
+        check(body["options"] == {"variant": "current", "format": "jpeg", "max_height": 600, "quality": 75, "include_metadata": False}, f"jpeg/height: {body}")
+        # Out-of-range values in controls that no longer apply do not block the export.
+        body = export_with(q + " fill(q('select[name=constraint]'), 'width'); fill(q('input[name=pixels]'), '0'); fill(q('select[name=constraint]'), 'original');"
+                           " fill(q('select[name=format]'), 'jpeg'); fill(q('input[name=quality]'), '500'); fill(q('select[name=format]'), 'png');")
+        check(body["options"] == {"variant": "current", "format": "png", "include_metadata": True}, f"stale invalid values: {body}")
+        n = len(tickets())
+        open_dialog()
+        b.js("const q = (s) => topDialog().querySelector(s); fill(q('select[name=variant]'), 'current'); fill(q('select[name=constraint]'), 'edge');"
+             " fill(q('input[name=pixels]'), '-5'); fill(q('select[name=variant]'), 'original'); return true;")
         b.click("$('[data-action=export-go]')")
         wait_toast(b, "The download has started")
-        t = [x for x in mlog() if x["path"] == "/export/tickets" and x["method"] == "POST"]
-        check(t and t[-1]["body"]["options"]["variant"] == "current" and len(t[-1]["body"]["media"]) == 1, f"ticket request {t}")
+        t = tickets()
+        check(len(t) == n + 1 and t[-1]["body"]["options"] == {"variant": "original"}, f"original: {t[-1:]}")
         check(not any(x["path"] == "/export" for x in mlog()), "the in-memory POST /export path must be gone")
-        return "options toggle; POST /export/tickets → browser download of the ticket URL"
+        return "options toggle; format/size/quality/metadata request bodies; POST /export/tickets → browser download"
 
     def drag_to_sidebar():
         select_tiles(2)

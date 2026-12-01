@@ -5,6 +5,7 @@
 //! an unreadable file is an error.
 
 mod exif;
+pub mod exif_out;
 mod xmp;
 
 use std::path::Path;

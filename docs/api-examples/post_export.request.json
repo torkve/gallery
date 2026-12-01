@@ -6,6 +6,7 @@
   ],
   "options": {
     "variant": "current",
+    "format": "jpeg",
     "max_dimension": 2048,
     "quality": 90,
     "include_metadata": true
