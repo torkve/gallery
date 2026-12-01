@@ -441,10 +441,11 @@ def check(cond, msg):
 
 # ----------------------------------------------------------------------------- mock suite
 
-NAV_ADMIN = ["timeline", "events", "tags", "people", "map", "searches", "flagged", "lastImport", "duplicates", "trash", "upload", "settings", "admin"]
+NAV_ADMIN = ["timeline", "events", "tags", "people", "map", "searches", "folders", "flagged", "lastImport", "duplicates", "trash", "missing", "upload", "settings", "admin"]
 NAV_ROUTES = {
     "timeline": "/", "events": "/events", "tags": "/tags", "people": "/people", "map": "/map", "searches": "/searches",
-    "flagged": "/flagged", "lastImport": "/last-import", "duplicates": "/duplicates", "trash": "/trash", "upload": "/upload",
+    "folders": "/folders", "flagged": "/flagged", "lastImport": "/last-import", "duplicates": "/duplicates", "trash": "/trash",
+    "missing": "/missing", "upload": "/upload",
     "settings": "/settings", "admin": "/admin",
 }
 OWN_ROUTES = ["/settings", "/settings/security", "/settings/sessions", "/settings/devices", "/admin/users", "/admin/jobs", "/admin/audit", "/admin/status", "/admin/import"]
@@ -762,7 +763,7 @@ def mock_suite(s: Suite):
         b.goto(s.url("/?mock=viewer"))
         b.wait_route("/")
         nav = b.js("return $$('nav#nav a[data-nav]').map((a) => a.dataset.nav);")
-        check("admin" not in nav and "upload" not in nav, f"viewer nav {nav}")
+        check("admin" not in nav and "upload" not in nav and "missing" not in nav and "folders" in nav, f"viewer nav {nav}")
         b.goto(s.url("/admin/users"))
         h1 = b.wait_route("/forbidden")
         return f"{len(nav)} nav entries; /admin → {h1!r}"
@@ -1131,7 +1132,7 @@ def real_suite(s: Suite, server: GalleryServer):
         b.js("const f = $('form[data-form=setup-password]'); fill(f.password, 'ivan password 123'); fill(f.confirm, 'ivan password 123'); fill(f.totp_code, %s); f.requestSubmit(); return true;" % json.dumps(code))
         b.wait_route("/settings/security", timeout=30)
         nav = b.js("return $$('nav#nav a[data-nav]').map((a) => a.dataset.nav);")
-        check("admin" not in nav and "upload" not in nav, f"viewer nav {nav}")
+        check("admin" not in nav and "upload" not in nav and "missing" not in nav and "folders" in nav, f"viewer nav {nav}")
         return "ivan (viewer) logged in"
 
     def login_password_totp():

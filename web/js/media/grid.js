@@ -913,6 +913,30 @@ export function createMediaGrid(ctx, opts = {}) {
   if (context !== 'trash') {
     for (let r = 0; r <= 5; r++) reg(String(r), runOn((ids) => actions.setRating(api, ids, r)), r === 0 ? 'media.shortcuts.rate0' : r === 1 ? 'media.shortcuts.rate' : undefined);
     reg('9', runOn((ids) => actions.setRating(api, ids, -1)), 'media.shortcuts.reject');
+    // Shotwell: `>` / `<` move each item one rating step from its own rating.
+    // Steps are queued so quick repeated presses start from the previous result.
+    const ratingOf = (id) => source.item(id)?.rating;
+    let ratingSteps = Promise.resolve();
+    const step = (delta) => (ids) => {
+      const p = ratingSteps.then(() => actions.adjustRating(api, ids, delta, ratingOf, apply, source.filters));
+      ratingSteps = p.catch(() => {});
+      return p;
+    };
+    reg('>', runOn(step(1)), 'media.shortcuts.rateUp');
+    reg('<', runOn(step(-1)), 'media.shortcuts.rateDown');
+    // Shotwell: Ctrl+D duplicate, Shift+Delete remove from library, F2 / F3 title / comment.
+    const bulkKey = (combo, id, description) => reg(combo, () => {
+      const ids = targetIds();
+      if (!ids.length || !canEdit()) return false;
+      const def = listBulkActions().find((a) => a.id === id);
+      if (!def || (def.role && !hasRole(def.role))) return false;
+      runBulkAction(def, bulkCtx(ids)).catch(toastError);
+      return true;
+    }, description);
+    bulkKey('mod+d', 'media.duplicate', 'media.shortcuts.duplicate');
+    bulkKey('shift+Delete', 'media.remove', 'media.shortcuts.remove');
+    bulkKey('F2', 'media.title', 'media.shortcuts.editTitle');
+    bulkKey('F3', 'media.comment', 'media.shortcuts.editComment');
     reg('mod+g', runOn((ids) => {
       const allFlagged = ids.every((id) => source.item(id)?.flagged);
       return actions.setFlagged(api, ids, !allFlagged);

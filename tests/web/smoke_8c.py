@@ -28,6 +28,7 @@ import tempfile
 import threading
 import time
 import traceback
+import urllib.parse
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -571,6 +572,93 @@ def mock_steps(s):
         b.wait(f"!$('[data-testid=nav-searches] a[data-search-id=\"{st['search_id']}\"]')", what="gone from the sidebar")
         return "match none → {op:not, of:{op:any}}; deleted"
 
+    def event_reads():
+        return b.js("return (await import('/mock/library.js')).readLog().filter((r) => r.path === '/events').map((r) => Object.fromEntries(new URLSearchParams(r.query)));")
+
+    def events_order():
+        try:
+            return events_order_steps()
+        finally:
+            # Whatever happened: later steps expect the default (newest first).
+            b.js("localStorage.removeItem('gallery.events.order'); return true;")
+
+    def events_order_steps():
+        b.goto(s.url("/events"))
+        b.wait_route("/events")
+        b.wait("$$('.event-card').length >= 4 && $('[data-testid=events-order]')", what="event cards + order toggle")
+        btn = b.js("return { order: $('[data-testid=events-order]').dataset.order, text: norm($('[data-testid=events-order]').textContent) };")
+        check(btn == {"order": "desc", "text": "↓ Newest first"}, f"toggle {btn}")
+        check(event_reads()[-1].get("order") == "desc", f"/events query {event_reads()[-1]}")
+        expect = b.js("const m = await import('/js/core/api.js'); return { asc: (await m.api.get('/events', { query: { order: 'asc', limit: 3 } })).items.map((e) => e.id), desc: (await m.api.get('/events', { query: { order: 'desc', limit: 3 } })).items.map((e) => e.id) };")
+        check(expect["asc"] != expect["desc"], f"mock order {expect}")
+        first = lambda: b.js("return $$('.event-card').slice(0, 3).map((c) => Number(c.dataset.eventId));")
+        check(first() == expect["desc"], f"newest first: {first()} vs {expect['desc']}")
+        b.click("$('[data-testid=events-order]')")
+        b.wait(f"$('[data-testid=events-order]').dataset.order === 'asc' && JSON.stringify($$('.event-card').slice(0, 3).map((c) => Number(c.dataset.eventId))) === {json.dumps(json.dumps(expect['asc'], separators=(',', ':')))}", 15, "oldest first")
+        check(event_reads()[-1].get("order") == "asc", f"/events query {event_reads()[-1]}")
+        years = b.js("return $$('.events-year').map((x) => norm(x.textContent)).filter((y) => /^\\d{4}$/.test(y));")
+        check(years == sorted(years) and len(years) >= 1, f"years ascending {years}")
+        # Remembered by the browser: a fresh visit lists oldest first.
+        b.goto(s.url("/events"))
+        b.wait_route("/events")
+        b.wait(f"$('[data-testid=events-order]').dataset.order === 'asc' && JSON.stringify($$('.event-card').slice(0, 3).map((c) => Number(c.dataset.eventId))) === {json.dumps(json.dumps(expect['asc'], separators=(',', ':')))}", 15, "still oldest first after a reload")
+        check(event_reads()[-1].get("order") == "asc", f"/events query after reload {event_reads()[-1]}")
+        # The name filter keeps the order.
+        b.js("fill($('[data-testid=events-filter]'), 'Event'); return true;")
+        b.wait("location.search.startsWith('?q=')", what="filtered")
+        b.wait("(await import('/mock/library.js')).readLog().filter((r) => r.path === '/events').pop().query.includes('q=Event')", what="filtered request")
+        check(event_reads()[-1].get("order") == "asc", f"filtered /events query {event_reads()[-1]}")
+        b.js("fill($('[data-testid=events-filter]'), ''); return true;")
+        b.wait("location.search === ''", what="filter cleared")
+        b.click("$('[data-testid=events-order]')")
+        b.wait(f"$('[data-testid=events-order]').dataset.order === 'desc' && JSON.stringify($$('.event-card').slice(0, 3).map((c) => Number(c.dataset.eventId))) === {json.dumps(json.dumps(expect['desc'], separators=(',', ':')))}", 15, "newest first again")
+        check(b.js("return localStorage.getItem('gallery.events.order');") is None, "desc should clear the stored preference")
+        return f"desc {expect['desc']} ⇄ asc {expect['asc']}; asc remembered across a reload and kept by the filter"
+
+    def search_offline_folder():
+        DIR = "Дача & друзья #1 (50%)"
+        ast = {"op": "all", "of": [{"op": "offline", "value": True}, {"op": "folder", "root": 2, "path": DIR, "recursive": True}]}
+        res = b.js("""const q = await import('/js/views/search/query.js'); const d = await import('/js/views/search/describe.js');
+          const ast = %s;
+          return { back: q.toAst(q.fromAst(ast)), text: d.describe(ast),
+                   root: d.describe({ op: 'folder', root: 1, path: '' }), rootAll: d.describe({ op: 'folder', root: 1, path: '', recursive: true }),
+                   online: d.describe({ op: 'not', of: { op: 'offline', value: false } }),
+                   bad: q.validate(q.fromAst({ op: 'folder', root: null, path: 'a/' })).length };""" % json.dumps(ast))
+        check(res["back"] == ast, f"round trip {res['back']}")
+        check(res["text"] == f"File missing and In folder “{DIR}” of library folder 2 or its subfolders", f"describe {res['text']!r}")
+        check(res["root"] == "Directly in library folder 1" and res["rootAll"] == "Anywhere in library folder 1" and res["online"] == "not File present", f"describe {res}")
+        check(res["bad"] == 1, f"an incomplete folder rule validated: {res['bad']}")
+        # The builder edits both criteria and saves them unchanged.
+        b.goto(s.url("/searches/new?" + urllib.parse.urlencode({"ast": json.dumps(ast, ensure_ascii=False)})))
+        b.wait_route("/searches/new")
+        b.wait("$('.search-rule[data-op=offline]') && $('.search-rule[data-op=folder]')", what="offline + folder rules")
+        b.wait("$('select[data-field=folder]').options.length > 3", what="folder options from /media/folders")
+        state = b.js("""const sel = $('select[data-field=folder]');
+          return { value: JSON.parse(sel.value), label: norm(sel.selectedOptions[0].textContent), rec: $('input[data-field=recursive]').checked,
+                   offline: $('.search-rule[data-op=offline] select:not([data-field=op])').value,
+                   opts: [...sel.options].slice(1).map((o) => JSON.parse(o.value)) };""")
+        check(state["value"] == [2, DIR] and state["label"] == f"Library folder 2 / {DIR}" and state["rec"] and state["offline"] == "true", f"builder {state}")
+        check([1, "2024/05"] in state["opts"] and [1, ""] in state["opts"], f"folder options {state['opts'][:6]}…")
+        n0 = len(mlog())
+        b.js("fill($('input[name=name]'), 'Нет файла в 2024/05'); fill($('select[data-field=folder]'), JSON.stringify([1, '2024/05'])); const c = $('input[data-field=recursive]'); c.checked = false; c.dispatchEvent(new Event('change', { bubbles: true })); fill($('.search-rule[data-op=offline] select:not([data-field=op])'), 'false'); return true;")
+        b.click("$('button[type=submit]')")
+        b.wait_route("/searches/:id")
+        made = [x for x in mlog()[n0:] if x["path"] == "/searches" and x["method"] == "POST"]
+        want = {"op": "all", "of": [{"op": "offline", "value": False}, {"op": "folder", "root": 1, "path": "2024/05", "recursive": False}]}
+        check(len(made) == 1 and made[0]["body"]["query"] == want, f"saved {made}")
+        summary = b.js("return norm($('.saved-search-summary').textContent);")
+        check(summary == "File present and In folder “2024/05” of library folder 1", f"summary {summary!r}")
+        # An unchosen folder is flagged instead of being sent.
+        b.goto(s.url("/searches/new"))
+        b.wait_route("/searches/new")
+        b.js("fill($('input[name=name]'), 'x'); fill($('select[data-field=op]'), 'folder'); return true;")
+        b.wait("$('select[data-field=folder]')", what="folder rule")
+        n1 = len(mlog())
+        b.click("$('button[type=submit]')")
+        b.wait("$('.search-rule.invalid')", what="incomplete folder rule flagged")
+        check(len(mlog()) == n1, "an incomplete folder rule was sent")
+        return f"describe + round trip; builder saved {json.dumps(want, ensure_ascii=False)}"
+
     def duplicates_view():
         b.click("$('nav#nav a[data-nav=duplicates]')")
         b.wait_route("/duplicates")
@@ -737,6 +825,7 @@ def mock_steps(s):
     common_steps(s, b, real=False)
     s.step("events: grouped cover cards", events_list)
     s.step("events: name filter in the URL", events_filter)
+    s.step("events: oldest / newest first (remembered)", events_order)
     s.step("events: multi-select merge", events_merge)
     s.step("event: inline rename + comment", event_detail_rename)
     s.step("event: 8c bulk actions in the bulk bar", bulk_actions_present)
@@ -759,6 +848,7 @@ def mock_steps(s):
     s.step("search: ad-hoc bar ⇄ URL", adhoc_search)
     s.step("search: save as search via the builder", save_adhoc_and_builder)
     s.step("search: edit (none group) + delete", edit_and_delete_search)
+    s.step("search: missing-file and folder criteria (describe, builder)", search_offline_folder)
     s.step("duplicates: compare + keep", duplicates_view)
     s.step("upload: protocol outcomes + batch options", upload_page)
     s.step("upload: pause / resume / cancel", upload_pause_resume_cancel)

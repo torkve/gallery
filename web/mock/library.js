@@ -8,14 +8,40 @@
 // Generated ids start at 100001 (the API-example ids and package 8d's fixtures —
 // 1201, 2001…, 3000…, 4000… — stay with mock-8d.js / the examples). Requests filtered
 // by person/bbox/place are left to mock-8d.js. Mutations persist in sessionStorage
-// and are reported through /changes.
+// and are reported through /changes. Duplicates (POST /media/{id}/duplicate) get
+// ids after the generated ones.
+//
+// Folders: two library roots. Root 1 holds the dated items in `YYYY/MM` and the
+// undated ones in the root itself; root 2 (every 13th item) holds "Дача & друзья
+// #1 (50%)" and its subfolder "Лето 2024" (names that need URL escaping).
+// GET /media/folders, the folder_root/folder/subfolders and offline filters and the
+// `folder` / `offline` SearchQuery criteria follow docs/API.md. Bulk `enhance`
+// queues (the items change shortly after, reported through /changes) and
+// `set_adjustments` applies at once; both skip videos (`skipped`).
+//
+// Test hooks: requestLog() lists the mutating /media requests seen by this page
+// ({ method, path, body }); readLog() the GET requests ({ path, query }).
 
 const KEY = 'gallery.mockLibrary';
 const BASE_ID = 100000;
 const DEFAULT_ITEMS = 2500;
 
 let lib = null; // { n, items: [], byId: Map, rolls }
-let st = null; // { n, over: {id: patch}, purged: [], log: [{seq, id, op, at}], seq }
+let st = null; // { n, over: {id: patch}, purged: [], log: [{seq, id, op, at}], seq, dups: [item] }
+const requests = [];
+const reads = [];
+const ROOT2_DIR = 'Дача & друзья #1 (50%)';
+const ROOT2_SUB = `${ROOT2_DIR}/Лето 2024`;
+
+/** Mutating /media requests seen in this page (tests). */
+export function requestLog() {
+  return requests.slice();
+}
+
+/** GET requests seen in this page, newest last ({ path, query: URLSearchParams string }; tests). */
+export function readLog() {
+  return reads.slice();
+}
 
 function lcg(seed) {
   let s = seed >>> 0;
@@ -40,6 +66,18 @@ function localOf(ms, offsetMin) {
 
 const SHAPES = [[4000, 3000], [3000, 4000], [6000, 4000], [4000, 6000], [4032, 3024], [3024, 4032], [3000, 3000], [8000, 2400], [1600, 4000]];
 const TITLES = ['Белые ночи', 'Дача', 'Sunset', 'Морской берег', 'Birthday', 'Прогулка', 'Snow', 'Lisbon tram', null, null, null, null, null, null, null, null];
+
+/** `_root` / `_folder` (directory relative to the root) of a generated item. */
+function folderOf(id, local) {
+  if (id % 13 === 0) return { _root: 2, _folder: id % 2 ? ROOT2_DIR : ROOT2_SUB };
+  return { _root: 1, _folder: local ? `${local.slice(0, 4)}/${local.slice(5, 7)}` : '' };
+}
+
+/** Whether a directory is `dir` itself or (with `sub`) below it. */
+function inFolder(folder, dir, sub) {
+  if (folder === dir) return true;
+  return !!sub && (dir === '' || folder.startsWith(`${dir}/`));
+}
 
 function generate(n) {
   const rnd = lcg(20240630);
@@ -88,6 +126,7 @@ function generate(n) {
       _imported: Date.UTC(2024, 6, 1) - Math.floor(i / 400) * 86400000 * 7,
       _roll: Math.max(1, 6 - Math.floor(i / 400)),
       _tags: [12, 13, 14].filter((tag) => (id + tag) % 5 === 0),
+      ...folderOf(id, undated ? null : localOf(t, offset)),
     });
   }
   const rolls = [];
@@ -127,9 +166,11 @@ export function setup(query) {
   st = loadState(query);
   save();
   lib = generate(st.n);
+  for (const d of st.dups ?? []) lib.items.push({ ...d });
   // Re-apply mutations.
   const purged = new Set(st.purged);
   lib.items = lib.items.filter((it) => !purged.has(it.id));
+  lib.byId = new Map(lib.items.map((it) => [it.id, it])); // incl. the duplicates
   for (const [id, patch] of Object.entries(st.over)) {
     const it = lib.byId.get(Number(id));
     if (it) Object.assign(it, patch);
@@ -187,6 +228,8 @@ function evalQuery(n, it) {
     case 'tag': return it._tags.includes(n.tag);
     case 'untagged': return !it._tags.length;
     case 'roll': return it._roll === n.roll;
+    case 'offline': return !!it.offline === !!n.value;
+    case 'folder': return it._root === n.root && inFolder(it._folder, n.path ?? '', !!n.recursive);
     case 'text': return (it.title ?? '').toLowerCase().includes(String(n.value ?? '').toLowerCase());
     case 'taken': {
       const d = dayOf(it);
@@ -216,6 +259,10 @@ function matcher(q) {
   const undated = q.has('undated') ? bool(q.get('undated')) : null;
   const localFrom = q.get('local_from');
   const localTo = q.get('local_to');
+  const offline = q.has('offline') ? bool(q.get('offline')) : null;
+  const folderRoot = q.has('folder_root') ? Number(q.get('folder_root')) : null;
+  const folder = q.get('folder') ?? '';
+  const subfolders = bool(q.get('subfolders'));
   let ast = null;
   if (q.has('query')) {
     try {
@@ -239,6 +286,8 @@ function matcher(q) {
     if (search !== null && it.id % 3 !== search % 3) return false;
     if (text && !(it.title ?? '').toLowerCase().includes(text)) return false;
     if (undated !== null && !it.taken_at !== undated) return false;
+    if (offline !== null && !!it.offline !== offline) return false;
+    if (folderRoot !== null && (it._root !== folderRoot || !inFolder(it._folder, folder, subfolders))) return false;
     if (localFrom || localTo) {
       const d = dayOf(it);
       if (d === null || (localFrom && d < localFrom) || (localTo && d >= localTo)) return false;
@@ -356,14 +405,43 @@ function buckets(q) {
   return { by, buckets: out };
 }
 
+/** GET /media/folders: matching directories, their ancestors and every root, pre-order. */
+function folders(q) {
+  const match = matcher(q);
+  const direct = new Map(); // "root\0path" → count
+  const k = (root, path) => `${root}\u0000${path}`;
+  for (const it of lib.items) if (match(it)) direct.set(k(it._root, it._folder), (direct.get(k(it._root, it._folder)) ?? 0) + 1);
+  const rows = new Map();
+  for (const root of [1, 2]) rows.set(k(root, ''), { root, path: '', count: 0, total: 0 });
+  for (const [key, count] of direct) {
+    const [r, path] = key.split('\u0000');
+    const root = Number(r);
+    const segs = path ? path.split('/') : [];
+    for (let i = 0; i <= segs.length; i++) {
+      const p = segs.slice(0, i).join('/');
+      if (!rows.has(k(root, p))) rows.set(k(root, p), { root, path: p, count: 0, total: 0 });
+      const row = rows.get(k(root, p));
+      row.total += count;
+      if (i === segs.length) row.count += count;
+    }
+  }
+  const segCmp = (a, b) => {
+    const x = a ? a.split('/') : [];
+    const y = b ? b.split('/') : [];
+    for (let i = 0; i < Math.min(x.length, y.length); i++) if (x[i] !== y[i]) return x[i] < y[i] ? -1 : 1;
+    return x.length - y.length;
+  };
+  return { folders: [...rows.values()].sort((a, b) => a.root - b.root || segCmp(a.path, b.path)) };
+}
+
 function detail(it) {
   const d = summary(it);
   const name = `IMG_${it.id}.${it.format === 'raw' ? 'NEF' : it.format === 'heic' ? 'HEIC' : it.kind === 'video' ? 'MP4' : 'JPG'}`;
-  const day = it.taken_at ? it.taken_at.local.slice(0, 10).replace(/-/g, '/') : 'undated';
-  const files = [{ id: null, role: 'master', file_name: name, rel_path: `${day}/${name}`, size: 2000000 + (it.id % 9000) * 1000, format: it.format, width: it.width, height: it.height, sha256: null, current: it.format !== 'raw' }];
+  const day = it._folder ?? 'undated';
+  const files = [{ id: null, role: 'master', file_name: name, rel_path: day ? `${day}/${name}` : name, size: 2000000 + (it.id % 9000) * 1000, format: it.format, width: it.width, height: it.height, sha256: null, current: it.format !== 'raw' }];
   if (it.format === 'raw') {
     const jpg = name.replace('.NEF', '.JPG');
-    files.push({ id: it.id * 10 + 1, role: 'raw_development', file_name: jpg, rel_path: `${day}/${jpg}`, size: 6000000, format: 'jpeg', width: it.width, height: it.height, sha256: null, developer: 'camera', current: (it._developer ?? 'camera') === 'camera' });
+    files.push({ id: it.id * 10 + 1, role: 'raw_development', file_name: jpg, rel_path: day ? `${day}/${jpg}` : jpg, size: 6000000, format: 'jpeg', width: it.width, height: it.height, sha256: null, developer: 'camera', current: (it._developer ?? 'camera') === 'camera' });
   }
   if (it._current !== undefined) {
     // A version chosen with PATCH current_file (null = the master).
@@ -371,7 +449,7 @@ function detail(it) {
   }
   if (it.live) {
     const mov = name.replace('.HEIC', '.MOV');
-    files.push({ id: it.id * 10 + 2, role: 'live_movie', file_name: mov, rel_path: `${day}/${mov}`, size: 3000000, format: 'mov', width: 1440, height: 1080, sha256: null, current: false });
+    files.push({ id: it.id * 10 + 2, role: 'live_movie', file_name: mov, rel_path: day ? `${day}/${mov}` : mov, size: 3000000, format: 'mov', width: 1440, height: 1080, sha256: null, current: false });
   }
   return {
     ...d,
@@ -436,6 +514,18 @@ function applyBulk(id, op, args) {
     case 'flip':
     case 'revert_edits':
       return mutate(id, { edits_rev: it.edits_rev + 1 });
+    case 'set_adjustments':
+      return it.kind === 'photo' ? mutate(id, { _adjustments: args.adjustments ?? null, edits_rev: it.edits_rev + 1 }) : false;
+    case 'enhance':
+      if (it.kind !== 'photo') return false;
+      // Queued: the job finishes a moment later (a change on /changes).
+      setTimeout(() => {
+        const cur = lib.byId.get(id);
+        if (!cur) return;
+        mutate(id, { _adjustments: { exposure: 0, contrast: 0, saturation: 1, tint: 0, temperature: 0, shadows: 6, highlights: 0, expansion: { black: 4, white: 251 } }, edits_rev: cur.edits_rev + 1 });
+        save();
+      }, 400);
+      return true;
     case 'set_developer':
       return it.format === 'raw' ? mutate(id, { _developer: args.developer, edits_rev: it.edits_rev + 1 }) : false;
     default:
@@ -456,6 +546,11 @@ function zipStub() {
 export function handle({ method, path, query, body, json, error }) {
   if (!lib) return undefined;
   const key = `${method} ${path}`;
+  if (method !== 'GET' && path.startsWith('/media')) requests.push({ method, path, body: body ? structuredClone(body) : null });
+  if (method === 'GET') {
+    reads.push({ path, query: query.toString() });
+    if (reads.length > 2000) reads.splice(0, reads.length - 2000);
+  }
   const delegated = query.has('person') || query.has('bbox') || query.has('place');
   let m;
   if ((m = /^GET \/media\/(\d+)\/stream$/.exec(key))) {
@@ -480,6 +575,7 @@ export function handle({ method, path, query, body, json, error }) {
     return json(200, r);
   }
   if (key === 'GET /media/buckets' && !delegated) return json(200, buckets(query));
+  if (key === 'GET /media/folders' && !delegated) return json(200, folders(query));
   if ((m = /^GET \/media\/(\d+)$/.exec(key)) && mine(m[1])) return json(200, detail(lib.byId.get(Number(m[1]))));
   if ((m = /^PATCH \/media\/(\d+)$/.exec(key)) && mine(m[1])) {
     const id = Number(m[1]);
@@ -511,10 +607,16 @@ export function handle({ method, path, query, body, json, error }) {
   if (method === 'POST' && ids.length > 10000) return error(422, 'validation_failed', 'media: at most 10000 ids');
   if (key === 'POST /media/bulk' && own.length) {
     let affected = 0;
-    for (const id of own) if (applyBulk(id, body.op, body.args ?? {})) affected += 1;
+    const skipped = [];
+    for (const id of own) {
+      if (applyBulk(id, body.op, body.args ?? {})) affected += 1;
+      else skipped.push(id);
+    }
     save();
     // Mixed selections: the rest goes to the other mock handlers.
     if (own.length < ids.length) return undefined;
+    // (The ops that skip some kinds report them, like the server.)
+    if (skipped.length && (body.op === 'enhance' || body.op === 'set_adjustments')) return json(200, { affected, skipped });
     return json(200, { affected });
   }
   if ((key === 'POST /media/trash' || key === 'POST /media/restore') && own.length) {
@@ -538,6 +640,17 @@ export function handle({ method, path, query, body, json, error }) {
     }
     save();
     return json(200, { affected: own.length });
+  }
+  if ((m = /^POST \/media\/(\d+)\/duplicate$/.exec(key)) && mine(m[1])) {
+    const src = lib.byId.get(Number(m[1]));
+    const id = Math.max(BASE_ID + lib.n, ...(st.dups ?? []).map((d) => d.id)) + 1;
+    const copy = { ...src, id, _tags: [...src._tags], edits_rev: 0 };
+    st.dups = [...(st.dups ?? []), copy];
+    lib.items.push(copy);
+    lib.byId.set(id, copy);
+    change(id, 'insert');
+    save();
+    return json(201, detail(copy));
   }
   if (key === 'GET /rolls') {
     if (query.has('cursor')) return json(200, { items: [], next: null });

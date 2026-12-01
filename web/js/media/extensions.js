@@ -29,6 +29,8 @@ function requireId(def, what) {
  * @param {{ id: string, label: string, icon?: string, group?: string, order?: number,
  *           role?: 'viewer'|'editor'|'admin', danger?: boolean,
  *           available?: (c: {context: string, selection: object}) => boolean,
+ *           disabled?: (c: {context: string, selection: object}) => boolean,
+ *           disabledHint?: string,
  *           run: (c: {ids: number[], api: object, selection: object, source: object,
  *                     context: string}) => any }} def
  * @returns {() => void} unregister

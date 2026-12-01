@@ -62,6 +62,8 @@ export default {
   'nav.lastImport': 'Last import',
   'nav.duplicates': 'Duplicates',
   'nav.trash': 'Trash',
+  'nav.missing': 'Missing files',
+  'nav.folders': 'Folders',
   'nav.upload': 'Upload',
   'nav.settings': 'Settings',
   'nav.admin': 'Admin',

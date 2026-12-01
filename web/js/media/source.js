@@ -20,7 +20,7 @@ import { isAbort } from '../core/api.js';
 export const CHUNK = 1000;
 export const PAGE = 500;
 
-const FILTER_KEYS = ['event', 'tag', 'person', 'rating_min', 'flagged', 'kind', 'from', 'to', 'local_from', 'local_to', 'bbox', 'place', 'q', 'search', 'trash', 'hidden', 'roll', 'undated', 'query'];
+const FILTER_KEYS = ['event', 'tag', 'person', 'rating_min', 'flagged', 'kind', 'from', 'to', 'local_from', 'local_to', 'bbox', 'place', 'q', 'search', 'trash', 'hidden', 'roll', 'undated', 'offline', 'folder_root', 'folder', 'subfolders', 'query'];
 
 /** The `/media` filters of a query object (no sort/cursor/limit). */
 export function filtersOf(query) {
@@ -414,6 +414,7 @@ export function createMediaSource(api, query = {}, opts = {}) {
         if (day === null || (filters.local_from && day < filters.local_from) || (filters.local_to && day >= filters.local_to)) return false;
       }
       if (filters.flagged !== undefined && String(item.flagged) !== String(filters.flagged)) return false;
+      if (filters.offline !== undefined && String(!!item.offline) !== String(filters.offline)) return false;
       if (filters.rating_min !== undefined && item.rating < Number(filters.rating_min)) return false;
       if (filters.kind === 'video' && item.kind !== 'video') return false;
       if (filters.kind === 'photo' && item.kind !== 'photo') return false;
@@ -423,7 +424,7 @@ export function createMediaSource(api, query = {}, opts = {}) {
     },
     /** True when some filters cannot be checked client-side (tag, person, q, …). */
     get opaqueFilters() {
-      return ['tag', 'person', 'bbox', 'place', 'q', 'search', 'roll', 'from', 'to', 'query'].some((k) => k in filters);
+      return ['tag', 'person', 'bbox', 'place', 'q', 'search', 'roll', 'from', 'to', 'folder_root', 'query'].some((k) => k in filters);
     },
     /**
      * Loads every item id of the listing (for "select all"), up to `max`.

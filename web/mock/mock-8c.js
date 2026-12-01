@@ -182,7 +182,10 @@ function listEvents(q) {
   const text = (q.get('q') ?? '').toLowerCase();
   const all = [...eventsIndex().values()].filter((e) => !eventMeta(e.id)?.deleted).map(eventInfo)
     .filter((e) => !text || (e.name ?? '').toLowerCase().includes(text));
-  all.sort((a, b) => (a.start && b.start ? (a.start < b.start ? 1 : a.start > b.start ? -1 : b.id - a.id) : a.start ? -1 : b.start ? 1 : b.id - a.id));
+  // Newest first by earliest capture time; `order=asc` oldest first. Events without
+  // dated media come last in both directions.
+  const dir = q.get('order') === 'asc' ? -1 : 1;
+  all.sort((a, b) => (a.start && b.start ? dir * (a.start < b.start ? 1 : a.start > b.start ? -1 : b.id - a.id) : a.start ? -1 : b.start ? 1 : b.id - a.id));
   const limit = Math.max(1, Math.min(500, Number(q.get('limit') ?? 100) || 100));
   const start = Number(q.get('cursor') ?? 0) || 0;
   const page = all.slice(start, start + limit);

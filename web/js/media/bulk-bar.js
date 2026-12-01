@@ -25,6 +25,16 @@ export async function runBulkAction(def, c) {
   }
 }
 
+/** `def.disabled(c)`: shown but not usable (e.g. "Paste" with nothing copied). */
+function disabled(def, c) {
+  try {
+    return def.disabled ? !!def.disabled(c) : false;
+  } catch (e) {
+    console.error(`bulk action ${def.id}: disabled() failed`, e);
+    return true;
+  }
+}
+
 function visible(def, c) {
   if (def.role && !hasRole(def.role)) return false;
   try {
@@ -56,7 +66,8 @@ export function createBulkBar({ selection, source, context, makeContext, onSelec
     const defs = listBulkActions().filter((d) => visible(d, c));
     // Rebuild only when the set of applicable actions changed (availability may
     // depend on the selection, e.g. "exactly one item").
-    const sig = defs.map((d) => d.id).join(',');
+    const off = new Set(defs.filter((d) => disabled(d, c)).map((d) => d.id));
+    const sig = defs.map((d) => (off.has(d.id) ? `${d.id}!` : d.id)).join(',');
     if (!force && sig === lastSig) return;
     lastSig = sig;
     let group = null;
@@ -68,7 +79,8 @@ export function createBulkBar({ selection, source, context, makeContext, onSelec
       const btn = h('button', {
         type: 'button',
         class: ['bulk-action', def.danger && 'danger'],
-        title: label,
+        title: off.has(def.id) && def.disabledHint ? t(def.disabledHint) : label,
+        disabled: off.has(def.id),
         dataset: { action: def.id },
         'aria-haspopup': def.menu ? 'menu' : undefined,
         on: {

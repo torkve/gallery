@@ -21,6 +21,8 @@ const ICONS = {
   flag: ['M5 21V4', 'M5 4h11l-2 4 2 4H5'],
   import: ['M12 3v11', 'M7.5 9.5L12 14l4.5-4.5', 'M4 15v5h16v-5'],
   duplicates: ['M8 8h12v12H8z', 'M4 16V4h12'],
+  folder: ['M3 6h6l2 2h10v11H3z'],
+  missing: ['M6 3h8l4 4v14H6z', 'M14 3v4h4', 'M9.5 12l5 5', 'M14.5 12l-5 5'],
   trash: ['M4 7h16', 'M9 7V4h6v3', 'M6 7l1 13h10l1-13', 'M10 11v6', 'M14 11v6'],
   upload: ['M12 16V4', 'M7.5 8.5L12 4l4.5 4.5', 'M4 16v4h16v-4'],
   settings: ['M4 7h10', 'M18 7h2', 'M16 9a2 2 0 1 0 0-4 2 2 0 0 0 0 4z', 'M4 17h4', 'M12 17h8', 'M10 19a2 2 0 1 0 0-4 2 2 0 0 0 0 4z'],

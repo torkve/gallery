@@ -12,7 +12,7 @@ import { hasRole } from '../core/session.js';
 import { confirmDialog, openDialog } from '../core/ui/dialog.js';
 import { field } from '../core/ui/form.js';
 import { API_BASE, apiUrl } from '../core/api.js';
-import { toast } from '../core/ui/toast.js';
+import { toast, toastError } from '../core/ui/toast.js';
 import { registerBulkAction } from './extensions.js';
 import './strings.js';
 
@@ -30,6 +30,75 @@ export async function bulkOp(api, ids, op, args) {
 export async function setRating(api, ids, rating) {
   await bulkOp(api, ids, 'set_rating', { rating });
   return { changed: ids, patch: { rating } };
+}
+
+/** Shotwell's one-step rating change, clamped to rejected (−1) … 5 stars. */
+export function adjustedRating(rating, delta) {
+  const r = Number.isInteger(rating) ? rating : 0;
+  return Math.max(-1, Math.min(5, r + delta));
+}
+
+/** Above this many unknown ratings, read them from the listing pages instead of per item. */
+const PER_ITEM_READS = 200;
+
+/**
+ * Ratings of `ids` from the server: pages of `GET /media` (`listQuery`: the grid's
+ * filters, 500 per page) when many are wanted, then `GET /media/{id}` for the rest.
+ */
+async function readRatings(api, ids, listQuery) {
+  const out = new Map();
+  const want = new Set(ids);
+  if (listQuery && want.size > PER_ITEM_READS) {
+    let cursor;
+    do {
+      const res = await api.get('/media', { query: { ...listQuery, limit: 500, cursor } });
+      for (const it of res?.items ?? []) {
+        if (want.delete(it.id) && Number.isInteger(it.rating)) out.set(it.id, it.rating);
+      }
+      cursor = res?.next;
+    } while (cursor && want.size);
+  }
+  const queue = [...want];
+  const worker = async () => {
+    while (queue.length) {
+      const id = queue.shift();
+      try {
+        const d = await api.get(`/media/${id}`);
+        if (Number.isInteger(d?.rating)) out.set(id, d.rating);
+      } catch (e) {
+        if (e?.code !== 'not_found') throw e;
+      }
+    }
+  };
+  await Promise.all([worker(), worker(), worker(), worker()]);
+  return out;
+}
+
+/**
+ * Shotwell's "increase / decrease rating" (`>` / `<`): every item moves one step
+ * from its own rating, sent as absolute `set_rating` ops (one per resulting rating).
+ * `ratingOf(id)` gives the known rating (undefined → read from the server, see
+ * readRatings; `listQuery` is the listing's filters); `apply` is the grid's result
+ * handler, called once per op.
+ */
+export async function adjustRating(api, ids, delta, ratingOf, apply = (p) => p, listQuery = null) {
+  const ratings = new Map();
+  const unknown = [];
+  for (const id of ids) {
+    const r = ratingOf?.(id);
+    if (Number.isInteger(r)) ratings.set(id, r);
+    else unknown.push(id);
+  }
+  if (unknown.length) for (const [id, r] of await readRatings(api, unknown, listQuery)) ratings.set(id, r);
+  const groups = new Map();
+  for (const [id, r] of ratings) {
+    const next = adjustedRating(r, delta);
+    if (next === r) continue;
+    if (!groups.has(next)) groups.set(next, []);
+    groups.get(next).push(id);
+  }
+  for (const [rating, group] of groups) await apply(setRating(api, group, rating));
+  return {};
 }
 
 export async function setFlagged(api, ids, flagged) {
@@ -59,6 +128,126 @@ export async function purge(api, ids) {
   await api.post('/media/purge', { media: ids });
   changedEvent(ids);
   return { removed: ids };
+}
+
+/**
+ * Shotwell's "Remove from library" question. Resolves to `false` (remove, keep the
+ * files on disk), `true` (also move the files to the server trash) or `null` (cancel).
+ */
+export async function removeDialog(count) {
+  const d = openDialog({
+    title: t('media.remove.title', { count }),
+    content: h('div', { class: 'stack', dataset: { testid: 'remove-dialog' } },
+      h('p', null, t('media.remove.message', { count })),
+      h('p', { class: 'muted small' }, t('media.remove.trashHint', { count }))),
+    actions: [
+      { label: t('common.cancel'), value: null },
+      { label: t('media.remove.trashFiles'), value: 'trash', danger: true },
+      { label: t('media.remove.keepFiles'), value: 'keep', primary: true },
+    ],
+  });
+  const v = await d.result;
+  return v === 'keep' ? false : v === 'trash' ? true : null;
+}
+
+/** POST /media/remove: the items leave the library (files kept unless `deleteFiles`). */
+export async function removeFromLibrary(api, ids, deleteFiles) {
+  const res = await api.post('/media/remove', { media: ids, delete_files: !!deleteFiles });
+  changedEvent(ids);
+  const skipped = new Set(res?.skipped ?? []);
+  return { removed: ids.filter((id) => !skipped.has(id)) };
+}
+
+/** Asks (removeDialog) and removes; resolves to a grid result. */
+export async function confirmRemove(api, ids) {
+  const deleteFiles = await removeDialog(ids.length);
+  if (deleteFiles === null) return {};
+  const r = await removeFromLibrary(api, ids, deleteFiles);
+  toast(t(deleteFiles ? 'media.remove.doneTrashed' : 'media.remove.done', { count: r.removed.length }));
+  return r;
+}
+
+/**
+ * POST /media/{id}/duplicate for each item (Shotwell "Duplicate"); the copies sit
+ * next to their originals, so the grid reloads. Resolves to a grid result.
+ */
+export async function duplicate(api, ids) {
+  const created = [];
+  let failure = null;
+  for (const id of ids) {
+    try {
+      const d = await api.post(`/media/${id}/duplicate`);
+      if (Number.isInteger(d?.id)) created.push(d.id);
+    } catch (e) {
+      failure = e;
+      break;
+    }
+  }
+  if (created.length) changedEvent(created);
+  if (failure) {
+    if (!created.length) throw failure;
+    toastError(failure);
+  }
+  toast(t('media.duplicate.done', { count: created.length }));
+  return { created, reload: true };
+}
+
+/** One text value for many items (Shotwell's multi-item "Edit title / comment"). */
+export function textDialog({ title, label, value = '', multiline = false }) {
+  let input;
+  const d = openDialog({
+    title,
+    content: (close) => {
+      const f = field({ label, name: 'value', type: multiline ? 'textarea' : 'text', value, attrs: { maxlength: multiline ? '10000' : '1000' } });
+      input = f.input;
+      return h('form', { class: 'form', on: { submit: (e) => { e.preventDefault(); close(input.value); } } }, f.el);
+    },
+    actions: [
+      { label: t('common.cancel'), value: null },
+      { label: t('common.save'), primary: true, run: () => { d.close(input.value); return false; } },
+    ],
+  });
+  return d.result;
+}
+
+/** The value every item shares (from loaded summaries), else ''. */
+function sharedValue(ids, valueOf) {
+  let v;
+  for (const id of ids) {
+    const x = valueOf(id);
+    if (x === undefined) return '';
+    if (v === undefined) v = x ?? '';
+    else if ((x ?? '') !== v) return '';
+  }
+  return v ?? '';
+}
+
+/** Asks for a title and sets it on all items (empty clears). */
+export async function editTitles(api, ids, source) {
+  const v = await textDialog({
+    title: t('media.titles.title', { count: ids.length }),
+    label: t('media.info.title'),
+    value: sharedValue(ids, (id) => source?.item(id)?.title),
+  });
+  if (v === null) return {};
+  const title = v.trim() || null;
+  await bulkOp(api, ids, 'set_title', { title });
+  return { changed: ids, patch: { title } };
+}
+
+/** Asks for a comment and sets it on all items (empty clears). */
+export async function editComments(api, ids, comment0) {
+  const v = await textDialog({
+    title: t('media.comments.title', { count: ids.length }),
+    label: t('media.info.comment'),
+    value: comment0 ?? '',
+    multiline: true,
+  });
+  if (v === null) return {};
+  const comment = v.trim() || null;
+  await bulkOp(api, ids, 'set_comment', { comment });
+  // Not part of MediaSummary: nothing to re-read.
+  return { changed: ids, patch: {} };
 }
 
 /** Single-item PATCH /media/{id}; resolves to the MediaDetail. */
@@ -235,9 +424,17 @@ export async function adjustDate(api, ids, takenAt) {
 
 // ---- rating menu items (shared by the bulk bar and the viewer) ---------------
 
-/** Menu items for setting a rating; `run(rating)` is called. */
-export function ratingMenuItems(run) {
+/**
+ * Menu items for setting a rating; `run(rating)` is called. With `adjust`, the menu
+ * also offers Shotwell's "Increase / Decrease rating" (`adjust(+1)` / `adjust(-1)`).
+ */
+export function ratingMenuItems(run, { adjust } = {}) {
   const items = [];
+  if (adjust) {
+    items.push({ label: t('media.rating.increase'), run: () => adjust(1) });
+    items.push({ label: t('media.rating.decrease'), run: () => adjust(-1) });
+    items.push({ separator: true });
+  }
   for (let r = 5; r >= 1; r--) items.push({ label: `${'★'.repeat(r)}${'☆'.repeat(5 - r)}  ${t('media.rating.n', { count: r })}`, run: () => run(r) });
   items.push({ label: t('media.rating.none'), run: () => run(0) });
   items.push({ separator: true });
@@ -256,7 +453,9 @@ registerBulkAction({
   label: 'media.bulk.rate',
   icon: 'star',
   available: inLibrary,
-  menu: ({ ids, api, done }) => ratingMenuItems((r) => done(setRating(api, ids, r))),
+  menu: ({ ids, api, done, source, apply }) => ratingMenuItems((r) => done(setRating(api, ids, r)), {
+    adjust: (delta) => done(adjustRating(api, ids, delta, (id) => source?.item(id)?.rating, apply, source?.filters)),
+  }),
   run: () => ({}),
 });
 
@@ -309,6 +508,39 @@ registerBulkAction({
 });
 
 registerBulkAction({
+  id: 'media.title',
+  group: 'organize',
+  order: 40,
+  label: 'media.bulk.title',
+  icon: 'edit',
+  available: inLibrary,
+  run: ({ ids, api, source }) => editTitles(api, ids, source),
+});
+
+registerBulkAction({
+  id: 'media.comment',
+  group: 'organize',
+  order: 41,
+  label: 'media.bulk.comment',
+  icon: 'edit',
+  available: inLibrary,
+  run: async ({ ids, api }) => {
+    const comment0 = ids.length === 1 ? (await api.get(`/media/${ids[0]}`))?.comment : null;
+    return editComments(api, ids, comment0);
+  },
+});
+
+registerBulkAction({
+  id: 'media.duplicate',
+  group: 'file',
+  order: 50,
+  label: 'media.bulk.duplicate',
+  icon: 'copy',
+  available: inLibrary,
+  run: ({ ids, api }) => duplicate(api, ids),
+});
+
+registerBulkAction({
   id: 'media.download',
   group: 'file',
   order: 10,
@@ -333,6 +565,18 @@ registerBulkAction({
     });
     return r;
   },
+});
+
+registerBulkAction({
+  id: 'media.remove',
+  group: 'danger',
+  order: 15,
+  label: 'media.bulk.remove',
+  icon: 'removeLib',
+  danger: true,
+  role: 'editor', // POST /media/remove: role ≥ editor
+  available: inLibrary,
+  run: ({ ids, api }) => confirmRemove(api, ids),
 });
 
 registerBulkAction({

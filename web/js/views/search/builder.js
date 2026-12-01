@@ -1,7 +1,8 @@
 // The saved-search builder: a tree of groups (match all / any / none of …) and rules
 // covering every SearchQuery criterion and operator (Shotwell's saved-search
 // dialog: text contexts, media type, flagged, modified, rating comparisons, dates;
-// plus format, tags, events, people, places, location, import roll). Nested
+// plus format, tags, events, people, places, location, import roll, missing file,
+// folder). Nested
 // groups go DEPTH_MAX deep.
 //
 //   const b = createBuilder({ api, root: fromAst(query) });
@@ -14,6 +15,7 @@ import { t } from '../../core/i18n.js';
 import { icon } from '../../core/icons.js';
 import { toastError } from '../../core/ui/toast.js';
 import { eventLabel, pickEvent, tagInput } from '../organize/pickers.js';
+import { folderLabel, loadFolders } from '../folders/model.js';
 import { loadTags } from '../tags/model.js';
 import { CHANGES, CMPS, DATE_CMPS, FORMATS, GROUP_MODES, KINDS, RULE_OPS, TEXT_FIELDS, TEXT_MODES, newGroup, newRule, validate } from './query.js';
 import './strings.js';
@@ -34,6 +36,7 @@ export function createBuilder({ api, root }) {
   const names = { tag: new Map(), event: new Map(), person: new Map(), place: new Map(), roll: new Map() };
   let people = null;
   let rolls = null;
+  let folders = null;
   let showProblems = false;
 
   // Labels of referenced objects (tags, events, …) are fetched once.
@@ -99,6 +102,15 @@ export function createBuilder({ api, root }) {
     return rolls;
   }
 
+  /** The folder list, fetched once (every folder rule's select waits for the same request). */
+  function loadFolderList() {
+    folders ??= loadFolders(api, { signal: s.signal }).catch((e) => {
+      if (e?.name !== 'AbortError') toastError(e);
+      return [];
+    });
+    return folders;
+  }
+
   function rollLabel(r) {
     return `${formatDateTime(r.started_at)} · ${t(`search.rollSource.${r.source}`)} · ${t('search.items', { count: r.media_count })}`;
   }
@@ -130,8 +142,41 @@ export function createBuilder({ api, root }) {
         return [select(FORMATS.map((f) => ({ value: f, label: f === 'other' ? t('search.format.other') : f.toUpperCase() })), rule.format, set('format'), a11y(t('search.op.format')))];
       case 'flagged':
       case 'modified':
+      case 'offline':
       case 'has_location':
         return [select(yesNo(), String(rule.value), setBool('value'), a11y(t(`search.op.${rule.op}`)))];
+      case 'folder': {
+        // Options are "[root, path]" JSON: paths may hold any character.
+        const valueOf = (root, path) => JSON.stringify([Number(root), path]);
+        const current = rule.root ? valueOf(rule.root, rule.path ?? '') : '';
+        const sel = h('select', { 'aria-label': t('search.op.folder'), dataset: { field: 'folder' } },
+          h('option', { value: '' }, t('search.chooseFolder')),
+          rule.root ? h('option', { value: current, selected: true }, folderLabel(Number(rule.root), rule.path ?? '')) : null);
+        loadFolderList().then((list) => {
+          const multiRoot = new Set(list.map((f) => f.root)).size > 1;
+          const opts = list.map((f) => h('option', { value: valueOf(f.root, f.path), selected: valueOf(f.root, f.path) === current }, folderLabel(f.root, f.path, { multiRoot })));
+          // A folder the search names that holds nothing now stays choosable.
+          if (rule.root && !list.some((f) => valueOf(f.root, f.path) === current)) {
+            opts.push(h('option', { value: current, selected: true }, folderLabel(Number(rule.root), rule.path ?? '')));
+          }
+          sel.replaceChildren(h('option', { value: '' }, t('search.chooseFolder')), ...opts);
+        });
+        sel.addEventListener('change', () => {
+          if (!sel.value) {
+            rule.root = null;
+            rule.path = '';
+          } else {
+            const [root, path] = JSON.parse(sel.value);
+            rule.root = root;
+            rule.path = path;
+          }
+          onChange();
+        });
+        const rec = h('label', { class: 'field-inline small' },
+          h('input', { type: 'checkbox', checked: !!rule.recursive, dataset: { field: 'recursive' }, on: { change: (e) => { rule.recursive = e.target.checked; onChange(); } } }),
+          h('span', null, t('search.subfolders')));
+        return [sel, rec];
+      }
       case 'modified_by':
         return [
           select(CHANGES.map((c) => ({ value: c, label: t(`search.change.${c}`) })), rule.change, set('change'), a11y(t('search.op.modified_by'))),

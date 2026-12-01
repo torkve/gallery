@@ -42,6 +42,8 @@ export const ROUTES = [
   route('/last-import', () => import('./views/library/last-import.js'), { title: 'nav.lastImport', nav: 'lastImport' }),
   route('/duplicates', () => import('./views/duplicates/duplicates.js'), { title: 'nav.duplicates', nav: 'duplicates' }),
   route('/trash', () => import('./views/library/trash.js'), { title: 'nav.trash', nav: 'trash' }),
+  route('/missing', () => import('./views/library/missing.js'), { title: 'nav.missing', nav: 'missing', role: 'editor' }),
+  route('/folders', () => import('./views/folders/view.js'), { title: 'nav.folders', nav: 'folders' }),
   route('/upload', () => import('./views/upload/view.js'), { title: 'nav.upload', nav: 'upload', role: 'editor' }),
   // Library — 8d: editor, people, map
   route('/edit/:id', () => import('./views/editor/view.js'), { title: 'nav.timeline', nav: 'timeline', role: 'editor' }),
@@ -81,12 +83,15 @@ export const NAV = [
     { id: 'people', href: '/people', label: 'nav.people', icon: 'people' },
     { id: 'map', href: '/map', label: 'nav.map', icon: 'map' },
     { id: 'searches', href: '/searches', label: 'nav.searches', icon: 'search' },
+    { id: 'folders', href: '/folders', label: 'nav.folders', icon: 'folder' },
   ] },
   { section: 'collections', items: [
     { id: 'flagged', href: '/flagged', label: 'nav.flagged', icon: 'flag' },
     { id: 'lastImport', href: '/last-import', label: 'nav.lastImport', icon: 'import' },
     { id: 'duplicates', href: '/duplicates', label: 'nav.duplicates', icon: 'duplicates' },
     { id: 'trash', href: '/trash', label: 'nav.trash', icon: 'trash' },
+    // Only editors can act on missing files (remove them from the library).
+    { id: 'missing', href: '/missing', label: 'nav.missing', icon: 'missing', role: 'editor' },
   ] },
   { section: 'manage', items: [
     { id: 'upload', href: '/upload', label: 'nav.upload', icon: 'upload', role: 'editor' },

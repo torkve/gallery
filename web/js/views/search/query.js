@@ -141,6 +141,8 @@ export const RULES = [
   { op: 'has_location', defaults: { value: true } },
   { op: 'within', defaults: { bbox: '' } },
   { op: 'roll', defaults: { roll: null } },
+  { op: 'offline', defaults: { value: true } },
+  { op: 'folder', defaults: { root: null, path: '', recursive: false } },
 ];
 export const RULE_OPS = RULES.map((r) => r.op);
 
@@ -183,7 +185,9 @@ export function toAst(node) {
     case 'format': return { op, format: fields.format };
     case 'flagged':
     case 'modified':
+    case 'offline':
     case 'has_location': return { op, value: !!fields.value };
+    case 'folder': return { op, root: fields.root === null || fields.root === undefined ? null : Number(fields.root), path: String(fields.path ?? ''), recursive: !!fields.recursive };
     case 'modified_by': return { op, change: fields.change, value: !!fields.value };
     case 'rating': return { op, cmp: fields.cmp, value: Number(fields.value) };
     case 'taken': {
@@ -241,6 +245,7 @@ export function validate(node, out = []) {
     case 'person': if (!node.person) bad('person'); break;
     case 'place': if (!node.place) bad('place'); break;
     case 'roll': if (!node.roll) bad('roll'); break;
+    case 'folder': if (!node.root || !validFolderPath(node.path)) bad('folder'); break;
     case 'within': if (!parseBbox(node.bbox)) bad('bbox'); break;
     case 'text':
       if (node.mode !== 'is_set' && node.mode !== 'is_not_set' && !String(node.value ?? '').trim()) bad('value');
@@ -249,6 +254,11 @@ export function validate(node, out = []) {
       break;
   }
   return out;
+}
+
+/** A folder path the server accepts: relative, no empty segments ('' = the root). */
+export function validFolderPath(p) {
+  return typeof p === 'string' && !p.startsWith('/') && !p.endsWith('/') && !p.includes('//') && [...p].length <= 1024;
 }
 
 /** "min_lon,min_lat,max_lon,max_lat" → numbers, or null when malformed. */

@@ -1,5 +1,6 @@
 // Events: cover cards grouped by year and month (virtualised), name filter (?q=),
-// multi-select merge, a "No event" bucket, and media drops onto a card.
+// newest or oldest first (remembered per browser), multi-select merge, a "No event"
+// bucket, and media drops onto a card.
 
 import { createPager } from '../../core/api.js';
 import { h } from '../../core/dom.js';
@@ -21,6 +22,25 @@ const CARD_MIN_PHONE = 150;
 const ROW_H = 260;
 const ROW_H_PHONE = 210;
 const HEAD_H = 44;
+const ORDER_KEY = 'gallery.events.order';
+
+/** The remembered listing direction: 'desc' (newest first, the default) or 'asc'. */
+function loadOrder() {
+  try {
+    return localStorage.getItem(ORDER_KEY) === 'asc' ? 'asc' : 'desc';
+  } catch {
+    return 'desc';
+  }
+}
+
+function saveOrder(order) {
+  try {
+    if (order === 'asc') localStorage.setItem(ORDER_KEY, 'asc');
+    else localStorage.removeItem(ORDER_KEY);
+  } catch {
+    // storage unavailable: the choice lasts for this view only
+  }
+}
 
 function monthKey(ev) {
   if (!ev.start) return null;
@@ -37,6 +57,7 @@ export default async function EventsView(ctx) {
   const editor = hasRole('editor');
   const scope = ctx.scope;
   let q = ctx.query.get('q') ?? '';
+  let order = loadOrder();
   let events = [];
   let pager = null;
   let generation = 0; // bumped by reset/refresh: answers for an older listing are dropped
@@ -49,6 +70,13 @@ export default async function EventsView(ctx) {
   const countEl = h('span', { class: 'muted', role: 'status' });
   const search = h('input', { type: 'search', value: q, placeholder: t('events.filter'), 'aria-label': t('events.filter'), class: 'events-filter', dataset: { testid: 'events-filter' } });
   const mergeBtn = h('button', { type: 'button', hidden: true, dataset: { action: 'merge-events' } }, icon('events'), h('span', null, ''));
+  const orderBtn = h('button', { type: 'button', class: 'events-order', dataset: { testid: 'events-order' } });
+  const showOrder = () => {
+    orderBtn.dataset.order = order;
+    orderBtn.title = t(`events.order.${order}.hint`);
+    orderBtn.replaceChildren(h('span', { 'aria-hidden': 'true' }, order === 'desc' ? '↓' : '↑'), ' ', h('span', null, t(`events.order.${order}`)));
+  };
+  showOrder();
   const clearBtn = h('button', { type: 'button', hidden: true, class: 'icon-button', 'aria-label': t('events.clearSelection'), title: t('events.clearSelection') }, icon('close'));
   const listHost = h('div', { class: 'events-list' });
   const empty = h('p', { class: 'muted events-empty', hidden: true }, t('events.empty'));
@@ -205,7 +233,7 @@ export default async function EventsView(ctx) {
 
   async function reset() {
     generation += 1;
-    pager = createPager(ctx.api, '/events', { query: { limit: PAGE, q: q || undefined } });
+    pager = createPager(ctx.api, '/events', { query: { limit: PAGE, q: q || undefined, order } });
     events = [];
     rows = [];
     list.setCount(0);
@@ -219,7 +247,7 @@ export default async function EventsView(ctx) {
     const want = Math.max(events.length, 1);
     const previous = pager;
     pager = null; // no "load more" on the old listing meanwhile
-    const fresh = createPager(ctx.api, '/events', { query: { limit: PAGE, q: q || undefined } });
+    const fresh = createPager(ctx.api, '/events', { query: { limit: PAGE, q: q || undefined, order } });
     const out = [];
     try {
       while (out.length < want && !fresh.done) out.push(...(await fresh.more()));
@@ -254,6 +282,12 @@ export default async function EventsView(ctx) {
       toastError(e);
     }
   });
+  scope.listen(orderBtn, 'click', () => {
+    order = order === 'desc' ? 'asc' : 'desc';
+    saveOrder(order);
+    showOrder();
+    reset().catch(toastError);
+  });
   scope.listen(clearBtn, 'click', () => {
     selected.clear();
     updateSelectionUi();
@@ -282,7 +316,7 @@ export default async function EventsView(ctx) {
 
   const el = h('section', { class: 'view view-events' },
     h('div', { class: 'view-header' }, title, countEl),
-    h('div', { class: 'row events-toolbar' }, search, mergeBtn, clearBtn),
+    h('div', { class: 'row events-toolbar' }, search, orderBtn, mergeBtn, clearBtn),
     noEvent,
     listHost, more, empty);
 

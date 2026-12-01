@@ -21,6 +21,7 @@ import { confirmDialog, openDialog } from '../../core/ui/dialog.js';
 import { menuButton } from '../../core/ui/menu.js';
 import { toast, toastError } from '../../core/ui/toast.js';
 import { createAdjustPanel } from './adjust.js';
+import { readCopiedAdjustments, writeCopiedAdjustments } from './clipboard.js';
 import { IDENTITY_ADJUSTMENTS } from './colour.js';
 import { currentFileDialog, dateTimeDialog, developerDialog, developersFor, versionChoices, versionDialog } from './dialogs.js';
 import { flipHorizontal, flipVertical, rotateCcw, rotateCw } from './geometry.js';
@@ -33,7 +34,6 @@ import './strings.js';
 
 const PREVIEW_DELAY = 300;
 const PREVIEW_RETRIES = 20;
-const CLIPBOARD_KEY = 'gallery.editor.adjustments';
 const GROUP = 'shortcuts.group.editor';
 
 /** A same-origin in-app path from ?from=, or null. */
@@ -431,25 +431,15 @@ export default async function EditorView(ctx) {
   }
 
   function copyAdjustments() {
-    try {
-      sessionStorage.setItem(CLIPBOARD_KEY, JSON.stringify(history.current.adjustments));
-      toast(t('editor.copied'));
-    } catch {
-      // storage unavailable
-    }
+    if (writeCopiedAdjustments(history.current.adjustments)) toast(t('editor.copied'));
   }
   function pasteAdjustments() {
-    let adj = null;
-    try {
-      adj = JSON.parse(sessionStorage.getItem(CLIPBOARD_KEY) ?? 'null');
-    } catch {
-      adj = null;
-    }
-    if (!adj || typeof adj !== 'object') {
+    const adj = readCopiedAdjustments();
+    if (!adj) {
       toast(t('editor.nothingToPaste'));
       return;
     }
-    commit(update(history.current, { adjustments: { ...IDENTITY_ADJUSTMENTS, ...adj } }), 'editor.step.paste');
+    commit(update(history.current, { adjustments: adj }), 'editor.step.paste');
   }
 
   async function reloadDetail(next) {

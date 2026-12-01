@@ -332,6 +332,60 @@ def mock_suite(s: Suite):
         check(puts == sorted(puts) and len(set(puts)) == len(puts), f"expected_rev sequence {puts}")
         return f"{len(puts)} saves with expected_rev {puts}"
 
+    def bulk_enhance_paste():
+        # Runs after editor_adjust, which copied the enhanced adjustments (Ctrl+Shift+C).
+        G = "$('[data-testid=media-grid]')._grid"
+        copied = js(b, "return JSON.parse(sessionStorage.getItem('gallery.editor.adjustments') ?? 'null');")
+        check(copied and copied.get("shadows") == 6 and copied.get("expansion") == {"black": 4, "white": 251}, f"editor clipboard {copied}")
+        b.goto(s.url("/?mock=1"))
+        b.wait_route("/")
+        wait(b, f"$('[data-testid=media-grid]') && $('[data-testid=media-grid]').dataset.ready === 'true'", 20, "grid ready")
+        lib = "(await import('/mock/library.js'))"
+        ids = js(b, """const m = await import('/js/core/api.js');
+          const photos = (await m.api.get('/media', { query: { kind: 'photo', limit: 2 } })).items.map((x) => x.id);
+          const video = (await m.api.get('/media', { query: { kind: 'video', limit: 1 } })).items[0].id;
+          return { photos, video };""")
+        sel = ids["photos"] + [ids["video"]]
+        revs = js(b, "const m = await import('/js/core/api.js'); return Promise.all(%s.map(async (id) => (await m.api.get('/media/' + id)).edits_rev));" % sel)
+        b.js(f"{G}.selection.set({sel}); return true;")
+        wait(b, "!$('[data-testid=bulk-bar]').hidden && $('[data-action=\"editor.enhance\"]') && $('[data-action=\"editor.paste\"]')", what="enhance + paste in the bulk bar")
+        check(not b.js("return $('[data-action=\"editor.paste\"]').disabled;"), "paste disabled with adjustments copied")
+        n0 = js(b, f"return {lib}.requestLog().length;")
+        # Enhance: only queued; the video comes back in `skipped`.
+        b.click("$('[data-action=\"editor.enhance\"]')")
+        wait(b, "byText('.toast', 'Enhance queued for 2 photos — the results appear shortly · 1 item skipped (not a photo)')", what="enhance queued toast")
+        sent = js(b, f"return {lib}.requestLog().slice({n0}).filter((e) => e.path === '/media/bulk').map((e) => e.body);")
+        check(sent == [{"media": sel, "op": "enhance"}], f"enhance request {sent}")
+        # The results arrive later through /changes and refresh the tiles.
+        wait(b, "(await Promise.all(%s.map(async (id) => (await (await import('/js/core/api.js')).api.get('/media/' + id)).edits_rev))).every((r, i) => r > %s[i])" % (ids["photos"], revs[:2]), 15, "enhance jobs finished")
+        b.js("const c = await import('/js/media/changes.js'); await c.pollChangesNow(); return true;")
+        b.js(f"await {G}.loadSegment({G}.source.locate({ids['photos'][0]})?.segment ?? {G}.source.segments[0]); return true;")
+        wait(b, f"{G}.source.item({ids['photos'][0]})?.edits_rev > {revs[0]}", 15, "tile refreshed from /changes")
+        # Paste adjustments: the editor's copy, geometry untouched (set_adjustments).
+        wait(b, f"{G}.selection.size === 3", what="selection kept")
+        n1 = js(b, f"return {lib}.requestLog().length;")
+        b.click("$('[data-action=\"editor.paste\"]')")
+        wait(b, "byText('.toast', 'Colour adjustments pasted to 2 photos · 1 item skipped (not a photo)')", what="paste toast")
+        sent = js(b, f"return {lib}.requestLog().slice({n1}).filter((e) => e.path === '/media/bulk').map((e) => e.body);")
+        want = {"exposure": 0, "contrast": 0, "saturation": 0, "tint": 0, "temperature": 0, "shadows": 0, "highlights": 0, "expansion": {"black": 0, "white": 255}}
+        want.update(copied)
+        check(len(sent) == 1 and sent[0]["op"] == "set_adjustments" and sent[0]["media"] == sel and sent[0]["args"] == {"adjustments": want}, f"paste request {sent} vs {want}")
+        # Nothing copied: Paste stays visible but disabled, and says why.
+        b.js("sessionStorage.removeItem('gallery.editor.adjustments'); return true;")
+        b.goto(s.url("/"))
+        b.wait_route("/")
+        wait(b, f"$('[data-testid=media-grid]') && $('[data-testid=media-grid]').dataset.ready === 'true'", 20, "grid ready")
+        b.js(f"{G}.selection.set({ids['photos'][:1]}); return true;")
+        wait(b, "!$('[data-testid=bulk-bar]').hidden && $('[data-action=\"editor.paste\"]')", what="bulk bar")
+        st = b.js("const x = $('[data-action=\"editor.paste\"]'); return { disabled: x.disabled, title: x.title };")
+        check(st == {"disabled": True, "title": "No copied colour adjustments: copy them in the editor first"}, f"paste without a copy {st}")
+        n2 = js(b, f"return {lib}.requestLog().length;")
+        b.js("$('[data-action=\"editor.paste\"]').click(); return true;")
+        time.sleep(0.5)
+        check(js(b, f"return {lib}.requestLog().length;") == n2, "a disabled paste sent a request")
+        b.js(f"{G}.selection.clear(); return true;")
+        return f"enhance {sel} (video skipped, tiles refreshed from /changes); paste {json.dumps(sent[0]['args']['adjustments'])}; disabled without a copy"
+
     def editor_guard():
         b.goto(s.url("/edit/2002?from=%2Fpeople"))
         b.wait_route("/edit/:id")
@@ -759,6 +813,7 @@ def mock_suite(s: Suite):
     s.step("editor rotate/flip/undo/redo + shortcuts", editor_ops)
     s.step("editor straighten (slider + horizon line)", editor_straighten)
     s.step("editor colour, levels, histogram, enhance, revert, copy/paste", editor_adjust)
+    s.step("bulk bar: enhance (queued) + paste the editor's adjustments", bulk_enhance_paste)
     s.step("editor save model: unsaved-changes guard, Done, discard, Back → save toast", editor_guard)
     s.step("editor: edited RAW from the unedited preview, date/time, developer, versions", editor_dialogs)
     s.step("viewer: face boxes, confirm, draw a face; slots", viewer_hooks)

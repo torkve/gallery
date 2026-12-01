@@ -59,6 +59,8 @@ export default {
   'nav.lastImport': 'Последний импорт',
   'nav.duplicates': 'Дубликаты',
   'nav.trash': 'Корзина',
+  'nav.missing': 'Отсутствующие файлы',
+  'nav.folders': 'Папки',
   'nav.upload': 'Загрузить',
   'nav.settings': 'Настройки',
   'nav.admin': 'Администрирование',

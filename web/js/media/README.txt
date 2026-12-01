@@ -58,7 +58,7 @@ your own query keys first and only then delegate).
 
 | option | default | meaning |
 |---|---|---|
-| `query` | `{}` | `MediaListQuery` filters (`event`, `tag`, `person`, `rating_min`, `flagged`, `kind`, `from`, `to`, `bbox`, `place`, `q`, `search`, `trash`, `hidden` (`true` includes, `'only'` lists only hidden items), `roll`, `undated`, `query` (a `SearchQuery` as JSON text, e.g. `'{"op":"no_event"}'`), `sort`, `order`). Sent to `/media` and (for `sort=taken`) `/media/buckets`. |
+| `query` | `{}` | `MediaListQuery` filters (`event`, `tag`, `person`, `rating_min`, `flagged`, `kind`, `from`, `to`, `bbox`, `place`, `q`, `search`, `trash`, `hidden` (`true` includes, `'only'` lists only hidden items), `roll`, `undated`, `offline`, `folder_root` + `folder` + `subfolders`, `query` (a `SearchQuery` as JSON text, e.g. `'{"op":"no_event"}'`), `sort`, `order`). Sent to `/media` and (for `sort=taken`) `/media/buckets`. |
 | `group` | `'day'` | `'day'`: day headers (sticky) with a "select day" checkbox; only for `sort=taken`, other sorts are never grouped. `'none'`: no headers. |
 | `scrubber` | `false` | month scrubber driven by `/media/buckets` (only for `sort=taken`). |
 | `rowHeight` | `220` (`120` on phones) | target row height of the justified layout, CSS px. |
@@ -108,8 +108,12 @@ PageUp/PageDown, Space toggles, Shift+arrows extend, Enter opens the viewer.
 ## Bulk actions — extension point for 8c / 8d (`extensions.js`)
 
 The bulk bar shows every registered action whose `available()` returns true. 8b
-registers rating, flag, hide/unhide, trash/restore, purge (trash context),
-download, set date/time and shift date/time. 8c adds *tag* and *event* actions,
+registers rating (incl. Shotwell's increase / decrease, `>` / `<`), flag,
+hide/unhide, title, comment, duplicate (`Ctrl+D`), remove from library
+(`Shift+Delete`; files kept, optionally moved to the server trash), trash/restore,
+purge (trash context), download, set date/time and shift date/time;
+`views/editor/register.js` adds rotate, flip, revert to original, enhance (queued on
+the server) and paste of the colour adjustments copied in the editor. 8c adds *tag* and *event* actions,
 8d adds *people* and *location* actions — register them once at module load time
 (import your registering module from your views, e.g. `import './bulk.js'`):
 
@@ -142,6 +146,9 @@ times changed), or nothing. Errors thrown are shown as a toast.
 - `available({ context, selection, source })` is re-evaluated whenever the selection
   changes (so "exactly one selected" works); `source.filters` holds the grid's
   `/media` filters (e.g. `source.filters.event`).
+- `disabled({ context, selection, source })` (same timing) shows the button disabled,
+  with the i18n key `disabledHint` as its tooltip (e.g. "Paste adjustments" with
+  nothing copied).
 - A dropdown instead of a click: `menu: ({ ids, api, ..., done }) => menuItems`
   (core/ui/menu.js items); call `done(promise)` with the action's result promise.
 - **Registration is per module load**: import your registering module from
@@ -178,7 +185,9 @@ ctx.navigate(openViewerUrl(id));       // current path + ?view=id (keeps other p
 It navigates across the grid's listing (arrows/swipe, with preloading). Outside a
 grid use `createViewerHost(ctx, { ids: () => number[], items?: MediaSummary[] })`
 from `viewer.js`: `host.open(id)` pushes `?view=id`, and your view's
-`update: (c) => host.update(c)` opens/closes it on query changes.
+`update: (c) => host.update(c)` opens/closes it on query changes. A hosted viewer
+offers no "Remove from library" / "Duplicate" (nor Shift+Delete / Ctrl+D): they change
+which items a listing holds, and only a grid shows that.
 
 Viewer actions' `run` gets `{ item, detail, api, viewer, refresh }` (`refresh()`
 re-reads the detail; when `edits_rev`/size changed the image is reloaded and the

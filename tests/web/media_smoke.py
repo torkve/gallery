@@ -32,6 +32,7 @@ import tempfile
 import threading
 import time
 import traceback
+import urllib.parse
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -75,6 +76,8 @@ RIGHT = "\ue014"
 LEFT = "\ue012"
 DOWN = "\ue015"
 DELETE = "\ue017"
+F2 = "\ue032"
+F3 = "\ue033"
 SPACE = " "
 
 
@@ -258,7 +261,7 @@ def mock_suite(s: Suite):
         click_tile(b, "$$('.media-tile')[1]", ctrl=True)
         b.click("$('[data-action=\"media.rate\"]')")
         b.wait("$('.menu [role=menuitem]')", what="rating menu")
-        b.click("$$('.menu [role=menuitem]')[0]")
+        b.click("byText('.menu [role=menuitem]', '5 stars')")
         b.wait("$$('.media-tile.selected .media-stars').filter((x) => x.textContent === '★★★★★').length === 2", what="bulk 5 stars")
         b.key(ESC)
         # Delete moves the focused item to the trash; Undo brings it back.
@@ -268,6 +271,422 @@ def mock_suite(s: Suite):
         b.click("byText('.toast button', 'Undo')")
         b.wait(f"!!$('[data-id=\"{tid}\"]')", 15, "Undo restored the item")
         return f"item {tid}: 3★, flag, trash + undo; bulk 5★"
+
+    def fresh_timeline():
+        b.goto(s.url("/?mock=1"))
+        b.wait_route("/")
+        grid_ready(b)
+        b.js(GRID + "G().selection.clear(); return true;")
+
+    def tile_ids(n):
+        return b.js(f"return $$('.media-tile:not(.is-video)').slice(0, {n}).map((t) => Number(t.dataset.id));")
+
+    def select(ids):
+        b.js(GRID + "G().selection.clear(); return true;")
+        for i in ids:
+            click_tile(b, f"$('[data-id=\"{i}\"]')", ctrl=True)
+        b.wait(f"{GX}.selection.size === {len(ids)} && !$('[data-testid=bulk-bar]').hidden", what=f"{len(ids)} selected")
+
+    def ratings(ids):
+        return b.js(GRID + f"return {json.dumps(ids)}.map((id) => G().source.item(id)?.rating);")
+
+    def log_len():
+        return b.js("return (await import('/mock/library.js')).requestLog().length;")
+
+    def log_since(n):
+        return b.js(f"return (await import('/mock/library.js')).requestLog().slice({n});")
+
+    def bulk_ops(entries, op):
+        return [e["body"] for e in entries if e["method"] == "POST" and e["path"] == "/media/bulk" and (e["body"] or {}).get("op") == op]
+
+    def rating_step_keys():
+        fresh_timeline()
+        ids = tile_ids(3)
+        # 5★, rejected, 2★ — then > / < move each from its own rating.
+        for i, k in zip(ids, ("5", "9", "2")):
+            b.js(GRID + f"G().selection.clear(); $('[data-id=\"{i}\"]').focus(); return true;")
+            b.key(k)
+        b.wait(f"JSON.stringify({json.dumps(ids)}.map((id) => {GX}.source.item(id)?.rating)) === '[5,-1,2]'", what="ratings set with 5 / 9 / 2")
+        select(ids)
+        n0 = log_len()
+        b.key(">")
+        b.wait(f"JSON.stringify({json.dumps(ids)}.map((id) => {GX}.source.item(id)?.rating)) === '[5,0,3]'", what="> raised each by one (5 clamped)")
+        ops = bulk_ops(log_since(n0), "set_rating")
+        check(sorted((o["args"]["rating"], sorted(o["media"])) for o in ops) == sorted([(0, [ids[1]]), (3, [ids[2]])]),
+              f"> sent {ops}")
+        check(not [e for e in log_since(n0) if e["method"] == "PATCH"], "> must use the bulk set_rating op")
+        b.key("<")
+        b.wait(f"JSON.stringify({json.dumps(ids)}.map((id) => {GX}.source.item(id)?.rating)) === '[4,-1,2]'", what="< lowered each by one")
+        b.key("<")
+        b.wait(f"JSON.stringify({json.dumps(ids)}.map((id) => {GX}.source.item(id)?.rating)) === '[3,-1,1]'", what="< again (rejected clamped)")
+        # The bulk bar's rating menu offers the same.
+        b.click("$('[data-action=\"media.rate\"]')")
+        b.wait("byText('.menu [role=menuitem]', 'Increase rating')", what="Increase rating in the menu")
+        b.click("byText('.menu [role=menuitem]', 'Increase rating')")
+        b.wait(f"JSON.stringify({json.dumps(ids)}.map((id) => {GX}.source.item(id)?.rating)) === '[4,0,2]'", what="menu increase")
+        b.click("$('[data-action=\"media.rate\"]')")
+        b.wait("byText('.menu [role=menuitem]', 'Decrease rating')", what="Decrease rating in the menu")
+        b.click("byText('.menu [role=menuitem]', 'Decrease rating')")
+        b.wait(f"JSON.stringify({json.dumps(ids)}.map((id) => {GX}.source.item(id)?.rating)) === '[3,-1,1]'", what="menu decrease")
+        # Two quick presses: two steps, each from the previous result.
+        b.key(">")
+        b.key(">")
+        b.wait(f"JSON.stringify({json.dumps(ids)}.map((id) => {GX}.source.item(id)?.rating)) === '[5,1,3]'", what="> > in quick succession")
+        # Selected items that are not loaded: their rating is read first.
+        far = b.js(GRID + """
+          const segs = G().source.segments.filter((x) => !x.undated); const s = segs[segs.length - 1];
+          await G().loadSegment(s); const it = s.items.find((x) => x.rating >= 0 && x.rating < 5);
+          return it ? { id: it.id, rating: it.rating } : null;""")
+        check(far, "no item to rate in the last segment")
+        r = b.js(f"""const a = await import('/js/media/actions.js'); const m = await import('/js/core/api.js');
+          await a.adjustRating(m.api, [{far['id']}], 1, () => undefined);
+          return (await m.api.get('/media/{far['id']}')).rating;""")
+        check(r == far["rating"] + 1, f"unloaded item {far}: rating {r}")
+        # Many unloaded items: ratings come from listing pages, not one GET per item.
+        many = b.js(GRID + """
+          const a = await import('/js/media/actions.js'); const m = await import('/js/core/api.js');
+          const { ids } = await G().source.allIds(600);
+          // Every rating of the listing (the mock pages by at most 500: follow the cursor).
+          const all = async () => {
+            const out = new Map();
+            let cursor;
+            do {
+              const page = await m.api.get('/media', { query: { ...G().source.filters, limit: 500, cursor } });
+              for (const it of page.items) out.set(it.id, it.rating);
+              cursor = page.next;
+            } while (cursor);
+            return out;
+          };
+          const before = await all();
+          const gets = [];
+          const api = { get: (p, o) => { gets.push(p); return m.api.get(p, o); }, post: (p, b) => m.api.post(p, b) };
+          await a.adjustRating(api, ids, -1, () => undefined, (p) => p, G().source.filters);
+          const after = await all();
+          const bad = ids.filter((id) => !before.has(id) || after.get(id) !== Math.max(-1, before.get(id) - 1));
+          return { n: ids.length, gets: gets.length, single: gets.filter((p) => /^\\/media\\/\\d+$/.test(p)).length, bad: bad.length, checked: ids.filter((id) => before.has(id) && after.has(id)).length };""")
+        check(many["n"] == 600 and many["single"] == 0 and many["gets"] <= 10 and many["bad"] == 0 and many["checked"] == 600, f"600 unloaded items: {many}")
+        b.key(ESC)
+        return f"{ids}: 5/−1/2 → > → 5/0/3 → < → 4/−1/2 → < → 3/−1/1; menu ±1; > > → 5/1/3; unloaded item {far['rating']}→{r}; 600 unloaded: {many['gets']} listing GETs"
+
+    def bulk_edit_ops():
+        fresh_timeline()
+        ids = tile_ids(2)
+        select(ids)
+        n0 = log_len()
+        b.click("$('[data-action=\"editor.flipH\"]')")
+        b.wait(f"(await import('/mock/library.js')).requestLog().slice({n0}).some((e) => e.body && e.body.op === 'flip' && e.body.args.axis === 'horizontal')", what="flip horizontal sent")
+        b.click("$('[data-action=\"editor.flipV\"]')")
+        b.wait(f"(await import('/mock/library.js')).requestLog().slice({n0}).some((e) => e.body && e.body.op === 'flip' && e.body.args.axis === 'vertical')", what="flip vertical sent")
+        flips = bulk_ops(log_since(n0), "flip")
+        check(len(flips) == 2 and all(sorted(f["media"]) == sorted(ids) for f in flips), f"flips {flips}")
+        # Revert asks first; Cancel sends nothing.
+        b.click("$('[data-action=\"editor.revert\"]')")
+        b.wait("topDialog() && byText('dialog[open] h2', 'Revert 2 items to the original?')", what="revert confirmation")
+        b.click("byText('dialog[open] button', 'Cancel')")
+        b.wait("!topDialog()", what="revert cancelled")
+        check(not bulk_ops(log_since(n0), "revert_edits"), "cancelled revert was sent")
+        b.wait(f"{GX}.selection.size === 2", what="selection kept")
+        b.click("$('[data-action=\"editor.revert\"]')")
+        b.wait("topDialog()", what="revert confirmation again")
+        b.click("byText('dialog[open] button.primary', 'Revert to original')")
+        b.wait("byText('.toast', 'reverted to the original')", what="revert done")
+        rev = bulk_ops(log_since(n0), "revert_edits")
+        check(len(rev) == 1 and sorted(rev[0]["media"]) == sorted(ids) and "args" not in rev[0], f"revert {rev}")
+        # One title for all selected.
+        b.wait(f"{GX}.selection.size === 2", what="selection kept after revert")
+        b.click("$('[data-action=\"media.title\"]')")
+        b.wait("topDialog() && topDialog().querySelector('input[name=value]')", what="title dialog")
+        b.js("fill(topDialog().querySelector('input[name=value]'), '  Bulk title '); return true;")
+        b.click("byText('dialog[open] button.primary', 'Save')")
+        b.wait(f"{json.dumps(ids)}.every((id) => {GX}.source.item(id)?.title === 'Bulk title')", what="titles patched")
+        # One comment for all selected (F3 opens the same dialog).
+        b.key(F3)
+        b.wait("topDialog() && topDialog().querySelector('textarea[name=value]')", what="comment dialog from F3")
+        b.js("fill(topDialog().querySelector('textarea[name=value]'), 'Bulk comment'); return true;")
+        b.click("byText('dialog[open] button.primary', 'Save')")
+        b.wait("!topDialog()", what="comment dialog closed")
+        b.wait(f"(await import('/mock/library.js')).requestLog().slice({n0}).some((e) => e.body && e.body.op === 'set_comment')", what="set_comment sent")
+        comments = b.js(f"const m = await import('/js/core/api.js'); return Promise.all({json.dumps(ids)}.map(async (id) => (await m.api.get('/media/' + id)).comment));")
+        check(comments == ["Bulk comment", "Bulk comment"], f"comments {comments}")
+        # F2: title dialog prefilled with the shared title; an empty title clears it.
+        b.key(F2)
+        b.wait("topDialog() && topDialog().querySelector('input[name=value]') && topDialog().querySelector('input[name=value]').value === 'Bulk title'", what="F2 title dialog, prefilled")
+        b.js("fill(topDialog().querySelector('input[name=value]'), ''); return true;")
+        b.click("byText('dialog[open] button.primary', 'Save')")
+        b.wait(f"{json.dumps(ids)}.every((id) => {GX}.source.item(id)?.title === null)", what="titles cleared")
+        titles = bulk_ops(log_since(n0), "set_title")
+        check([t["args"]["title"] for t in titles] == ["Bulk title", None], f"set_title {titles}")
+        b.key(ESC)
+        return f"{ids}: flip H + V, revert (cancel, confirm), title, comment (F3), F2 clears the title"
+
+    def bulk_duplicate_remove():
+        fresh_timeline()
+        total = b.js(GRID + "return G().source.total;")
+        ids = tile_ids(4)
+        select(ids[:2])
+        n0 = log_len()
+        b.click("$('[data-action=\"media.duplicate\"]')")
+        b.wait("byText('.toast', '2 copies created')", what="duplicate toast")
+        b.wait(f"{GX}.source.total === {total + 2}", 15, "two copies in the timeline")
+        dups = [e["path"] for e in log_since(n0) if e["path"].endswith("/duplicate")]
+        check(sorted(dups) == sorted(f"/media/{i}/duplicate" for i in ids[:2]), f"duplicate requests {dups}")
+        # Remove from library: the dialog says the files stay; Cancel keeps everything.
+        select(ids[2:4])
+        b.click("$('[data-action=\"media.remove\"]')")
+        b.wait("topDialog() && topDialog().querySelector('[data-testid=remove-dialog]')", what="remove dialog")
+        text = b.js("return norm(topDialog().textContent);")
+        check("Their files stay on disk" in text and "Trash files" in text and "Remove from library" in text, f"remove dialog: {text}")
+        b.click("byText('dialog[open] button', 'Cancel')")
+        b.wait("!topDialog()")
+        check(not [e for e in log_since(n0) if e["path"] == "/media/remove"], "cancelled remove was sent")
+        b.click("$('[data-action=\"media.remove\"]')")
+        b.wait("topDialog() && topDialog().querySelector('[data-testid=remove-dialog]')", what="remove dialog again")
+        b.click("byText('dialog[open] button.primary', 'Remove from library')")
+        b.wait(f"!$('[data-id=\"{ids[2]}\"]') && !$('[data-id=\"{ids[3]}\"]')", what="removed tiles left the grid")
+        b.wait("byText('.toast', 'removed from the library (files kept)')", what="remove toast")
+        rm = [e["body"] for e in log_since(n0) if e["path"] == "/media/remove"]
+        check(rm == [{"media": ids[2:4], "delete_files": False}], f"remove request {rm}")
+        # Shift+Delete on the focused item, "Trash files".
+        b.wait(f"{GX}.selection.size === 0", what="selection emptied")
+        b.js(f"$('[data-id=\"{ids[0]}\"]').focus(); return true;")
+        key_chord(b, SHIFT, DELETE)
+        b.wait("topDialog() && byText('dialog[open] h2', 'Remove 1 item from the library?')", what="Shift+Delete asks")
+        b.click("byText('dialog[open] button', 'Trash files')")
+        b.wait(f"!$('[data-id=\"{ids[0]}\"]')", what="trashed-files item left the grid")
+        rm = [e["body"] for e in log_since(n0) if e["path"] == "/media/remove"]
+        check(rm[-1] == {"media": [ids[0]], "delete_files": True}, f"remove request {rm[-1]}")
+        # Ctrl+D duplicates the focused item.
+        before = b.js(GRID + "return G().source.total;")
+        b.js(f"$('[data-id=\"{ids[1]}\"]').focus(); return true;")
+        key_chord(b, CTRL, "d")
+        b.wait(f"{GX}.source.total === {before + 1}", 15, "Ctrl+D duplicated")
+        return f"duplicate {ids[:2]} (+2), remove {ids[2:4]} keeping files, Shift+Delete {ids[0]} trashing files, Ctrl+D {ids[1]}"
+
+    def viewer_new_actions():
+        fresh_timeline()
+        total = b.js(GRID + "return G().source.total;")
+        first = tile_ids(1)[0]
+        b.click(f"$('[data-id=\"{first}\"]')")
+        b.wait(f"$('[data-testid=viewer]') && $('[data-testid=viewer]').dataset.id === '{first}' && $('[data-testid=viewer-info] dl') && $('.viewer-tools [data-action=remove]')", what="viewer with remove")
+        stars = "$$('.viewer-info .star.on').length"
+        n0 = log_len()
+        b.key("5")
+        b.wait(f"{stars} === 5", what="5 stars")
+        n1 = log_len()
+        b.key(">")
+        time.sleep(0.5)
+        check(log_len() == n1, "> at 5 stars must not send anything")
+        b.key("<")
+        b.wait(f"{stars} === 4", what="< → 4 stars")
+        b.key("<")
+        b.key("<")
+        b.wait(f"{stars} === 2", what="< < in quick succession → 2 stars")
+        b.key("9")
+        b.wait("$('.viewer-info .badge-danger')", what="rejected")
+        n2 = log_len()
+        b.key("<")
+        time.sleep(0.5)
+        check(log_len() == n2, "< when rejected must not send anything")
+        b.key(">")
+        b.wait(f"!$('.viewer-info .badge-danger') && {stars} === 0", what="> → unrated")
+        pat = [e["body"]["rating"] for e in log_since(n0) if e["method"] == "PATCH" and "rating" in (e["body"] or {})]
+        check(pat == [5, 4, 3, 2, -1, 0], f"viewer ratings {pat}")
+        # Duplicate: toolbar button and Ctrl+D.
+        b.click("$('.viewer-tools [data-action=duplicate]')")
+        b.wait("byText('.toast', '1 copy created')", what="viewer duplicate")
+        b.wait(f"{GX}.source.total === {total + 1}", 15, "copy in the timeline")
+        key_chord(b, CTRL, "d")
+        b.wait(f"{GX}.source.total === {total + 2}", 15, "Ctrl+D in the viewer")
+        dups = [e["path"] for e in log_since(n0) if e["path"].endswith("/duplicate")]
+        check(dups == [f"/media/{first}/duplicate"] * 2, f"duplicates {dups}")
+        check(b.js("return $('[data-testid=viewer]').dataset.id;") == str(first), "the viewer left the original")
+        # Remove from library: Cancel, then remove (keep files) → the viewer moves on.
+        b.click("$('.viewer-tools [data-action=remove]')")
+        b.wait("topDialog() && topDialog().querySelector('[data-testid=remove-dialog]')", what="viewer remove dialog")
+        check("Its file stays on disk" in b.js("return norm(topDialog().textContent);"), "dialog does not say the file stays")
+        b.key(ESC)
+        b.wait("!topDialog()", what="dialog dismissed")
+        check(b.js("return $('[data-testid=viewer]').dataset.id;") == str(first), "dismissed dialog removed the item")
+        b.click("$('.viewer-tools [data-action=remove]')")
+        b.wait("topDialog()")
+        b.click("byText('dialog[open] button.primary', 'Remove from library')")
+        b.wait(f"$('[data-testid=viewer]') && !$('[data-testid=viewer]').hidden && $('[data-testid=viewer]').dataset.id !== '{first}' && $('[data-testid=viewer]').dataset.id", 15, "viewer moved to a neighbour")
+        nxt = int(b.js("return $('[data-testid=viewer]').dataset.id;"))
+        check(not b.js(f"return !!{GX}.source.item({first});"), "removed item still in the listing")
+        # Shift+Delete in the viewer, "Trash files".
+        b.wait(f"$('[data-testid=viewer-info] dl') && $('[data-testid=viewer]').dataset.id === '{nxt}'")
+        key_chord(b, SHIFT, DELETE)
+        b.wait("topDialog() && topDialog().querySelector('[data-testid=remove-dialog]')", what="Shift+Delete in the viewer")
+        b.click("byText('dialog[open] button', 'Trash files')")
+        b.wait(f"$('[data-testid=viewer]').dataset.id !== '{nxt}'", 15, "viewer moved on again")
+        rm = [e["body"] for e in log_since(n0) if e["path"] == "/media/remove"]
+        check(rm == [{"media": [first], "delete_files": False}, {"media": [nxt], "delete_files": True}], f"remove requests {rm}")
+        b.key(ESC)
+        b.wait("!location.search.includes('view=')", what="closed")
+        return f"{first}: 5 → > (no-op) → 4 → < < → 2, reject → < (no-op) → > 0; duplicate ×2; remove keeps files; {nxt}: Shift+Delete trashes files"
+
+    def hosted_viewer_no_list_actions():
+        # Viewers without a grid (createViewerHost: duplicates, upload, face clusters)
+        # offer no Remove from library / Duplicate: their page could not show the result.
+        b.goto(s.url("/duplicates?mock=1"))
+        b.wait_route("/duplicates")
+        b.wait("$('a[href=\"/duplicates?view=100010\"]')", 15, "duplicate group 100010…100012")
+        b.js("$('a[href=\"/duplicates?view=100010\"]').click(); return true;")
+        b.wait("$('[data-testid=viewer]') && $('[data-testid=viewer]').dataset.id === '100010' && $('[data-testid=viewer-info] dl') && $('.viewer-tools [data-action=trash]')", 15, "hosted viewer on 100010")
+        tools = b.js("return $$('.viewer-tools [data-action]').map((x) => x.dataset.action);")
+        check("remove" not in tools and "duplicate" not in tools and "trash" in tools, f"hosted viewer toolbar {tools}")
+        n0 = log_len()
+        key_chord(b, SHIFT, DELETE)
+        key_chord(b, CTRL, "d")
+        time.sleep(0.7)
+        check(not topDialog_open(), "Shift+Delete opened a dialog in a hosted viewer")
+        check(log_len() == n0, f"a hosted viewer sent {log_since(n0)}")
+        check(b.js("return $('[data-testid=viewer]').dataset.id;") == "100010", "the hosted viewer moved")
+        b.key(RIGHT)
+        b.wait("new URLSearchParams(location.search).get('view') === '100011'", what="→ to 100011")
+        b.key(ESC)
+        b.wait("!location.search.includes('view=')", what="closed")
+        check(b.js("return !!$('.dup-item[data-media-id=\"100010\"]');"), "the duplicates page lost 100010")
+        return f"toolbar {tools}; Shift+Delete / Ctrl+D do nothing"
+
+    def viewer_role_hides_actions():
+        b.goto(s.url("/?mock=viewer"))
+        b.wait_route("/")
+        grid_ready(b)
+        tid = tile_ids(1)[0]
+        click_tile(b, f"$('[data-id=\"{tid}\"]')", ctrl=True)
+        b.wait("!$('[data-testid=bulk-bar]').hidden", what="bulk bar")
+        shown = b.js("return $$('[data-testid=bulk-bar] [data-action]').map((x) => x.dataset.action);")
+        hidden = ["media.remove", "media.duplicate", "media.title", "media.comment", "editor.flipH", "editor.flipV", "editor.revert", "editor.enhance", "editor.paste", "media.rate"]
+        check(not [a for a in hidden if a in shown], f"viewer role sees {shown}")
+        n0 = log_len()
+        for k in (">", "<"):
+            b.key(k)
+        key_chord(b, SHIFT, DELETE)
+        time.sleep(0.5)
+        check(not topDialog_open(), "a viewer got a dialog")
+        b.key(ESC)
+        b.click(f"$('[data-id=\"{tid}\"]')")
+        b.wait("$('[data-testid=viewer]') && $('[data-testid=viewer-info] dl')", what="viewer")
+        tools = b.js("return $$('.viewer-tools [data-action]').map((x) => x.dataset.action);")
+        check("info" in tools and "remove" not in tools and "duplicate" not in tools, f"viewer toolbar for a viewer: {tools}")
+        b.key(">")
+        key_chord(b, SHIFT, DELETE)
+        time.sleep(0.5)
+        check(not topDialog_open(), "a viewer got a dialog in the viewer")
+        check(log_len() == n0, f"a viewer sent {log_since(n0)}")
+        b.key(ESC)
+        nav = b.js("return $$('nav#nav a[data-nav]').map((a) => a.dataset.nav);")
+        check("missing" not in nav and "folders" in nav, f"viewer sidebar {nav}")
+        b.goto(s.url("/missing"))
+        b.wait_route("/forbidden")
+        b.goto(s.url("/?mock=1"))
+        b.wait_route("/")
+        nav = b.js("return $$('nav#nav a[data-nav]').map((a) => a.dataset.nav);")
+        check("missing" in nav and "folders" in nav, f"admin sidebar {nav}")
+        return f"bulk bar {shown}; viewer toolbar {tools}; no Missing files for a viewer (/missing → forbidden)"
+
+    def reads(path):
+        return b.js(f"return (await import('/mock/library.js')).readLog().filter((r) => r.path === {json.dumps(path)});")
+
+    def last_media_query():
+        r = reads("/media")
+        return dict(urllib.parse.parse_qsl(r[-1]["query"], keep_blank_values=True)) if r else None
+
+    def missing_files():
+        b.goto(s.url("/?mock=1"))
+        b.wait_route("/")
+        b.click("$('nav#nav a[data-nav=missing]')")
+        h1 = b.wait_route("/missing")
+        grid_ready(b)
+        # Checked before the test's own /media reads below, which would satisfy it too.
+        check(any(dict(urllib.parse.parse_qsl(r["query"])).get("offline") == "true" for r in reads("/media")), "no /media?offline=true request")
+        want = b.js("""const m = await import('/js/core/api.js'); const ids = []; let cursor;
+          do { const p = await m.api.get('/media', { query: { offline: true, limit: 500, cursor } }); ids.push(...p.items.map((x) => x.id)); cursor = p.next; } while (cursor);
+          return ids;""")
+        check(len(want) >= 2, f"the mock library has {len(want)} missing files")
+        b.wait(f"{GX}.source.complete && {GX}.source.total === {len(want)}", 15, "grid lists the missing files")
+        shown = b.js("return $$('.media-tile').map((t) => Number(t.dataset.id));")
+        check(shown and set(shown) <= set(want), f"tiles {shown} vs {want}")
+        check(b.js("return $('nav#nav a[data-nav=missing]').getAttribute('aria-current');") == "page", "sidebar entry not current")
+        # Select all, Remove from library (files kept).
+        click_tile(b, f"$('[data-id=\"{shown[0]}\"]')", ctrl=True)
+        b.click("$('.bulk-all')")
+        b.wait(f"{GX}.selection.size === {len(want)}", what="all missing files selected")
+        actions = b.js("return $$('[data-testid=bulk-bar] [data-action]').map((x) => x.dataset.action);")
+        check("media.remove" in actions, f"bulk bar {actions}")
+        n0 = log_len()
+        b.click("$('[data-action=\"media.remove\"]')")
+        b.wait("topDialog() && topDialog().querySelector('[data-testid=remove-dialog]')", what="remove dialog")
+        b.click("byText('dialog[open] button.primary', 'Remove from library')")
+        b.wait("byText('.toast', 'removed from the library (files kept)')", what="remove toast")
+        b.wait("!$('.media-tile') && byText('.view-missing', 'No files are missing.')", 15, "page emptied")
+        rm = [e["body"] for e in log_since(n0) if e["path"] == "/media/remove"]
+        check(len(rm) == 1 and sorted(rm[0]["media"]) == sorted(want) and rm[0]["delete_files"] is False, f"remove {rm}")
+        return f"h1={h1!r}; {len(want)} offline items listed, all removed (files kept)"
+
+    def folders_view():
+        DIR = "Дача & друзья #1 (50%)"
+        SUB = DIR + "/Лето 2024"
+        b.goto(s.url("/?mock=1"))
+        b.wait_route("/")
+        b.click("$('nav#nav a[data-nav=folders]')")
+        h1 = b.wait_route("/folders")
+        b.wait("$$('.folder-roots > .folder-node').length === 2", what="two library roots")
+        check(reads("/media/folders"), "no GET /media/folders")
+        entries = b.js("const m = await import('/js/core/api.js'); return (await m.api.get('/media/folders')).folders;")
+        by = {(e["root"], e["path"]): e for e in entries}
+        check((1, "") in by and (2, "") in by and (2, DIR) in by and (2, SUB) in by, f"folders {sorted(by)[:8]}…")
+        node = lambda root, path: f"$$('.folder-node').find((n) => n.dataset.root === '{root}' && n.dataset.path === {json.dumps(path)})"
+        # Nesting by path prefix: 2024/05 inside 2024 inside root 1; the subfolder inside DIR.
+        nested = b.js(f"""const y = {node(1, '2024')}; const m = {node(1, '2024/05')}; const d = {node(2, DIR)}; const sub = {node(2, SUB)};
+          return {{ month: !!(y && m && y.contains(m) && {node(1, '')}.contains(y)), sub: !!(d && sub && d.contains(sub)),
+                   label: norm(d.querySelector(':scope > .folder-row .folder-name').textContent), subLabel: norm(sub.querySelector('.folder-name').textContent),
+                   total: norm(d.querySelector(':scope > .folder-row .folder-count').textContent) }};""")
+        check(nested["month"] and nested["sub"] and nested["label"] == DIR and nested["subLabel"] == "Лето 2024", f"tree {nested}")
+        check(nested["total"] == str(by[(2, DIR)]["total"]), f"count {nested['total']} vs {by[(2, DIR)]}")
+        # The folder whose name needs escaping: its own items only.
+        b.js(f"{node(2, DIR)}.querySelector(':scope > .folder-row .folder-link').click(); return true;")
+        b.wait(f"new URLSearchParams(location.search).get('path') === {json.dumps(DIR)} && $('[data-testid=folders-crumbs]') && {GX} && {GX}.source.complete && {GX}.source.total === {by[(2, DIR)]['count']}", 15, "folder grid")
+        q = last_media_query()
+        check(q.get("folder_root") == "2" and q.get("folder") == DIR and "subfolders" not in q, f"/media query {q}")
+        keys = b.js("return [...new URLSearchParams(location.search).keys()];")
+        check(sorted(keys) == ["path", "root"], f"URL keys {keys} ({b.js('return location.search;')})")
+        crumbs = b.js("return $$('[data-testid=folders-crumbs] li').map((x) => norm(x.textContent));")
+        check(crumbs == ["Library folder 2", DIR], f"breadcrumb {crumbs}")
+        tid = b.js("return Number($('.media-tile').dataset.id);")
+        rel = b.js(f"const m = await import('/js/core/api.js'); return (await m.api.get('/media/{tid}')).files[0].rel_path;")
+        check(rel.startswith(DIR + "/") and not rel.startswith(SUB + "/"), f"item {tid} at {rel}")
+        current = b.js(f"return {node(2, DIR)}.querySelector(':scope > .folder-row .folder-link').getAttribute('aria-current');")
+        check(current == "page", "the chosen folder is not marked current")
+        # Include subfolders.
+        b.click("$('[data-testid=folders-subfolders]')")
+        b.wait(f"new URLSearchParams(location.search).get('sub') === '1' && {GX} && {GX}.source.complete && {GX}.source.total === {by[(2, DIR)]['total']}", 15, "with subfolders")
+        q = last_media_query()
+        check(q.get("folder_root") == "2" and q.get("folder") == DIR and q.get("subfolders") == "true", f"/media query {q}")
+        # The subfolder (opened in the tree: an ancestor of the chosen folder is open).
+        b.js(f"{node(2, SUB)}.querySelector('.folder-link').click(); return true;")
+        b.wait(f"new URLSearchParams(location.search).get('path') === {json.dumps(SUB)} && {GX} && {GX}.source.complete && {GX}.source.total === {by[(2, SUB)]['total']}", 15, "subfolder grid")
+        crumbs = b.js("return $$('[data-testid=folders-crumbs] li').map((x) => norm(x.textContent));")
+        check(crumbs == ["Library folder 2", DIR, "Лето 2024"], f"breadcrumb {crumbs}")
+        # The root itself (path ""): no `folder` parameter; only what sits directly in it.
+        b.click("$('[data-testid=folders-subfolders]')")
+        # (The view re-renders: wait for tree links without `sub=1`.)
+        b.wait("!new URLSearchParams(location.search).has('sub') && $$('.folder-link').length > 0 && !$$('.folder-link').some((a) => a.search.includes('sub=1'))", what="subfolders off")
+        b.js(f"{node(1, '')}.querySelector(':scope > .folder-row .folder-link').click(); return true;")
+        b.wait(f"new URLSearchParams(location.search).get('root') === '1' && new URLSearchParams(location.search).get('path') === '' && {GX} && {GX}.source.complete && {GX}.source.total === {by[(1, '')]['count']}", 15, "root 1 itself")
+        q = last_media_query()
+        check(q.get("folder_root") == "1" and "folder" not in q and "subfolders" not in q, f"/media query {q}")
+        check(by[(1, "")]["count"] > 0, "root 1 holds no items directly")
+        # Viewer from the folder grid; Back to the tree keeps the folder.
+        b.click("$('.media-tile')")
+        b.wait("$('[data-testid=viewer]') && !$('[data-testid=viewer]').hidden && location.search.includes('view=')", what="viewer over the folder")
+        b.key(ESC)
+        b.wait("!location.search.includes('view=') && new URLSearchParams(location.search).get('root') === '1'", what="viewer closed, folder kept")
+        return f"h1={h1!r}; {len(entries)} folders in 2 roots; {DIR!r}: {by[(2, DIR)]['count']} direct / {by[(2, DIR)]['total']} with subfolders; root 1 itself: {by[(1, '')]['count']}"
+
+    def topDialog_open():
+        return b.js("return !!topDialog();")
 
     def viewer_navigation():
         b.goto(s.url("/?mock=1"))
@@ -455,6 +874,14 @@ def mock_suite(s: Suite):
         b.key(ESC)
         b.click("$$('.media-tile')[0]")
         b.wait("$('[data-testid=viewer]') && $('[data-testid=viewer-info] dl')", what="viewer in Russian")
+        # (The toolbar is rebuilt when the detail arrives: click the current button.)
+        b.wait("$('.viewer-tools [data-action=remove]')", what="remove button")
+        b.js("$('.viewer-tools [data-action=remove]').click(); return true;")
+        b.wait("topDialog() && topDialog().querySelector('[data-testid=remove-dialog]')", what="remove dialog in Russian")
+        rm = b.js("return norm(topDialog().querySelector('h2').textContent);")
+        check(rm == "Убрать 1 файл из библиотеки?", f"remove dialog title {rm!r}")
+        b.click("byText('dialog[open] button', 'Отмена')")
+        b.wait("!topDialog()", what="remove dialog cancelled")
         b.key(ESC)
         b.goto(s.url("/settings"))
         b.wait_route("/settings")
@@ -491,6 +918,14 @@ def mock_suite(s: Suite):
     s.step("mouse selection: ctrl, shift range, day, Escape", mouse_selection)
     s.step("keyboard navigation and selection", keyboard_navigation)
     s.step("rating/flag/trash keys, bulk rating, undo", rating_flag_trash_keys)
+    s.step("rating > / < (each from its own rating, clamped), menu", rating_step_keys)
+    s.step("bulk: flip H/V, revert (confirm), title, comment", bulk_edit_ops)
+    s.step("bulk: duplicate, remove from library (keep / trash files)", bulk_duplicate_remove)
+    s.step("viewer: > / <, duplicate, remove from library", viewer_new_actions)
+    s.step("hosted viewer: no remove / duplicate", hosted_viewer_no_list_actions)
+    s.step("viewer role: no editing actions", viewer_role_hides_actions)
+    s.step("missing files: offline items, remove from library", missing_files)
+    s.step("folders: tree per root, folder / subfolders / root itself", folders_view)
     s.step("viewer: open, navigate, zoom, close, Back", viewer_navigation)
     s.step("viewer: deep link, edit title/rating/date", viewer_deep_link_and_edit)
     s.step("viewer: video fallback, Live Photo (503 → retry → fallback)", video_and_live)

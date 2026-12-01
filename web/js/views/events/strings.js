@@ -4,6 +4,10 @@ import { addStrings } from '../../core/i18n.js';
 addStrings({
   en: {
     'events.filter': 'Filter events by name',
+    'events.order.desc': 'Newest first',
+    'events.order.asc': 'Oldest first',
+    'events.order.desc.hint': 'Newest events first (click to show the oldest first)',
+    'events.order.asc.hint': 'Oldest events first (click to show the newest first)',
     'events.empty': 'No events.',
     'events.undated': 'Undated',
     'events.unnamed': 'Unnamed event',
@@ -74,6 +78,10 @@ addStrings({
   },
   ru: {
     'events.filter': 'Фильтр событий по названию',
+    'events.order.desc': 'Сначала новые',
+    'events.order.asc': 'Сначала старые',
+    'events.order.desc.hint': 'Сначала новые события (нажмите, чтобы показать сначала старые)',
+    'events.order.asc.hint': 'Сначала старые события (нажмите, чтобы показать сначала новые)',
     'events.empty': 'Событий нет.',
     'events.undated': 'Без даты',
     'events.unnamed': 'Событие без названия',

@@ -106,11 +106,16 @@ function takenText(takenAt) {
  * @param {string} [o.context]
  * @param {(id: number) => void} o.onNavigate   called to move (the grid replaces the URL)
  * @param {() => void} o.onClose
+ *
+ * Remove from library and Duplicate change which items a listing holds: they are
+ * offered only with a grid (`o.apply`), which shows the result. Viewers hosted by
+ * other views (createViewerHost: duplicates, upload, face clusters) leave them out.
  */
 export function createViewerCore(o) {
   const life = newScope();
   const { api, nav } = o;
   const apply = o.apply ?? ((p) => p);
+  const listActions = !!o.apply;
   let openScope = null; // while visible
   let itemScope = null; // per shown item
   let current = null; // { id, summary, detail }
@@ -613,7 +618,7 @@ export function createViewerCore(o) {
     const editor = hasRole('editor');
     const nodes = [];
     if (item && editor && !item.trashed_at) {
-      nodes.push(menuButton({ label: t('media.viewer.rate'), icon: 'more', items: () => actions.ratingMenuItems((r) => update({ rating: r })) }));
+      nodes.push(menuButton({ label: t('media.viewer.rate'), icon: 'more', items: () => actions.ratingMenuItems((r) => update({ rating: r }), { adjust: adjustRating }) }));
       nodes[nodes.length - 1].replaceChildren(mediaIcon('star', { filled: item.rating > 0 }));
       nodes[nodes.length - 1].dataset.action = 'rate';
       const flag = iconBtn('flag', item.flagged ? t('media.flag.off') : t('media.flag.on'), () => update({ flagged: !current.summary.flagged }), item.flagged ? 'is-on' : '');
@@ -658,6 +663,14 @@ export function createViewerCore(o) {
           nodes.push(p);
         }
       } else {
+        if (listActions) {
+          const dup = iconBtn('copy', t('media.bulk.duplicate'), () => doDuplicate());
+          dup.dataset.action = 'duplicate';
+          nodes.push(dup);
+          const rm = iconBtn('removeLib', t('media.bulk.remove'), () => doRemove(), 'danger');
+          rm.dataset.action = 'remove';
+          nodes.push(rm);
+        }
         const tr = iconBtn('trash', t('media.bulk.trash'), () => doTrash(), 'danger');
         tr.dataset.action = 'trash';
         nodes.push(tr);
@@ -743,6 +756,44 @@ export function createViewerCore(o) {
         current.summary = { ...current.summary, trashed_at: new Date().toISOString() };
         buildToolbar();
       }
+    } catch (e) {
+      toastError(e);
+    }
+  }
+
+  /**
+   * Shotwell's `>` / `<`: one rating step from the shown item's rating. Steps are
+   * queued so quick repeated presses each start from the previous step's result;
+   * a step still queued when the viewer moves to another item is dropped.
+   */
+  let ratingSteps = Promise.resolve();
+  function adjustRating(delta) {
+    const id = current?.id;
+    ratingSteps = ratingSteps.then(() => {
+      // The viewer moved on meanwhile: the step was for the other item.
+      if (!current?.summary || current.id !== id) return undefined;
+      const before = current.summary.rating;
+      const next = actions.adjustedRating(before, delta);
+      return next !== before ? update({ rating: next }) : undefined;
+    }).catch(toastError);
+  }
+
+  async function doDuplicate() {
+    const id = current?.id;
+    if (id === undefined || id === null || !listActions) return;
+    try {
+      await apply(actions.duplicate(api, [id]));
+    } catch (e) {
+      toastError(e);
+    }
+  }
+
+  async function doRemove() {
+    const id = current?.id;
+    if (id === undefined || id === null || !listActions) return;
+    try {
+      // The grid's result handler drops the item and moves the viewer on.
+      await apply(actions.confirmRemove(api, [id]));
     } catch (e) {
       toastError(e);
     }
@@ -1300,6 +1351,12 @@ export function createViewerCore(o) {
     reg('9', editing(() => update({ rating: -1 })));
     reg('mod+g', editing(() => update({ flagged: !current.summary.flagged })));
     reg('Delete', editing(() => doTrash()));
+    if (listActions) {
+      reg('shift+Delete', editing(() => doRemove()), 'media.shortcuts.remove');
+      reg('mod+d', editing(() => doDuplicate()), 'media.shortcuts.duplicate');
+    }
+    reg('>', editing(() => adjustRating(1)), 'media.shortcuts.rateUp');
+    reg('<', editing(() => adjustRating(-1)), 'media.shortcuts.rateDown');
     reg('mod+shift+d', editing(() => editDate()));
     reg('F2', () => {
       if (!infoOpen) toggleInfo();
