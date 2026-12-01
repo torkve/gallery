@@ -208,7 +208,8 @@ pub fn create_person(
         faces.push(face_row(conn, *id)?);
     }
     if let Some(cluster) = req.cluster_id {
-        // The members the cluster listing shows: faces of trashed media stay out.
+        // The members the cluster listing shows: faces of trashed or hidden media stay
+        // out.
         let members = cluster_members(conn, cluster)?;
         if members.is_empty() {
             return Err(Error::NotFound("cluster"));
@@ -669,14 +670,14 @@ pub fn create_manual_face(
 }
 
 /// The faces `GET /faces/clusters` lists as members of `cluster`: unassigned detections
-/// of media not in the trash.
+/// of visible media ([`store::MEDIA_VISIBLE`]).
 fn cluster_members(conn: &Connection, cluster: FaceClusterId) -> Result<Vec<FaceRow>> {
-    let mut stmt = conn.prepare_cached(
+    let mut stmt = conn.prepare_cached(&format!(
         "SELECT f.id, f.state, f.person_id FROM faces f
-          WHERE f.cluster_id = ?1 AND f.state = 'detected'
-            AND EXISTS (SELECT 1 FROM media m WHERE m.id = f.media_id AND m.trashed_at IS NULL)
+          WHERE f.cluster_id = ?1 AND f.state = 'detected' AND {}
           ORDER BY f.id",
-    )?;
+        store::MEDIA_VISIBLE
+    ))?;
     let members = stmt
         .query_map([cluster.0], |r| {
             Ok(FaceRow {

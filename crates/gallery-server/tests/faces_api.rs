@@ -824,3 +824,41 @@ async fn cluster_operations_and_person_faces() {
         ErrorCode::NotFound,
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn faces_of_hidden_media_leave_the_people_views() {
+    let t = T::new().await;
+    let m = t.media("a.jpg").await;
+    let f = t.face(m, "detected", None, None, None).await;
+    let p = ok(&t
+        .call(
+            "editor",
+            "POST",
+            "/api/v1/people",
+            Some(json!({"name": "Ann", "faces": [f]})),
+        )
+        .await);
+    let p = p["id"].as_i64().unwrap();
+    let person = format!("/api/v1/people/{p}");
+    let person_faces = format!("{person}/faces");
+    let media = format!("/api/v1/media/{m}");
+    let hide = |hidden: bool| t.call("editor", "PATCH", &media, Some(json!({ "hidden": hidden })));
+    let shown = || async {
+        let s = ok(&t.call("viewer", "GET", &person, None).await);
+        let faces = ok(&t.call("viewer", "GET", &person_faces, None).await);
+        (
+            s["face_count"].clone(),
+            s["cover_face_id"].clone(),
+            faces["items"].as_array().unwrap().len(),
+        )
+    };
+    assert_eq!(shown().await, (json!(1), json!(f), 1));
+    ok(&hide(true).await);
+    assert_eq!(shown().await, (json!(0), Value::Null, 0));
+    // The hidden photo itself still carries the confirmed face.
+    let d = ok(&t.call("viewer", "GET", &media, None).await);
+    assert_eq!(d["faces"][0]["id"], f);
+    assert_eq!(d["faces"][0]["person_id"], p);
+    ok(&hide(false).await);
+    assert_eq!(shown().await, (json!(1), json!(f), 1));
+}

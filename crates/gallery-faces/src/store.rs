@@ -59,9 +59,26 @@ pub fn person_exists(conn: &Connection, id: PersonId) -> Result<bool> {
         .is_some())
 }
 
-/// SQL of the automatic cover: the best confirmed face of person `?1`.
-const AUTO_COVER: &str = "SELECT id FROM faces WHERE person_id = ?1 AND state IN ('confirmed', 'manual') \
-     ORDER BY quality IS NULL, quality DESC, id LIMIT 1";
+/// Literal of [`MEDIA_VISIBLE`], for building other constants with `concat!`.
+macro_rules! media_visible {
+    () => {
+        "EXISTS (SELECT 1 FROM media m WHERE m.id = f.media_id \
+         AND m.trashed_at IS NULL AND m.hidden = 0)"
+    };
+}
+
+/// SQL condition over `faces f`: the face's media is neither in the trash nor hidden.
+/// What the People views list, count and show as covers is limited to such faces;
+/// recognition is not (faces of hidden media are still matched, and confirmed ones
+/// stay seeds), so unhiding a photo brings its faces back unchanged.
+pub const MEDIA_VISIBLE: &str = media_visible!();
+
+/// SQL of the automatic cover: the best confirmed face of person `?1` on visible media.
+const AUTO_COVER: &str = concat!(
+    "SELECT f.id FROM faces f WHERE f.person_id = ?1 AND f.state IN ('confirmed', 'manual') AND ",
+    media_visible!(),
+    " ORDER BY f.quality IS NULL, f.quality DESC, f.id LIMIT 1"
+);
 
 fn summary_from_parts(
     conn: &Connection,
@@ -70,16 +87,30 @@ fn summary_from_parts(
     hidden: bool,
     cover: Option<FaceId>,
 ) -> Result<PersonSummary> {
-    let (face_count, suggestion_count): (i64, i64) = conn.query_row(
-        "SELECT count(*) FILTER (WHERE state IN ('confirmed', 'manual')),
-                count(*) FILTER (WHERE state = 'suggested')
-           FROM faces WHERE person_id = ?1",
-        [id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let cover_face_id = match cover {
+    let (face_count, suggestion_count): (i64, i64) = conn
+        .prepare_cached(&format!(
+            "SELECT count(*) FILTER (WHERE f.state IN ('confirmed', 'manual')),
+                    count(*) FILTER (WHERE f.state = 'suggested')
+               FROM faces f WHERE f.person_id = ?1 AND {MEDIA_VISIBLE}"
+        ))?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    // An explicit cover on media the views leave out is not shown: the automatic
+    // choice stands in until the media is visible again.
+    let explicit = match cover {
+        Some(c) => conn
+            .prepare_cached(&format!(
+                "SELECT f.id FROM faces f WHERE f.id = ?1 AND {MEDIA_VISIBLE}"
+            ))?
+            .query_row([c], |r| r.get(0))
+            .optional()?,
+        None => None,
+    };
+    let cover_face_id = match explicit {
         Some(c) => Some(c),
-        None => conn.query_row(AUTO_COVER, [id], |r| r.get(0)).optional()?,
+        None => conn
+            .prepare_cached(AUTO_COVER)?
+            .query_row([id], |r| r.get(0))
+            .optional()?,
     };
     Ok(PersonSummary {
         id,
@@ -207,9 +238,12 @@ pub fn list_people(conn: &Connection, q: &PeopleQuery, limit: u32) -> Result<Pag
     Ok(Page { items, next })
 }
 
-/// Faces listed as cluster members: unassigned detections of media not in the trash.
-const CLUSTER_MEMBER: &str = "f.state = 'detected' AND f.cluster_id IS NOT NULL \
-     AND EXISTS (SELECT 1 FROM media m WHERE m.id = f.media_id AND m.trashed_at IS NULL)";
+/// Faces listed as cluster members: unassigned detections of visible media
+/// ([`MEDIA_VISIBLE`]).
+const CLUSTER_MEMBER: &str = concat!(
+    "f.state = 'detected' AND f.cluster_id IS NOT NULL AND ",
+    media_visible!()
+);
 
 #[derive(Debug, Serialize, Deserialize)]
 struct ClusterPos {
@@ -281,8 +315,8 @@ struct ScorePos {
     id: i64,
 }
 
-/// `GET /faces/suggestions`: pending suggestions (optionally of one person), most
-/// similar first.
+/// `GET /faces/suggestions`: pending suggestions (optionally of one person) on visible
+/// media ([`MEDIA_VISIBLE`]), most similar first.
 pub fn list_suggestions(
     conn: &Connection,
     person: Option<PersonId>,
@@ -300,7 +334,7 @@ pub fn list_suggestions(
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT {FACE_COLUMNS}, ifnull(f.score, 0) FROM {FACE_FROM}
           WHERE f.state = 'suggested' AND (?1 IS NULL OR f.person_id = ?1)
-            AND EXISTS (SELECT 1 FROM media m WHERE m.id = f.media_id AND m.trashed_at IS NULL)
+            AND {MEDIA_VISIBLE}
             AND (?2 IS NULL OR ifnull(f.score, 0) < ?2 OR (ifnull(f.score, 0) = ?2 AND f.id > ?3))
           ORDER BY ifnull(f.score, 0) DESC, f.id LIMIT ?4"
     ))?;
@@ -374,7 +408,7 @@ struct QualityPos {
 }
 
 /// `GET /faces/clusters/{id}/faces`: the faces of a cluster (unassigned detections of
-/// media not in the trash carrying the label), best quality first (then id). The first
+/// visible media carrying the label), best quality first (then id). The first
 /// page of a label no face carries is [`Error::NotFound`].
 pub fn list_cluster_faces(
     conn: &Connection,
@@ -431,7 +465,8 @@ struct IdPos {
 }
 
 /// `GET /people/{id}/faces`: the person's confirmed, manual and suggested faces on
-/// media not in the trash, newest (highest id) first; `state` narrows to one of these.
+/// visible media ([`MEDIA_VISIBLE`]), newest (highest id) first; `state` narrows to one
+/// of these.
 pub fn list_person_faces(
     conn: &Connection,
     person: PersonId,
@@ -464,7 +499,7 @@ pub fn list_person_faces(
         "SELECT {FACE_COLUMNS} FROM {FACE_FROM}
           WHERE f.person_id = ?1 AND f.state IN ('confirmed', 'manual', 'suggested')
             AND (?2 IS NULL OR f.state = ?2)
-            AND EXISTS (SELECT 1 FROM media m WHERE m.id = f.media_id AND m.trashed_at IS NULL)
+            AND {MEDIA_VISIBLE}
             AND (?3 IS NULL OR f.id < ?3)
           ORDER BY f.id DESC LIMIT ?4"
     ))?;

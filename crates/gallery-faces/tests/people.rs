@@ -539,7 +539,11 @@ async fn merge_split_delete_and_links_bookkeeping() {
         .await
         .unwrap();
     let before_merge: i64 = env
-        .query(|c| c.query_row("SELECT coalesce(max(seq), 0) FROM change_log", [], |r| r.get(0)))
+        .query(|c| {
+            c.query_row("SELECT coalesce(max(seq), 0) FROM change_log", [], |r| {
+                r.get(0)
+            })
+        })
         .await;
 
     // Merge Bea into Ann: faces, links and rejections move; Bea disappears.
@@ -902,4 +906,162 @@ async fn confirming_an_automatic_decision_makes_it_permanent() {
         manual.faces().face(same).await.unwrap().state,
         FaceState::Confirmed
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn faces_of_hidden_media_leave_the_people_views_until_unhidden() {
+    let env = Env::new().await;
+    let faces = env.faces();
+    let cover = one_face(&env, RED).await;
+    let other = one_face(&env, RED).await;
+    let p = env.person("Ann").await;
+    faces.assign(cover, p, NOW).await.unwrap();
+    faces.assign(other, p, NOW).await.unwrap();
+    faces
+        .update_person(
+            p,
+            UpdatePersonRequest {
+                cover_face_id: Some(Some(cover)),
+                ..UpdatePersonRequest::default()
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let similar = one_face(&env, [230, 30, 25]).await;
+    let mut blues = Vec::new();
+    for _ in 0..4 {
+        blues.push(one_face(&env, BLUE).await);
+    }
+    env.index().await;
+    let f = faces.face(similar).await.unwrap();
+    assert_eq!((f.state, f.person_id), (FaceState::Suggested, Some(p)));
+    let set_hidden = |ids: Vec<FaceId>, hidden: bool| {
+        env.db.write(move |c| {
+            for id in ids {
+                c.execute(
+                    "UPDATE media SET hidden = ?2 WHERE id = (SELECT media_id FROM faces WHERE id = ?1)",
+                    gallery_db::rusqlite::params![id, hidden],
+                )?;
+            }
+            Ok::<_, gallery_db::Error>(())
+        })
+    };
+
+    // What the views show: (person faces, face count, suggestion count, cover,
+    // suggestions, cluster sizes, faces of the blue cluster).
+    type Shown = (
+        Vec<FaceId>,
+        u64,
+        u64,
+        Option<FaceId>,
+        Vec<FaceId>,
+        Vec<u64>,
+        Vec<FaceId>,
+    );
+    let shown = || async {
+        let mut person_faces: Vec<FaceId> = faces
+            .person_faces(p, None, 100, None)
+            .await
+            .unwrap()
+            .items
+            .iter()
+            .map(|f| f.id)
+            .collect();
+        person_faces.sort();
+        let s = faces.person(p).await.unwrap().summary;
+        // The list summary agrees with the detail one.
+        let listed = faces
+            .list_people(Default::default(), 100)
+            .await
+            .unwrap()
+            .items;
+        assert_eq!(listed, vec![s.clone()]);
+        let suggestions: Vec<FaceId> = faces
+            .suggestions(None, 100, None)
+            .await
+            .unwrap()
+            .items
+            .iter()
+            .map(|f| f.id)
+            .collect();
+        let clusters = faces.clusters(100, None).await.unwrap().items;
+        let sizes = clusters.iter().map(|c| c.size).collect();
+        let mut members: Vec<FaceId> = match clusters.first() {
+            Some(c) => faces
+                .cluster_faces(c.id, 100, None)
+                .await
+                .unwrap()
+                .items
+                .iter()
+                .map(|f| f.id)
+                .collect(),
+            None => Vec::new(),
+        };
+        members.sort();
+        let shown: Shown = (
+            person_faces,
+            s.face_count,
+            s.suggestion_count,
+            s.cover_face_id,
+            suggestions,
+            sizes,
+            members,
+        );
+        shown
+    };
+    let mut all_mine = vec![cover, other, similar];
+    all_mine.sort();
+    let before = shown().await;
+    assert_eq!(
+        before,
+        (
+            all_mine,
+            2,
+            1,
+            Some(cover),
+            vec![similar],
+            vec![4],
+            blues.clone()
+        )
+    );
+
+    // Hidden: the cover's, the suggestion's and one cluster member's photos.
+    set_hidden(vec![cover, similar, blues[0]], true)
+        .await
+        .unwrap();
+    // A recognition pass while hidden changes nothing: the hidden confirmed face is
+    // still a seed, the hidden suggestion stays.
+    env.index().await;
+    let f = faces.face(similar).await.unwrap();
+    assert_eq!((f.state, f.person_id), (FaceState::Suggested, Some(p)));
+    // Operations by face id still see the faces.
+    let c = faces.face(cover).await.unwrap();
+    assert_eq!((c.state, c.person_id), (FaceState::Confirmed, Some(p)));
+    assert_eq!(
+        shown().await,
+        (
+            vec![other],
+            1,
+            0,
+            Some(other), // the automatic cover stands in for the hidden one
+            vec![],
+            vec![3],
+            blues[1..].to_vec()
+        )
+    );
+
+    // Every face of the person hidden: nothing to count, no cover.
+    set_hidden(vec![other], true).await.unwrap();
+    let (person_faces, face_count, suggestion_count, cover_shown, ..) = shown().await;
+    assert_eq!(
+        (person_faces, face_count, suggestion_count, cover_shown),
+        (vec![], 0, 0, None)
+    );
+
+    // Unhidden: everything is back as it was, explicit cover included.
+    set_hidden(vec![cover, other, similar, blues[0]], false)
+        .await
+        .unwrap();
+    assert_eq!(shown().await, before);
 }
