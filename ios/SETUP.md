@@ -32,7 +32,7 @@ and variables ▸ Actions ▸ Variables.
 - A paid **Apple Developer Program** membership.
 - A **private** GitHub repo for fastlane match; it stores the encrypted certificates
   and profiles. The owner created `github.com/torkve/gallery-imatch` for this (empty
-  is fine), so `MATCH_GIT_URL` is `https://github.com/torkve/gallery-imatch.git`.
+  is fine), so `MATCH_GIT_URL` is `git@github.com:torkve/gallery-imatch.git` (deploy key, step 3).
 - A reverse-DNS **bundle id** you own (e.g. `com.example.gallery`). The app uses it, the
   upload extension uses `<id>.upload`, the app group is `group.<id>`.
 - The **https origin of your gallery server** (e.g. `https://photos.example.org`). Apple
@@ -51,15 +51,29 @@ manage provisioning). Download `AuthKey_XXXXXXXXXX.p8` (once). Note the **Key ID
 base64 -w0 AuthKey_XXXXXXXXXX.p8      # macOS: base64 -i AuthKey_XXXXXXXXXX.p8 | tr -d '\n'
 ```
 
-## 3. A token for the match repo
+## 3. Access to the match repo
 
-A GitHub Personal Access Token that can read **and write** the private match repo
-(match pushes new certificates during bootstrap). Fine-grained: repository access limited
-to the match repo, Permissions ▸ **Contents: Read and write**. Then:
+The workflows must read **and write** the private match repo (match pushes new
+certificates during bootstrap). Either of:
 
-```sh
-printf '%s' 'YOUR_GH_USERNAME:YOUR_PAT' | base64
-```
+- **Deploy key (narrowest).** Generate a key pair, add the public half to the match repo
+  with write access, keep the private half as the `MATCH_DEPLOY_KEY` secret, and use the
+  SSH form of the repo URL in `MATCH_GIT_URL` (`git@github.com:OWNER/REPO.git`):
+
+  ```sh
+  ssh-keygen -t ed25519 -N '' -C match-ci -f match_key
+  gh repo deploy-key add match_key.pub --repo OWNER/MATCH_REPO --allow-write --title ci
+  gh secret set MATCH_DEPLOY_KEY --repo OWNER/THIS_REPO < match_key
+  rm match_key match_key.pub
+  ```
+
+- **Personal access token.** Fine-grained, repository access limited to the match repo,
+  Permissions ▸ **Contents: Read and write**; `MATCH_GIT_URL` is the HTTPS URL and
+  `MATCH_GIT_BASIC_AUTHORIZATION` is:
+
+  ```sh
+  printf '%s' 'YOUR_GH_USERNAME:YOUR_PAT' | base64
+  ```
 
 ## 4. Repository variables and secrets
 
@@ -81,8 +95,8 @@ Settings ▸ Secrets and variables ▸ Actions.
 | `ASC_KEY_ID` | API Key ID |
 | `ASC_ISSUER_ID` | API Issuer ID |
 | `ASC_KEY_P8_BASE64` | base64 of the `.p8` (step 2) |
-| `MATCH_GIT_URL` | HTTPS URL of the private match repo |
-| `MATCH_GIT_BASIC_AUTHORIZATION` | base64 `user:pat` (step 3) |
+| `MATCH_GIT_URL` | URL of the private match repo: SSH form with a deploy key, HTTPS with a token |
+| `MATCH_DEPLOY_KEY` *or* `MATCH_GIT_BASIC_AUTHORIZATION` | the deploy key's private half, or base64 `user:pat` (step 3) |
 | `MATCH_PASSWORD` | a passphrase you choose (encrypts the match repo) |
 | `DEVICE_UDIDS` | device UDID(s) for ad-hoc, one `UDID Name` per line (skip for TestFlight only) |
 

@@ -160,6 +160,8 @@ jobs:
       MATCH_GIT_URL: ${{ secrets.MATCH_GIT_URL }}
       MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
       MATCH_GIT_BASIC_AUTHORIZATION: ${{ secrets.MATCH_GIT_BASIC_AUTHORIZATION }}
+      # Alternative to the token: a deploy key of the match repo (MATCH_GIT_URL is then the SSH URL).
+      MATCH_DEPLOY_KEY: ${{ secrets.MATCH_DEPLOY_KEY }}
       BUILD_NUMBER: ${{ github.run_number }}
     steps:
       - uses: actions/checkout@v4
@@ -191,6 +193,16 @@ jobs:
           ruby-version: "3.3"
           bundler-cache: true
           working-directory: ios
+
+      - name: Use the match repo deploy key
+        if: env.MATCH_DEPLOY_KEY != ''
+        run: |
+          umask 077
+          printf '%s\n' "$MATCH_DEPLOY_KEY" > "$RUNNER_TEMP/match_deploy_key"
+          mkdir -p ~/.ssh
+          # GitHub's published host key (docs.github.com, "GitHub's SSH key fingerprints").
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' >> ~/.ssh/known_hosts
+          echo "MATCH_GIT_PRIVATE_KEY=$RUNNER_TEMP/match_deploy_key" >> "$GITHUB_ENV"
 
       - name: Install tools
         run: brew install xcodegen

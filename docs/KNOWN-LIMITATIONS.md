@@ -327,6 +327,7 @@ Open, assessed but not fixed:
 |---|---|---|
 | `gallery-db/src/backup.rs` | Two snapshots running at once can each delete the other's just-published *corrupt* copy during cleanup, so a report can name a file that is gone | Real, low: needs two concurrent backups that both fail the integrity check. |
 | `gallery-db/src/backup.rs` | If recording a finished backup in the database fails, the job retries the whole snapshot | Rejected earlier with reasoning: a retry needs a database write to claim the job, so a persistent write failure stops the loop, and a transient one costs one extra copy that retention removes. |
+| `gallery-db/src/backup.rs` | Pruning judges a partial backup file stale by the timestamp in its name (older than 24 h), not by file activity or a lock, so it could unlink a partial that is still being written (Codex, 2026-12-01, confidence 82) | Real, low: needs a second gallery process on the same backup directory, or a single snapshot running for more than a day; the writer then fails to publish and the next run makes a new snapshot. Not fixed. |
 
 ## Password-only sign-in for local testing (added 2026-11-29)
 
