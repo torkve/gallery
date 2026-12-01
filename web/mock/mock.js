@@ -24,6 +24,7 @@ import { setTransport, setUrlRewriter } from '../js/core/api.js';
 import * as mock8d from './mock-8d.js';
 import * as mockLibrary from './library.js';
 import * as mock8c from './mock-8c.js';
+import * as mockUploads from './uploads.js';
 
 const STATE_KEY = 'gallery.mockState';
 const PREFIX = '/api/v1';
@@ -88,6 +89,12 @@ function json(status, body, headers = {}) {
 
 function error(status, code, message, details) {
   return json(status, { error: { code, message, ...(details ? { details } : {}) } });
+}
+
+/** Whether any mock media source has item `id`: the generated library, the 8d fixtures
+ * (editor, people, map) or the upload mock's imports. */
+function mediaExists(id) {
+  return mockLibrary.knows(id) || mock8d.knowsMedia(id) || mockUploads.knowsMedia(id);
 }
 
 // Export tickets issued in this page: ticket → media ids (checked when redeemed).
@@ -222,8 +229,7 @@ export function install(scenario, query) {
     // A ticket is resolved when redeemed, as on the server: an id that does not exist
     // — or is hidden, for a non-administrator — refuses it (`no media {id}`).
     const t = /\/export\/tickets\/([0-9a-f]+)/.exec(url);
-    const exists = (id) => mockLibrary.knows(id) || mock8d.knowsMedia(id);
-    const missing = (id) => !exists(id) || (st.role !== 'admin' && mockLibrary.isHidden(id));
+    const missing = (id) => !mediaExists(id) || (st.role !== 'admin' && mockLibrary.isHidden(id));
     if (t && (tickets.get(t[1]) ?? []).some(missing)) return '/mock/export-refused';
     if (/\/(thumb|preview|original|stream|crop|download)(\/|\?|$)|\/map\/tiles\/|\/export\/tickets\/|\/media\/\d+\/files\/\d+/.test(url)) return '/mock/placeholder.svg';
     return url;

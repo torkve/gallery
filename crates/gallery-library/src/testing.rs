@@ -113,9 +113,9 @@ impl MediaFixture {
             "INSERT INTO media (kind, root_id, rel_path, file_name, size, md5, sha256, format, \
                  width, height, taken_utc, taken_offset_min, taken_local, imported_at, \
                  import_roll_id, event_id, title, comment, rating, flagged, hidden, trashed_at, \
-                 lat, lon, location_source) \
+                 lat, lon, location_source, hidden_locked) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 4000, 3000, ?9, ?10, ?11, ?12, ?13, ?14, \
-                 ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+                 ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?19)",
             params![
                 self.kind,
                 self.root,

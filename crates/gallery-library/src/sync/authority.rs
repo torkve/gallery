@@ -69,6 +69,43 @@ pub fn created_by(conn: &Connection, device: DeviceId, media: MediaId) -> Result
         .is_some())
 }
 
+/// Whether the user of `device` is an administrator (a device whose user is gone is
+/// not).
+pub fn device_is_admin(conn: &Connection, device: DeviceId) -> Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM devices d JOIN users u ON u.id = d.user_id \
+             WHERE d.id = ?1 AND u.role = 'admin'",
+            [device],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// Whether `media` was hidden by an administrator or the Shotwell import
+/// (`hidden_locked`), not by a non-admin's own phone.
+pub fn hidden_locked(conn: &Connection, media: MediaId) -> Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT hidden AND hidden_locked FROM media WHERE id = ?1",
+            [media],
+            |r| r.get::<_, bool>(0),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
+/// Whether `media` is out of `device`'s reach (frozen): an administrator (or the
+/// Shotwell import) hid it ([`hidden_locked`]) and the device's user is not an
+/// administrator. Such a device changes none of the item's metadata or state — not
+/// even of one it created — and its changes are ignored silently (as changes that need
+/// no update); bytes it uploads for the item are still stored and attached. An item a
+/// non-admin's own phone hid is not frozen.
+pub fn frozen_for(conn: &Connection, device: DeviceId, media: MediaId) -> Result<bool> {
+    Ok(hidden_locked(conn, media)? && !device_is_admin(conn, device)?)
+}
+
 /// Whether `device` may propagate a phone deletion of `media` (move it to the trash):
 /// it created the item and no other device links it.
 pub fn may_propagate_deletion(conn: &Connection, device: DeviceId, media: MediaId) -> Result<bool> {

@@ -808,7 +808,27 @@ def mock_suite(s: Suite):
           return out;""")
         check(redeemed["fixtures"] == "/mock/placeholder.svg" and redeemed["with absent"] == "/mock/export-refused",
               f"ticket redemption: {redeemed}")
-        return f"{redeemed}"
+        # An item the upload mock imported (ids from 5001) exists too, and a people photo
+        # keeps existing when its only face is deleted.
+        b.js("""
+          sessionStorage.setItem('gallery.mockUploads', JSON.stringify({
+            nextId: 901, nextMedia: 5002, uploads: {}, log: [],
+            known: { ['ab'.repeat(32)]: 5001 } }));
+          return true;""")
+        b.goto(s.url("/"))
+        b.wait_route("/")
+        more = b.js("""
+          const { api, apiUrl } = await import('/js/core/api.js');
+          await api.del('/faces/400');
+          const out = {};
+          for (const [k, ids] of [['uploaded', [5001]], ['photo without its face', [3000]], ['absent upload id', [5002]]]) {
+            const t = await api.post('/export/tickets', { media: ids, options: { variant: 'original' } });
+            out[k] = apiUrl(t.url.slice('/api/v1'.length));
+          }
+          return out;""")
+        check(more["uploaded"] == more["photo without its face"] == "/mock/placeholder.svg"
+              and more["absent upload id"] == "/mock/export-refused", f"ticket redemption: {more}")
+        return f"{redeemed}; {more}"
 
     def viewer_role():
         b.goto(s.url("/?mock=viewer"))

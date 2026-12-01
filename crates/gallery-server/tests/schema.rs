@@ -454,11 +454,12 @@ fn upgrade_restricts_old_change_log_rows_of_hidden_media() {
     use gallery_db::MigrationSet;
     use gallery_types::{ChangeSeq, Visibility};
 
-    // The schema as it was before: core 2, library 3, faces 5.
+    // The schema as it was before: core 2, library 3, geo 3, faces 5.
     let before = |set: &MigrationSet| -> MigrationSet {
         let keep = match set.namespace {
             "core" => 2,
             "library" => 3,
+            "geo" => 3,
             "faces" => 5,
             _ => set.migrations.len(),
         };
@@ -474,9 +475,12 @@ fn upgrade_restricts_old_change_log_rows_of_hidden_media() {
     gallery_db::migrate(&mut conn, &old, Timestamp::from_unix_ms(NOW)).unwrap();
     conn.execute_batch(&format!(
         "INSERT INTO roots (path, kind, created_at) VALUES ('/srv/photos', 'library', {NOW});
-         INSERT INTO media (id, kind, root_id, rel_path, file_name, size, format, imported_at, hidden)
-           VALUES (1, 'photo', 1, 'v.jpg', 'v.jpg', 1, 'jpeg', {NOW}, 0),
-                  (2, 'photo', 1, 'h.jpg', 'h.jpg', 1, 'jpeg', {NOW}, 1);
+         INSERT INTO places (id, geoname_id, name, country, lat, lon)
+           VALUES (1, 100, 'Old', 'XX', 10.0, 20.0);
+         INSERT INTO media (id, kind, root_id, rel_path, file_name, size, format, imported_at, hidden,
+                            place_id)
+           VALUES (1, 'photo', 1, 'v.jpg', 'v.jpg', 1, 'jpeg', {NOW}, 0, 1),
+                  (2, 'photo', 1, 'h.jpg', 'h.jpg', 1, 'jpeg', {NOW}, 1, NULL);
          INSERT INTO faces (id, media_id, box_x, box_y, box_w, box_h, state, source, created_at, updated_at)
            VALUES (10, 1, 0.1, 0.1, 0.2, 0.2, 'detected', 'detector', 0, 0),
                   (20, 2, 0.1, 0.1, 0.2, 0.2, 'detected', 'detector', 0, 0);
@@ -487,6 +491,30 @@ fn upgrade_restricts_old_change_log_rows_of_hidden_media() {
     ))
     .unwrap();
     gallery_db::migrate(&mut conn, &all, Timestamp::from_unix_ms(NOW)).unwrap();
+    // A place listed at the upgrade counts as announced; a place created afterwards is
+    // not, until it gets a visible item. An item hidden at the upgrade is locked.
+    let locked: Vec<(i64, bool)> = conn
+        .prepare("SELECT id, hidden_locked FROM media ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(locked, [(1, false), (2, true)]);
+    conn.execute(
+        "INSERT INTO places (id, geoname_id, name, country, lat, lon) \
+         VALUES (2, 101, 'New', 'XX', 10.0, 20.0)",
+        [],
+    )
+    .unwrap();
+    let announced: Vec<(i64, bool)> = conn
+        .prepare("SELECT id, announced FROM places ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(announced, [(1, true), (2, false)]);
     // The rows non-admins may still be told about.
     let public: Vec<(String, i64, String)> = conn
         .prepare("SELECT entity, entity_id, op FROM change_log WHERE vis = 0 ORDER BY seq")
@@ -556,4 +584,80 @@ fn upgrade_restricts_old_change_log_rows_of_hidden_media() {
         gallery_db::changelog::latest_seq(&plain).unwrap(),
         ChangeSeq(1)
     );
+}
+
+/// Upgrading from the first hidden-media release (places with restricted inserts):
+/// only places demonstrably public count as announced — a place known only from a
+/// hidden item is announced once that item is unhidden.
+#[test]
+fn upgrade_announces_only_demonstrably_public_places() {
+    use gallery_db::MigrationSet;
+    use gallery_types::api::media::UpdateMediaRequest;
+
+    // The schema of e37a26f: core 3, library 4, geo 3, faces 7.
+    let before = |set: &MigrationSet| -> MigrationSet {
+        let keep = match set.namespace {
+            "library" => 4,
+            "geo" => 3,
+            _ => set.migrations.len(),
+        };
+        MigrationSet {
+            namespace: set.namespace,
+            migrations: &set.migrations[..keep],
+        }
+    };
+    let all = gallery_server::migrations();
+    let old: Vec<MigrationSet> = all.iter().map(before).collect();
+    let mut conn = Connection::open_in_memory().unwrap();
+    apply_pragmas(&conn, Access::ReadWrite, std::time::Duration::from_secs(5)).unwrap();
+    gallery_db::migrate(&mut conn, &old, Timestamp::from_unix_ms(NOW)).unwrap();
+    // 1: created for a hidden item (restricted insert); 2: inserted publicly, no media
+    // now; 3: no log row, a visible item there.
+    conn.execute_batch(&format!(
+        "INSERT INTO roots (path, kind, created_at) VALUES ('/srv/photos', 'library', {NOW});
+         INSERT INTO places (id, geoname_id, name, country, lat, lon) VALUES
+           (1, 100, 'Hidden', 'XX', 10.0, 20.0), (2, 101, 'Public', 'XX', 10.0, 20.0),
+           (3, 102, 'Listed', 'XX', 10.0, 20.0);
+         INSERT INTO media (id, kind, root_id, rel_path, file_name, size, format, imported_at,
+                            hidden, place_id)
+           VALUES (1, 'photo', 1, 'h.jpg', 'h.jpg', 1, 'jpeg', {NOW}, 1, 1),
+                  (2, 'photo', 1, 'v.jpg', 'v.jpg', 1, 'jpeg', {NOW}, 0, 3);
+         INSERT INTO change_log (entity, entity_id, op, at, vis) VALUES
+           ('place', 1, 'insert', {NOW}, 1), ('place', 2, 'insert', {NOW}, 0);"
+    ))
+    .unwrap();
+    gallery_db::migrate(&mut conn, &all, Timestamp::from_unix_ms(NOW)).unwrap();
+    let announced = |conn: &Connection| -> Vec<bool> {
+        conn.prepare("SELECT announced FROM places ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(announced(&conn), [false, true, true]);
+    // Unhiding the item announces its place.
+    let r = UpdateMediaRequest {
+        hidden: Some(false),
+        ..UpdateMediaRequest::default()
+    };
+    gallery_library::media::update(
+        &conn,
+        gallery_types::MediaId(1),
+        &r,
+        &jiff::tz::TimeZone::UTC,
+        gallery_types::Visibility::All,
+        Timestamp::from_unix_ms(NOW),
+    )
+    .unwrap();
+    assert_eq!(announced(&conn), [true, true, true]);
+    let public_inserts: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM change_log WHERE entity = 'place' AND entity_id = 1 \
+             AND op = 'insert' AND vis = 0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(public_inserts, 1);
 }

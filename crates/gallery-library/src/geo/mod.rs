@@ -55,6 +55,11 @@ pub const MIGRATIONS: MigrationSet = MigrationSet {
             name: "rescan_unreadable_videos",
             sql: include_str!("../../migrations/geo/0003_rescan_unreadable_videos.sql"),
         },
+        Migration {
+            version: 4,
+            name: "places_announced",
+            sql: include_str!("../../migrations/geo/0004_places_announced.sql"),
+        },
     ],
 };
 

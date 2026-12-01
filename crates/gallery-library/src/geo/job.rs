@@ -277,6 +277,7 @@ pub fn apply(
     if place_is_stale(conn, geocoder, id)? {
         changed |= geocode_media(conn, geocoder, id, now)?;
     }
+    super::places::announce_listed(conn, &[id], now)?;
     if changed {
         gallery_db::changelog::record_change(
             conn,

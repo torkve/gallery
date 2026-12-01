@@ -75,6 +75,11 @@ pub const MIGRATIONS: MigrationSet = MigrationSet {
             name: "hidden_changes",
             sql: include_str!("../migrations/library/0004_hidden_changes.sql"),
         },
+        Migration {
+            version: 5,
+            name: "place_announced",
+            sql: include_str!("../migrations/library/0005_place_announced.sql"),
+        },
     ],
 };
 

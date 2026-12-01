@@ -193,6 +193,13 @@ impl SyncService {
                         };
                         out.push(r);
                     }
+                    // Once every item of the chunk is applied (one may relocate an
+                    // item another then hides): their places may be listed now.
+                    let mut touched = Vec::new();
+                    for (item, _, _) in &chunk {
+                        touched.extend(delta::linked_media(tx, device, &item.local_id)?);
+                    }
+                    crate::geo::places::announce_listed(tx, &touched, now)?;
                     if !is_last {
                         return Ok((out, None));
                     }

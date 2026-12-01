@@ -38,8 +38,11 @@ pub struct AssetDelta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub favorite: Option<bool>,
     /// Hidden state. Only on items the device created; `false` (unhide) applies only
-    /// when the device's user is an administrator, otherwise it is ignored and the
-    /// outcome follows the item's other fields.
+    /// when the device's user is an administrator. Once an administrator (or the
+    /// Shotwell import) hid an item, a device whose user is not an administrator
+    /// changes nothing of it: the creating device's whole delta is ignored and reported
+    /// `unchanged`; any other device gets the answer a visible item would get, but
+    /// nothing is written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden: Option<bool>,
     /// Complete set of album names containing the asset (for this device's link).

@@ -1011,7 +1011,8 @@ impl JobHandler for AlbumSeedsJob {
     }
 }
 
-/// One sweep over every album link; returns the faces confirmed.
+/// One sweep over every album link; returns the faces confirmed. Hidden photos are
+/// left out, as by the contact matches (`skip_hidden`).
 pub fn seed_albums(conn: &Connection, now: Timestamp) -> Result<usize, gallery_faces::Error> {
     seed_albums_in(conn, None, now)
 }
@@ -1043,7 +1044,7 @@ pub fn seed_albums_in(
                    JOIN asset_links al ON al.device_id = ala.device_id AND al.local_id = ala.local_id \
                    JOIN media m ON m.id = al.media_id \
                  WHERE ala.device_id = ?1 AND (ala.album_key = ?2 OR ala.album_key IS ?3) \
-                   AND m.kind = 'photo' AND m.trashed_at IS NULL \
+                   AND m.kind = 'photo' AND m.trashed_at IS NULL AND m.hidden = 0 \
                    AND (SELECT count(*) FROM faces f WHERE f.media_id = m.id AND f.state <> 'rejected') = 1 \
                    AND EXISTS (SELECT 1 FROM faces f WHERE f.media_id = m.id \
                                  AND f.state IN ('detected', 'suggested') \

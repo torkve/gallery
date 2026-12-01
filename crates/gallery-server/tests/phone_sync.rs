@@ -1421,3 +1421,996 @@ async fn hidden_items_for_an_editors_phone_and_browser() {
     let id = v["media_id"].as_i64().unwrap();
     assert!(id < 0 && id != m3, "{v}");
 }
+
+/// Everything stored about media item `id` (its row and its files), for "unchanged"
+/// checks.
+async fn media_row(app: &TestApp, id: i64) -> String {
+    app.state()
+        .db()
+        .read(move |tx| -> Result<String, gallery_db::Error> {
+            let mut out = String::new();
+            for sql in [
+                "SELECT * FROM media WHERE id = ?1",
+                "SELECT * FROM media_files WHERE media_id = ?1 ORDER BY id",
+                "SELECT * FROM media_tags WHERE media_id = ?1 ORDER BY tag_id",
+            ] {
+                let mut stmt = tx.prepare(sql)?;
+                let n = stmt.column_count();
+                let mut rows = stmt.query([id])?;
+                while let Some(r) = rows.next()? {
+                    let cols: Vec<String> = (0..n)
+                        .map(|i| format!("{:?}", r.get::<_, gallery_db::rusqlite::types::Value>(i)))
+                        .collect();
+                    out.push_str(&cols.join(","));
+                    out.push('\n');
+                }
+            }
+            Ok(out)
+        })
+        .await
+        .unwrap()
+}
+
+/// The metadata of media item `id` a frozen item keeps (visibility and lock, trash,
+/// time, location, favourite mappings, event, texts) and its tags.
+async fn media_meta(app: &TestApp, id: i64) -> String {
+    app.state()
+        .db()
+        .read(move |tx| -> Result<String, gallery_db::Error> {
+            let row: String = tx.query_row(
+                "SELECT json_array(hidden, hidden_locked, trashed_at, taken_utc, taken_offset_min, \
+                        lat, lon, location_source, place_id, rating, flagged, event_id, title, \
+                        comment, burst_id, \
+                        (SELECT group_concat(tag_id) FROM media_tags WHERE media_id = ?1)) \
+                 FROM media WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )?;
+            Ok(row)
+        })
+        .await
+        .unwrap()
+}
+
+/// A hidden item is out of reach of a phone whose user is not an administrator, even
+/// one it uploaded itself: its time, location and trash changes are ignored and
+/// reported `unchanged`; a further resource it uploads is kept and attached, but the
+/// item's metadata stays. An administrator's phone keeps full authority.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hidden_item_is_out_of_a_non_admin_phones_reach() {
+    let app = app_with(|c| c.sync.propagate_deletions = true);
+    let (mut admin, _secret) = setup_password_admin(&app, "anna", PASSWORD).await;
+    let (mut ed, _ed_secret, _ed_id) = invite_editor(&app, &mut admin, "erik").await;
+    let mut phone = pair(&app, &mut ed, None).await;
+    let mut admin_phone = pair(&app, &mut admin, None).await;
+    let (_, e) = phone
+        .upload(&app, &photo(91), "IMG_91.JPG", json!({"local_id": "E91"}))
+        .await;
+    let (_, a) = admin_phone
+        .upload(&app, &photo(92), "IMG_92.JPG", json!({"local_id": "A92"}))
+        .await;
+    for id in [e, a] {
+        let r = admin
+            .send(
+                "PATCH",
+                &format!("/api/v1/media/{id}"),
+                Some(&json!({"hidden": true})),
+            )
+            .await;
+        assert_eq!(r.status, 200, "{}", body(&r));
+    }
+    let change = |local: &str| {
+        json!({"assets": [{"local_id": local, "taken_at": "2001-02-03T04:05:06Z",
+                           "location": {"lat": 10.0, "lon": 20.0}}]})
+    };
+    let delete = |local: &str| json!({"assets": [{"local_id": local, "deleted": true}]});
+
+    // The editor's phone: nothing applies.
+    let before = media_meta(&app, e).await;
+    let v = phone.sync(&app, change("E91")).await;
+    assert_eq!(outcomes(&v), ["unchanged"], "{v}");
+    assert_eq!(v["results"][0]["media_id"], e, "its own item's id: {v}");
+    let v = phone.sync(&app, delete("E91")).await;
+    assert_eq!(outcomes(&v), ["unchanged"], "{v}");
+    let (state, id) = phone
+        .upload(
+            &app,
+            &photo(93),
+            "IMG_91_edit.JPG",
+            json!({"local_id": "E91", "resource_role": "edited", "favorite": true,
+                   "albums": ["Trip"]}),
+        )
+        .await;
+    assert_eq!((state.as_str(), id), ("imported", e), "the bytes are kept");
+    let d = detail(&mut admin, e).await;
+    assert_eq!(current_role(&d).as_deref(), Some("edited"), "{d}");
+    assert_eq!(
+        media_meta(&app, e).await,
+        before,
+        "the hidden item's metadata is unchanged"
+    );
+
+    // The administrator's phone: everything applies.
+    let before = media_row(&app, a).await;
+    let v = admin_phone.sync(&app, change("A92")).await;
+    assert_eq!(outcomes(&v), ["applied"], "{v}");
+    let (state, id) = admin_phone
+        .upload(
+            &app,
+            &photo(94),
+            "IMG_92_edit.JPG",
+            json!({"local_id": "A92", "resource_role": "edited"}),
+        )
+        .await;
+    assert_eq!(
+        (state.as_str(), id),
+        ("imported", a),
+        "the edited version is attached"
+    );
+    let v = admin_phone.sync(&app, delete("A92")).await;
+    assert_eq!(outcomes(&v), ["applied"], "{v}");
+    let d = detail(&mut admin, a).await;
+    assert!(d["trashed_at"].is_string(), "{d}");
+    assert_eq!(current_role(&d).as_deref(), Some("edited"));
+    assert_ne!(media_row(&app, a).await, before);
+}
+
+async fn admin_hide(admin: &mut Browser<'_>, id: i64, hidden: bool) {
+    let r = admin
+        .send(
+            "PATCH",
+            &format!("/api/v1/media/{id}"),
+            Some(&json!({"hidden": hidden})),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", body(&r));
+}
+
+/// Only what an administrator (or the import) hid is out of a phone's reach: an item
+/// a non-admin's phone hid itself, or that arrived hidden, still takes its further
+/// resources and deltas.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_item_the_phone_hid_itself_stays_within_its_reach() {
+    let app = app_with(|c| c.sync.upload_hidden = true);
+    let (mut admin, _secret) = setup_password_admin(&app, "anna", PASSWORD).await;
+    let (mut ed, _ed_secret, _ed_id) = invite_editor(&app, &mut admin, "erik").await;
+    let mut phone = pair(&app, &mut ed, None).await;
+    let (_, m) = phone
+        .upload(
+            &app,
+            &photo(101),
+            "IMG_101.JPG",
+            json!({"local_id": "H101", "hidden": true}),
+        )
+        .await;
+    assert_eq!(detail(&mut admin, m).await["hidden"], true);
+    let (state, id) = phone
+        .upload(
+            &app,
+            &photo(102),
+            "IMG_101_edit.JPG",
+            json!({"local_id": "H101", "resource_role": "edited"}),
+        )
+        .await;
+    assert_eq!(
+        (state.as_str(), id),
+        ("imported", m),
+        "the edited version attaches"
+    );
+    assert_eq!(
+        current_role(&detail(&mut admin, m).await).as_deref(),
+        Some("edited")
+    );
+    let v = phone
+        .sync(
+            &app,
+            json!({"assets": [{"local_id": "H101", "taken_at": "2001-02-03T04:05:06Z"}]}),
+        )
+        .await;
+    assert_eq!(outcomes(&v), ["applied"], "{v}");
+    // Still: it cannot unhide it.
+    let v = phone
+        .sync(
+            &app,
+            json!({"assets": [{"local_id": "H101", "hidden": false}]}),
+        )
+        .await;
+    assert_eq!(outcomes(&v), ["unchanged"], "{v}");
+    assert_eq!(detail(&mut admin, m).await["hidden"], true);
+
+    // A version sent with `attach_to` its own hidden item attaches too.
+    let (state, id) = phone
+        .upload(
+            &app,
+            &photo(106),
+            "IMG_101_v2.JPG",
+            json!({"local_id": "H106", "resource_role": "edited", "attach_to": m}),
+        )
+        .await;
+    assert_eq!(
+        (state.as_str(), id),
+        ("imported", m),
+        "attach_to its own item"
+    );
+
+    // A Live Photo arriving hidden keeps its movie.
+    let tmp = tempfile::tempdir().unwrap();
+    let mov_path = tmp.path().join("live.mov");
+    fixtures::video_file(VideoKind::Mov, 64, 48, &mov_path);
+    let mov = std::fs::read(&mov_path).unwrap();
+    let (_, lp) = phone
+        .upload(
+            &app,
+            &photo(103),
+            "IMG_103.HEIC.jpg",
+            json!({"local_id": "H103", "live_photo_id": "LP-103", "hidden": true}),
+        )
+        .await;
+    let (state, id) = phone
+        .upload(
+            &app,
+            &mov,
+            "IMG_103.MOV",
+            json!({"local_id": "H103", "resource_role": "live_movie",
+                   "live_photo_id": "LP-103", "hidden": true}),
+        )
+        .await;
+    assert_eq!((state.as_str(), id), ("imported", lp), "the movie attaches");
+    let d = detail(&mut admin, lp).await;
+    assert_eq!(
+        (d["hidden"].clone(), d["live"].clone()),
+        (json!(true), json!(true)),
+        "{d}"
+    );
+
+    // An edited version arriving hidden before its original: the original joins it.
+    let (_, p) = phone
+        .upload(
+            &app,
+            &photo(105),
+            "IMG_104_edit.JPG",
+            json!({"local_id": "H104", "resource_role": "edited", "hidden": true}),
+        )
+        .await;
+    let (state, id) = phone
+        .upload(
+            &app,
+            &photo(104),
+            "IMG_104.JPG",
+            json!({"local_id": "H104", "hidden": true}),
+        )
+        .await;
+    assert_eq!(
+        (state.as_str(), id),
+        ("imported", p),
+        "the original attaches"
+    );
+    let d = detail(&mut admin, p).await;
+    assert_eq!(d["hidden"], true);
+    assert_eq!(d["files"].as_array().map(Vec::len), Some(2), "{d}");
+}
+
+/// The deletion cap and a re-key do not reach an item an administrator hid: the
+/// creating phone is answered `unchanged` and its link rows stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_frozen_item_ignores_the_deletion_cap_and_rekeys() {
+    let app = app_with(|c| {
+        c.sync.propagate_deletions = true;
+        c.sync.max_deletions_per_call = 1;
+    });
+    let (mut admin, _secret) = setup_password_admin(&app, "anna", PASSWORD).await;
+    let (mut ed, _ed_secret, _ed_id) = invite_editor(&app, &mut admin, "erik").await;
+    let mut phone = pair(&app, &mut ed, None).await;
+    let (_, v) = phone
+        .upload(
+            &app,
+            &photo(111),
+            "IMG_111.JPG",
+            json!({"local_id": "V111"}),
+        )
+        .await;
+    let (_, f) = phone
+        .upload(
+            &app,
+            &photo(112),
+            "IMG_112.JPG",
+            json!({"local_id": "F112"}),
+        )
+        .await;
+    admin_hide(&mut admin, f, true).await;
+    let before = media_row(&app, f).await;
+    // The second deletion is over the cap, but its item is frozen: `unchanged`.
+    let r = phone
+        .sync(
+            &app,
+            json!({"assets": [{"local_id": "V111", "deleted": true},
+                              {"local_id": "F112", "deleted": true}]}),
+        )
+        .await;
+    assert_eq!(outcomes(&r), ["applied", "unchanged"], "{r}");
+    assert!(detail(&mut admin, v).await["trashed_at"].is_string());
+    // A re-key of the frozen item's link changes nothing either.
+    let r = phone
+        .sync(
+            &app,
+            json!({"assets": [{"local_id": "F112-new", "replaces_local_id": "F112"}]}),
+        )
+        .await;
+    assert_eq!(outcomes(&r), ["unchanged"], "{r}");
+    assert_eq!(r["results"][0]["media_id"], f, "{r}");
+    let links: i64 = app
+        .state()
+        .db()
+        .read(|tx| {
+            tx.query_row(
+                "SELECT count(*) FROM asset_links WHERE local_id = 'F112'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(gallery_db::Error::from)
+        })
+        .await
+        .unwrap();
+    assert_eq!(links, 1, "the link was not re-keyed");
+    assert_eq!(media_row(&app, f).await, before);
+}
+
+/// A phone that merely linked content gets the same answers for an item an
+/// administrator hid as for a visible one, and nothing of the hidden item changes —
+/// also when a link is re-pointed to it or away from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_frozen_item_answers_a_linking_phone_like_a_visible_one() {
+    let app = app_with(|_| {});
+    let (mut admin, _secret) = setup_password_admin(&app, "anna", PASSWORD).await;
+    let (mut ed, _ed_secret, _ed_id) = invite_editor(&app, &mut admin, "erik").await;
+    let mut a = pair(&app, &mut ed, None).await;
+    let mut b = pair(&app, &mut ed, None).await;
+    let (vis_bytes, frz_bytes) = (photo(121), photo(122));
+    let (_, v) = a
+        .upload(&app, &vis_bytes, "IMG_121.JPG", json!({"local_id": "A121"}))
+        .await;
+    let (_, f) = a
+        .upload(&app, &frz_bytes, "IMG_122.JPG", json!({"local_id": "A122"}))
+        .await;
+    admin_hide(&mut admin, f, true).await;
+    // Phone B links both contents (known answers carry handles either way).
+    let (sv, _) = b
+        .upload(&app, &vis_bytes, "x.jpg", json!({"local_id": "B-v"}))
+        .await;
+    let (sf, _) = b
+        .upload(&app, &frz_bytes, "y.jpg", json!({"local_id": "B-f"}))
+        .await;
+    assert_eq!((sv.as_str(), sf.as_str()), ("known", "known"));
+    let frozen_before = media_row(&app, f).await;
+    for delta in [
+        json!({"favorite": true}),
+        json!({"taken_at": "2001-02-03T04:05:06Z"}),
+        json!({"albums": ["Trip"]}),
+        json!({"deleted": true}),
+    ] {
+        let mut answers = Vec::new();
+        for local in ["B-v", "B-f"] {
+            let mut item = delta.clone();
+            item["local_id"] = json!(local);
+            let r = b.sync(&app, json!({"assets": [item]})).await;
+            let mut res = r["results"][0].clone();
+            res["local_id"] = json!("?");
+            answers.push(res);
+        }
+        assert_eq!(answers[0], answers[1], "{delta}: visible vs frozen");
+    }
+    assert_eq!(
+        media_row(&app, f).await,
+        frozen_before,
+        "the frozen item is unchanged"
+    );
+
+    // A link re-pointed TO the frozen item: phone B's link "B-v2" to its own upload
+    // (with a favourite and an album) is re-pointed to the frozen content.
+    let (_, own) = b
+        .upload(
+            &app,
+            &photo(123),
+            "IMG_123.JPG",
+            json!({"local_id": "B-own", "favorite": true, "albums": ["Trip"]}),
+        )
+        .await;
+    assert!(own > 0);
+    let (state, _) = b
+        .upload(
+            &app,
+            &frz_bytes,
+            "z.jpg",
+            json!({"local_id": "B-own", "favorite": true, "albums": ["Trip"]}),
+        )
+        .await;
+    assert_eq!(state, "known");
+    assert_eq!(
+        media_row(&app, f).await,
+        frozen_before,
+        "re-pointed to: unchanged"
+    );
+
+    // A link re-pointed AWAY from the frozen item: phone A uploads new content under
+    // the frozen item's asset.
+    let (state, _) = a
+        .upload(
+            &app,
+            &photo(124),
+            "IMG_122b.JPG",
+            json!({"local_id": "A122"}),
+        )
+        .await;
+    assert_eq!(state, "imported");
+    assert_eq!(
+        media_row(&app, f).await,
+        frozen_before,
+        "re-pointed away: unchanged"
+    );
+    let _ = v;
+}
+
+/// A link re-pointed away from an item an administrator hid (new content uploaded
+/// under its asset) leaves the item as it is: its favourite and album tag stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_re_pointed_away_from_a_frozen_item_leaves_it_unchanged() {
+    let app = app_with(|_| {});
+    let (mut admin, _secret) = setup_password_admin(&app, "anna", PASSWORD).await;
+    let (mut ed, _ed_secret, _ed_id) = invite_editor(&app, &mut admin, "erik").await;
+    let mut phone = pair(&app, &mut ed, None).await;
+    let (_, g) = phone
+        .upload(
+            &app,
+            &photo(131),
+            "IMG_131.JPG",
+            json!({"local_id": "A131", "favorite": true, "albums": ["Trip"]}),
+        )
+        .await;
+    let d = detail(&mut admin, g).await;
+    assert_eq!(
+        (tag_paths(&d), d["rating"].clone()),
+        (vec!["Albums/Trip".to_owned()], json!(5))
+    );
+    admin_hide(&mut admin, g, true).await;
+    let before = media_row(&app, g).await;
+    let (state, n) = phone
+        .upload(
+            &app,
+            &photo(132),
+            "IMG_131b.JPG",
+            json!({"local_id": "A131", "favorite": true, "albums": ["Trip"]}),
+        )
+        .await;
+    assert_eq!(state, "imported");
+    assert_ne!(n, g);
+    assert_eq!(
+        media_row(&app, g).await,
+        before,
+        "the frozen item is unchanged"
+    );
+    let d = detail(&mut admin, n).await;
+    assert_eq!(
+        (tag_paths(&d), d["rating"].clone()),
+        (vec!["Albums/Trip".to_owned()], json!(5))
+    );
+}
+
+/// A provisional item never joins an item across the visibility boundary: a hidden
+/// edited version stays apart from a visible original, and a visible one from a hidden
+/// original.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provisional_item_never_joins_across_the_hidden_boundary() {
+    let app = app_with(|c| c.sync.upload_hidden = true);
+    let (mut admin, _secret) = setup_password_admin(&app, "anna", PASSWORD).await;
+    let (mut ed, _ed_secret, _ed_id) = invite_editor(&app, &mut admin, "erik").await;
+    let mut phone = pair(&app, &mut ed, None).await;
+    for (seed, hide_original) in [(141u8, false), (145u8, true)] {
+        let original = photo(seed);
+        let (_, k) = phone
+            .upload(
+                &app,
+                &original,
+                "IMG_K.JPG",
+                json!({"local_id": format!("K{seed}"), "hidden": hide_original}),
+            )
+            .await;
+        let (_, p) = phone
+            .upload(
+                &app,
+                &photo(seed + 1),
+                "IMG_P_edit.JPG",
+                json!({"local_id": format!("P{seed}"), "resource_role": "edited",
+                       "hidden": !hide_original}),
+            )
+            .await;
+        assert_ne!(p, k);
+        let files = |d: &Value| d["files"].as_array().map(Vec::len);
+        let k_files = files(&detail(&mut admin, k).await);
+        // The original of the provisional item's asset is known content: `k`.
+        let (state, _) = phone
+            .upload(
+                &app,
+                &original,
+                "IMG_P.JPG",
+                json!({"local_id": format!("P{seed}")}),
+            )
+            .await;
+        assert_eq!(state, "known");
+        let dp = detail(&mut admin, p).await;
+        assert_eq!(dp["hidden"], !hide_original, "{dp}");
+        let dk = detail(&mut admin, k).await;
+        assert_eq!(files(&dk), k_files, "nothing joined {k}: {dk}");
+    }
+}
+
+/// A browser upload of a user who is not an administrator treats a hidden item as
+/// absent: `attach_to` naming it imports a new item, as for an id that does not exist,
+/// and a Live Photo movie does not pair with a hidden still.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_non_admin_browser_upload_does_not_reach_a_hidden_item() {
+    async fn browser_upload(
+        app: &TestApp,
+        who: &mut Browser<'_>,
+        data: &[u8],
+        name: &str,
+        meta: Value,
+    ) -> Value {
+        let req = json!({"sha256": sha(data), "size": data.len(), "file_name": name,
+                         "client_meta": meta});
+        let r = who.send("POST", "/api/v1/uploads", Some(&req)).await;
+        assert_eq!(r.status, 201, "{}", body(&r));
+        let id = r.json::<Value>()["id"].as_i64().unwrap();
+        let token = r.header("upload-token").unwrap().to_owned();
+        let r = app
+            .send(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/v1/uploads/{id}"))
+                    .header("upload-token", &token)
+                    .header("upload-offset", "0")
+                    .header("content-type", "application/offset+octet-stream")
+                    .body(Body::from(data.to_vec()))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(r.status, 204, "{}", body(&r));
+        let r = app
+            .send(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/uploads/{id}/finish"))
+                    .header("upload-token", &token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(r.status, 200, "{}", body(&r));
+        r.json()
+    }
+    let app = app_with(|_| {});
+    let (mut admin, _secret) = setup_password_admin(&app, "anna", PASSWORD).await;
+    let (mut ed, _ed_secret, _ed_id) = invite_editor(&app, &mut admin, "erik").await;
+    let mut phone = pair(&app, &mut ed, None).await;
+    let (_, h) = phone
+        .upload(
+            &app,
+            &photo(151),
+            "IMG_151.JPG",
+            json!({"local_id": "E151"}),
+        )
+        .await;
+    admin_hide(&mut admin, h, true).await;
+    let before = media_row(&app, h).await;
+    let hidden = browser_upload(
+        &app,
+        &mut ed,
+        &photo(152),
+        "a.jpg",
+        json!({"resource_role": "edited", "attach_to": h}),
+    )
+    .await;
+    let missing = browser_upload(
+        &app,
+        &mut ed,
+        &photo(153),
+        "b.jpg",
+        json!({"resource_role": "edited", "attach_to": 999_999}),
+    )
+    .await;
+    assert_eq!(hidden["state"], "imported", "{hidden}");
+    assert_eq!(missing["state"], "imported", "{missing}");
+    assert_ne!(hidden["media_id"], json!(h), "{hidden}");
+    assert_eq!(media_row(&app, h).await, before, "nothing attached");
+
+    // A Live Photo movie pairs with a visible still only.
+    let still = fixtures::jpeg_with_exif(
+        &fixtures::quadrants(64, 48),
+        &ExifSpec {
+            apple_content_id: Some(fixtures::MOV_CONTENT_ID),
+            ..ExifSpec::default()
+        },
+    );
+    let (_, s) = phone
+        .upload(&app, &still, "IMG_154.JPG", json!({"local_id": "E154"}))
+        .await;
+    admin_hide(&mut admin, s, true).await;
+    let before = media_row(&app, s).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let movie = |name: &str, w: u32| {
+        let path = tmp.path().join(name);
+        fixtures::video_file(VideoKind::Mov, w, 48, &path);
+        std::fs::read(&path).unwrap()
+    };
+    let f = browser_upload(&app, &mut ed, &movie("a.mov", 64), "IMG_154.MOV", json!({})).await;
+    assert_eq!(f["state"], "imported", "{f}");
+    assert_ne!(
+        f["media_id"],
+        json!(s),
+        "not paired with the hidden still: {f}"
+    );
+    assert_eq!(media_row(&app, s).await, before);
+    admin_hide(&mut admin, s, false).await;
+    let f = browser_upload(
+        &app,
+        &mut ed,
+        &movie("b.mov", 80),
+        "IMG_154b.MOV",
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        f["media_id"],
+        json!(s),
+        "paired with the visible still: {f}"
+    );
+}
+
+/// Places are announced once a whole `/sync/assets` chunk is applied: an item located
+/// by one entry and hidden by another entry of the same chunk announces no place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chunk_that_locates_and_hides_an_item_announces_no_place() {
+    let app = app_with(|_| {});
+    let (mut admin, _secret) = setup_password_admin(&app, "anna", PASSWORD).await;
+    let (mut ed, _ed_secret, _ed_id) = invite_editor(&app, &mut admin, "erik").await;
+    let mut phone = pair(&app, &mut ed, None).await;
+    // Without a position of its own, so the phone's location applies.
+    let mut img = fixtures::quadrants(96, 64);
+    img.get_pixel_mut(0, 0).0 = [161, 0, 0];
+    let bytes = fixtures::jpeg_with_exif(
+        &img,
+        &ExifSpec {
+            gps: false,
+            ..ExifSpec::default()
+        },
+    );
+    let (_, c) = phone
+        .upload(&app, &bytes, "IMG_161.JPG", json!({"local_id": "C161"}))
+        .await;
+    let (state, _) = phone
+        .upload(&app, &bytes, "IMG_161b.JPG", json!({"local_id": "C162"}))
+        .await;
+    assert_eq!(state, "known");
+    let v = phone
+        .sync(
+            &app,
+            json!({"assets": [
+                {"local_id": "C161", "taken_at": "2001-02-03T04:05:06Z",
+                 "location": {"lat": 48.8566, "lon": 2.3522}},
+                {"local_id": "C162", "hidden": true}]}),
+        )
+        .await;
+    assert_eq!(outcomes(&v), ["applied", "applied"], "{v}");
+    let (placed, announced, public): (bool, i64, i64) = app
+        .state()
+        .db()
+        .read(move |tx| {
+            tx.query_row(
+                "SELECT (SELECT place_id IS NOT NULL FROM media WHERE id = ?1), \
+                        (SELECT count(*) FROM places WHERE announced = 1), \
+                        (SELECT count(*) FROM change_log WHERE entity = 'place' \
+                           AND vis IN (0, 3))",
+                [c],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(gallery_db::Error::from)
+        })
+        .await
+        .unwrap();
+    assert!(placed, "the item was located");
+    assert_eq!((announced, public), (0, 0), "no place announced");
+    assert_eq!(detail(&mut admin, c).await["hidden"], true);
+}
+
+/// What an administrator hides is locked, whatever way: an asset an admin's phone
+/// uploads hidden, and an item a phone hid itself that an admin then hides
+/// (`PATCH` or bulk `set_hidden`) — without a visibility change in the feed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_administrator_always_locks_what_it_hides() {
+    let app = app_with(|c| c.sync.upload_hidden = true);
+    let (mut admin, _secret) = setup_password_admin(&app, "anna", PASSWORD).await;
+    let (mut ed, _ed_secret, _ed_id) = invite_editor(&app, &mut admin, "erik").await;
+    let mut phone = pair(&app, &mut ed, None).await;
+    let mut admin_phone = pair(&app, &mut admin, None).await;
+
+    // Uploaded hidden by an administrator's phone: a non-admin phone linking the same
+    // content changes nothing of it.
+    let bytes = photo(171);
+    let (_, a) = admin_phone
+        .upload(
+            &app,
+            &bytes,
+            "IMG_171.JPG",
+            json!({"local_id": "A171", "hidden": true}),
+        )
+        .await;
+    let before = media_row(&app, a).await;
+    let (state, _) = phone
+        .upload(
+            &app,
+            &bytes,
+            "x.jpg",
+            json!({"local_id": "E171", "favorite": true, "albums": ["Trip"]}),
+        )
+        .await;
+    assert_eq!(state, "known");
+    phone
+        .sync(
+            &app,
+            json!({"assets": [{"local_id": "E171", "favorite": true, "albums": ["Trip"]}]}),
+        )
+        .await;
+    assert_eq!(media_row(&app, a).await, before, "frozen");
+
+    // Hidden by the phone itself, then by an administrator: locked.
+    let mut own = Vec::new();
+    for (seed, local) in [(172u8, "H172"), (173u8, "H173")] {
+        let (_, m) = phone
+            .upload(
+                &app,
+                &photo(seed),
+                "IMG.JPG",
+                json!({"local_id": local, "hidden": true}),
+            )
+            .await;
+        own.push(m);
+    }
+    admin_hide(&mut admin, own[0], true).await;
+    let r = admin
+        .post(
+            "/api/v1/media/bulk",
+            &json!({"media": [own[1]], "op": "set_hidden", "args": {"hidden": true}}),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", body(&r));
+    assert_eq!(r.json::<Value>()["affected"], 1, "the lock is an effect");
+    for (m, local) in own.iter().zip(["H172", "H173"]) {
+        let before = media_row(&app, *m).await;
+        let v = phone
+            .sync(
+                &app,
+                json!({"assets": [{"local_id": local, "taken_at": "2001-02-03T04:05:06Z"}]}),
+            )
+            .await;
+        assert_eq!(outcomes(&v), ["unchanged"], "{local}: {v}");
+        assert_eq!(media_row(&app, *m).await, before, "{local}");
+        // Hidden all along: no entry a non-admin reads.
+        let m = *m;
+        let public: i64 = app
+            .state()
+            .db()
+            .read(move |tx| {
+                tx.query_row(
+                    "SELECT count(*) FROM change_log WHERE entity = 'media' \
+                       AND entity_id = ?1 AND vis <> 1",
+                    [m],
+                    |r| r.get(0),
+                )
+                .map_err(gallery_db::Error::from)
+            })
+            .await
+            .unwrap();
+        assert_eq!(public, 0, "{local}");
+    }
+}
+
+/// A link re-pointed TO an item an administrator hid (the phone uploads the hidden
+/// item's bytes as another asset's original): the hidden item gains nothing, the
+/// item the link left loses what the link asserted, and the asset's later deltas
+/// change nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_re_pointed_to_a_frozen_item_leaves_it_unchanged() {
+    let app = app_with(|_| {});
+    let (mut admin, _secret) = setup_password_admin(&app, "anna", PASSWORD).await;
+    let (mut ed, _ed_secret, _ed_id) = invite_editor(&app, &mut admin, "erik").await;
+    let mut phone = pair(&app, &mut ed, None).await;
+    let f_bytes = photo(181);
+    let (_, f) = phone
+        .upload(&app, &f_bytes, "IMG_181.JPG", json!({"local_id": "L1"}))
+        .await;
+    admin_hide(&mut admin, f, true).await;
+    let (_, v) = phone
+        .upload(
+            &app,
+            &photo(182),
+            "IMG_182.JPG",
+            json!({"local_id": "L2", "albums": ["Trip"], "favorite": true}),
+        )
+        .await;
+    let d = detail(&mut admin, v).await;
+    assert_eq!(
+        (tag_paths(&d), d["rating"].clone()),
+        (vec!["Albums/Trip".to_owned()], json!(5))
+    );
+    let before = media_row(&app, f).await;
+    let (state, _) = phone
+        .upload(
+            &app,
+            &f_bytes,
+            "IMG_182b.JPG",
+            json!({"local_id": "L2", "albums": ["Trip"], "favorite": true}),
+        )
+        .await;
+    assert_eq!(state, "known");
+    assert_eq!(
+        media_row(&app, f).await,
+        before,
+        "the frozen item is unchanged"
+    );
+    let d = detail(&mut admin, f).await;
+    assert!(tag_paths(&d).is_empty(), "{d}");
+    let d = detail(&mut admin, v).await;
+    assert!(
+        tag_paths(&d).is_empty(),
+        "the claim on {v} is released: {d}"
+    );
+    assert_ne!(d["rating"], 5, "the favourite on {v} is lowered: {d}");
+    let claims: (i64, i64) = app
+        .state()
+        .db()
+        .read(move |tx| {
+            tx.query_row(
+                "SELECT (SELECT count(*) FROM sync_tag_claims WHERE media_id = ?1), \
+                        (SELECT count(*) FROM sync_tag_claims WHERE media_id = ?2)",
+                [f, v],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(gallery_db::Error::from)
+        })
+        .await
+        .unwrap();
+    assert_eq!(claims, (0, 0), "no claim on {f}, none left on {v}");
+    let v2 = phone
+        .sync(
+            &app,
+            json!({"assets": [{"local_id": "L2", "favorite": true, "albums": ["Trip"],
+                               "taken_at": "2001-02-03T04:05:06Z"}]}),
+        )
+        .await;
+    assert_eq!(outcomes(&v2), ["unchanged"], "{v2}");
+    assert_eq!(media_row(&app, f).await, before);
+}
+
+/// The original arriving for a provisional item an administrator hid is stored and
+/// attached: the phone's bytes are never lost, and the item stays hidden and locked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_original_for_a_frozen_provisional_item_is_kept() {
+    let app = app_with(|_| {});
+    let (mut admin, _secret) = setup_password_admin(&app, "anna", PASSWORD).await;
+    let (mut ed, _ed_secret, _ed_id) = invite_editor(&app, &mut admin, "erik").await;
+    let mut phone = pair(&app, &mut ed, None).await;
+    let (_, p) = phone
+        .upload(
+            &app,
+            &photo(192),
+            "IMG_191_edit.JPG",
+            json!({"local_id": "P191", "resource_role": "edited"}),
+        )
+        .await;
+    admin_hide(&mut admin, p, true).await;
+    let original = photo(191);
+    let (state, id) = phone
+        .upload(
+            &app,
+            &original,
+            "IMG_191.JPG",
+            json!({"local_id": "P191", "favorite": true}),
+        )
+        .await;
+    assert_eq!((state.as_str(), id), ("imported", p), "attached");
+    let d = detail(&mut admin, p).await;
+    assert_eq!(d["hidden"], true, "{d}");
+    assert_ne!(d["rating"], 5, "the upload's facts are not applied: {d}");
+    let files = d["files"].as_array().unwrap();
+    assert!(
+        files.iter().any(|f| f["sha256"] == sha(&original)),
+        "the original is stored: {d}"
+    );
+    let locked: bool = app
+        .state()
+        .db()
+        .read(move |tx| {
+            tx.query_row("SELECT hidden_locked FROM media WHERE id = ?1", [p], |r| {
+                r.get(0)
+            })
+            .map_err(gallery_db::Error::from)
+        })
+        .await
+        .unwrap();
+    assert!(locked);
+}
+
+/// One local id linking a visible original and an edited version an administrator hid
+/// (a provisional item that was not absorbed): the phone's `cloud_id` and re-key reach
+/// only the visible item's link rows; the frozen item's rows keep the old id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_re_key_leaves_a_frozen_resources_links_alone() {
+    let app = app_with(|_| {});
+    let (mut admin, _secret) = setup_password_admin(&app, "anna", PASSWORD).await;
+    let (mut ed, _ed_secret, _ed_id) = invite_editor(&app, &mut admin, "erik").await;
+    let mut phone = pair(&app, &mut ed, None).await;
+    let original = photo(201);
+    let (_, k) = phone
+        .upload(&app, &original, "IMG_201.JPG", json!({"local_id": "K201"}))
+        .await;
+    let (_, p) = phone
+        .upload(
+            &app,
+            &photo(202),
+            "IMG_201_edit.JPG",
+            json!({"local_id": "L201", "resource_role": "edited"}),
+        )
+        .await;
+    assert_ne!(p, k);
+    admin_hide(&mut admin, p, true).await;
+    let (state, _) = phone
+        .upload(&app, &original, "IMG_201b.JPG", json!({"local_id": "L201"}))
+        .await;
+    assert_eq!(state, "known");
+    let links = |m: i64| {
+        let app = &app;
+        async move {
+            app.state()
+                .db()
+                .read(move |tx| {
+                    tx.prepare(
+                        "SELECT local_id, cloud_id FROM asset_links WHERE media_id = ?1 \
+                         ORDER BY local_id, variant",
+                    )?
+                    .query_map([m], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<(String, Option<String>)>>>()
+                    .map_err(gallery_db::Error::from)
+                })
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(links(p).await, [("L201".to_owned(), None)], "not absorbed");
+    let before = media_row(&app, p).await;
+    let v = phone
+        .sync(
+            &app,
+            json!({"assets": [{"local_id": "L201", "cloud_id": "C1"}]}),
+        )
+        .await;
+    assert_eq!(outcomes(&v), ["applied"], "{v}");
+    let v = phone
+        .sync(
+            &app,
+            json!({"assets": [{"local_id": "L201-new", "replaces_local_id": "L201"}]}),
+        )
+        .await;
+    assert_eq!(outcomes(&v), ["applied"], "{v}");
+    assert_eq!(
+        links(p).await,
+        [("L201".to_owned(), None)],
+        "frozen rows stay"
+    );
+    assert!(
+        links(k)
+            .await
+            .contains(&("L201-new".to_owned(), Some("C1".to_owned()))),
+        "{:?}",
+        links(k).await
+    );
+    assert_eq!(media_row(&app, p).await, before);
+}

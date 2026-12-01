@@ -70,6 +70,11 @@ function knownMedia(sha) {
 }
 
 /** The mutating upload requests seen (tests read it). */
+/** Whether `id` is an item an upload of this mock created. */
+export function knowsMedia(id) {
+  return Object.values(load().known).includes(Number(id));
+}
+
 export function uploadLog() {
   return load().log.slice();
 }

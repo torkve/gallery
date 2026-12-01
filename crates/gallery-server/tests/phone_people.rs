@@ -184,12 +184,12 @@ async fn album_link_confirms_single_faces() {
     let app = app();
     let state = app.state();
     let root = state.config().library.roots[0].clone();
-    let (single, double, foreign) = state
+    let (single, double, foreign, hidden) = state
         .db()
         .write(move |tx| -> Result<_, gallery_db::Error> {
             let root_id = ensure_root(tx, Path::new(&root), RootKind::Library, TEST_NOW).unwrap();
             let mut ids = Vec::new();
-            for (i, name) in ["s.jpg", "d.jpg", "f.jpg"].iter().enumerate() {
+            for (i, name) in ["s.jpg", "d.jpg", "f.jpg", "h.jpg"].iter().enumerate() {
                 let m = MediaFixture::new(root_id, *name).insert(tx, TEST_NOW).unwrap();
                 tx.execute(
                     "INSERT INTO asset_links (device_id, local_id, variant, media_id, created_at, updated_at) \
@@ -202,7 +202,7 @@ async fn album_link_confirms_single_faces() {
                 "INSERT INTO sync_albums (device_id, album_key, name, updated_at) VALUES (1, 'id:ALB', 'Маша', 1)",
                 [],
             )?;
-            for i in 0..3 {
+            for i in 0..4 {
                 tx.execute(
                     "INSERT INTO asset_link_albums (device_id, local_id, album_key, created_at) VALUES (1, ?1, 'id:ALB', 1)",
                     [format!("L{i}")],
@@ -219,12 +219,15 @@ async fn album_link_confirms_single_faces() {
             face(2, ids[1], None, "detected")?;
             face(3, ids[1], None, "detected")?;
             face(4, ids[2], Some(2), "confirmed")?;
+            // A hidden photo with a single face: left out.
+            face(5, ids[3], None, "detected")?;
+            tx.execute("UPDATE media SET hidden = 1 WHERE id = ?1", [ids[3]])?;
             tx.execute(
                 "INSERT INTO person_links (person_id, source, external_id, device_id, label, created_at) \
                  VALUES (1, 'album', 'ALB', 1, 'Маша', 1)",
                 [],
             )?;
-            Ok((ids[0], ids[1], ids[2]))
+            Ok((ids[0], ids[1], ids[2], ids[3]))
         })
         .await
         .unwrap();
@@ -254,6 +257,11 @@ async fn album_link_confirms_single_faces() {
         rows[3],
         (4, Some(2), "confirmed".into()),
         "{foreign}: another person's confirmed face stays"
+    );
+    assert_eq!(
+        rows[4],
+        (5, None, "detected".into()),
+        "{hidden}: a hidden photo is left out"
     );
     // Idempotent.
     let n = state

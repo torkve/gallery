@@ -114,22 +114,41 @@ fn link_media(conn: &Connection, device: DeviceId, local_id: &str) -> Result<Vec
     Ok(v)
 }
 
+/// The media linked under `local_id` that are out of `device`'s reach
+/// ([`authority::frozen_for`]): their link rows are not touched by its deltas.
+fn frozen_links(conn: &Connection, device: DeviceId, local_id: &str) -> Result<Vec<MediaId>> {
+    let mut out = Vec::new();
+    for m in link_media(conn, device, local_id)? {
+        if authority::frozen_for(conn, device, m)? {
+            out.push(m);
+        }
+    }
+    Ok(out)
+}
+
 /// Moves every link record of `old` to `new` (amendment 7: a MediaStore rebuild or a
-/// library restore gave the asset a new local id).
+/// library restore gave the asset a new local id) — except the resource links to the
+/// media in `stay` (items out of the device's reach), which keep the old id. The link
+/// state and album memberships move with the rest.
 pub fn rekey(
     conn: &Connection,
     device: DeviceId,
     old: &str,
     new: &str,
+    stay: &[MediaId],
     now: Timestamp,
 ) -> Result<Rekey> {
     if old == new {
         return Ok(Rekey::Nothing);
     }
-    let from = link_media(conn, device, old)?;
+    let from: Vec<MediaId> = link_media(conn, device, old)?
+        .into_iter()
+        .filter(|m| !stay.contains(m))
+        .collect();
     if from.is_empty() {
         return Ok(Rekey::Nothing);
     }
+    let stay = serde_json::to_string(stay)?;
     let to = link_media(conn, device, new)?;
     if !to.is_empty() && to.iter().any(|m| !from.contains(m)) {
         return Ok(Rekey::Conflict);
@@ -139,12 +158,15 @@ pub fn rekey(
     super::links::merge_rekeyed_state(conn, device, old, new, now)?;
     // Rows the new id already has win (same media by the check above).
     conn.execute(
-        "UPDATE OR IGNORE asset_links SET local_id = ?3, updated_at = ?4 WHERE device_id = ?1 AND local_id = ?2",
-        params![device, old, new, now],
+        "UPDATE OR IGNORE asset_links SET local_id = ?3, updated_at = ?4 \
+         WHERE device_id = ?1 AND local_id = ?2 \
+           AND media_id NOT IN (SELECT value FROM json_each(?5))",
+        params![device, old, new, now, stay],
     )?;
     conn.execute(
-        "DELETE FROM asset_links WHERE device_id = ?1 AND local_id = ?2",
-        params![device, old],
+        "DELETE FROM asset_links WHERE device_id = ?1 AND local_id = ?2 \
+           AND media_id NOT IN (SELECT value FROM json_each(?3))",
+        params![device, old, stay],
     )?;
     conn.execute(
         "UPDATE OR IGNORE asset_link_albums SET local_id = ?3 WHERE device_id = ?1 AND local_id = ?2",
@@ -196,7 +218,44 @@ fn audit_deletion(
 
 /// Applies one validated item. `delete_allowed` is false for deletions past the
 /// per-call cap.
+///
+/// An item an administrator (or the import) hid is out of reach of a device whose user
+/// is not an administrator ([`authority::frozen_for`]): checked first, before the
+/// deletion cap and the re-key change anything. The device that created it is answered
+/// `unchanged` (with its id); any other device gets exactly the answer a visible item
+/// would get, but nothing is written (the item is probed in a savepoint that is rolled
+/// back), so its answers tell nothing about the item being hidden.
 pub fn apply(
+    conn: &Connection,
+    ctx: &Ctx<'_>,
+    item: &AssetDelta,
+    delete_allowed: bool,
+    now: Timestamp,
+) -> Result<AssetResult> {
+    let target = match linked_media(conn, ctx.device, &item.local_id)? {
+        Some(m) => Some(m),
+        None => match item.replaces_local_id.as_deref() {
+            Some(old) => linked_media(conn, ctx.device, old)?,
+            None => None,
+        },
+    };
+    if let Some(m) = target
+        && !ctx.vis.sees_hidden()
+        && authority::hidden_locked(conn, m)?
+    {
+        if authority::created_by(conn, ctx.device, m)? {
+            return Ok(result(item, AssetOutcome::Unchanged, Some(m)));
+        }
+        conn.execute_batch("SAVEPOINT frozen_probe")?;
+        let probe = apply_reachable(conn, ctx, item, delete_allowed, now);
+        conn.execute_batch("ROLLBACK TO frozen_probe; RELEASE frozen_probe")?;
+        return probe;
+    }
+    apply_reachable(conn, ctx, item, delete_allowed, now)
+}
+
+/// [`apply`] for an item within the device's reach.
+fn apply_reachable(
     conn: &Connection,
     ctx: &Ctx<'_>,
     item: &AssetDelta,
@@ -225,7 +284,9 @@ pub fn apply(
         });
     }
     if let Some(old) = item.replaces_local_id.as_deref() {
-        match rekey(conn, device, old, &item.local_id, now)? {
+        // The links to items out of the device's reach keep the old id.
+        let stay = frozen_links(conn, device, old)?;
+        match rekey(conn, device, old, &item.local_id, &stay, now)? {
             Rekey::Moved => changed = true,
             Rekey::Nothing => {}
             Rekey::Conflict => return Ok(rejected(item, AssetRejection::RekeyConflict)),
@@ -266,9 +327,12 @@ pub fn apply(
     let mut st: LinkState = links::state(conn, device, &item.local_id)?;
     let st_before = st.clone();
     if let Some(cid) = item.cloud_id.as_deref() {
+        // Not on the resource links to items out of the device's reach.
+        let stay = serde_json::to_string(&frozen_links(conn, device, &item.local_id)?)?;
         changed |= conn.execute(
-            "UPDATE asset_links SET cloud_id = ?3 WHERE device_id = ?1 AND local_id = ?2 AND cloud_id IS NOT ?3",
-            params![device, item.local_id, cid],
+            "UPDATE asset_links SET cloud_id = ?3 WHERE device_id = ?1 AND local_id = ?2 \
+               AND cloud_id IS NOT ?3 AND media_id NOT IN (SELECT value FROM json_each(?4))",
+            params![device, item.local_id, cid, stay],
         )? > 0;
     }
     match item.favorite {
@@ -314,9 +378,13 @@ pub fn apply(
         .hidden
         .filter(|h| owner && (*h || ctx.vis.sees_hidden()))
     {
+        // An administrator's device hides for good (`hidden_locked`, as in the web UI),
+        // also an item a phone hid already; anybody else's phone hiding its own item
+        // does not lock it.
         dirty |= conn.execute(
-            "UPDATE media SET hidden = ?2 WHERE id = ?1 AND hidden <> ?2",
-            params![media, h],
+            "UPDATE media SET hidden = ?2, hidden_locked = ?3 \
+             WHERE id = ?1 AND (hidden <> ?2 OR hidden_locked <> ?3)",
+            params![media, h, h && ctx.vis.sees_hidden()],
         )? > 0;
     }
     if let Some(e) = item.edited.filter(|_| owner) {
@@ -403,8 +471,9 @@ pub fn apply(
         changed = true;
     }
     if dirty {
-        // Hiding by the phone shows in the change feed as that transition.
-        crate::media::record_hidden_updates(conn, &[(media.0, was_hidden)], now)?;
+        // Hiding by the phone shows in the change feed as that transition. Places are
+        // announced once the whole chunk is applied (`SyncService`), not per item.
+        gallery_db::changelog::record_media_updates(conn, &[(media.0, was_hidden)], now)?;
     }
     if not_owner {
         return Ok(AssetResult {

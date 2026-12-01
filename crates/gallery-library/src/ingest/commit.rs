@@ -189,6 +189,7 @@ pub fn commit(
         // resource's facts are applied, so the link keeps owning what it asserts.
         absorb_after_original(conn, cfg, plan, m, now)?;
         record_facts(conn, cfg, plan, m, LinkKind::Existing, now)?;
+        crate::geo::places::announce_listed(conn, &[m], now)?;
         finish_upload(conn, plan, "duplicate", m, now)?;
         delete_journal(conn, target)?;
         return Ok(Committed::Duplicate(m));
@@ -212,6 +213,9 @@ pub fn commit(
         }
         None => plan,
     };
+    // A further resource of an item an administrator hid attaches as for any item of
+    // the device: its bytes are kept. Only the item's metadata is out of a non-admin
+    // device's reach (`record_link_facts` ignores this upload's facts).
     let (media, kind) = match attach_target(conn, plan)? {
         Some(m) => {
             attach(conn, cfg, plan, target, m, now)?;
@@ -221,6 +225,8 @@ pub fn commit(
     };
     record_link(conn, cfg, plan, media, now)?;
     record_facts(conn, cfg, plan, media, kind, now)?;
+    // After every fact: the item's places may be listed now.
+    crate::geo::places::announce_listed(conn, &[media], now)?;
     finish_upload(conn, plan, "imported", media, now)?;
     delete_journal(conn, target)?;
     Ok(Committed::Imported(media))
@@ -500,8 +506,9 @@ pub fn absorb_provisional(
     known: MediaId,
     now: Timestamp,
 ) -> IngestResult<Vec<MediaId>> {
-    use crate::sync::authority::created_by;
-    if !created_by(conn, device, known)? {
+    use crate::sync::authority::{created_by, frozen_for};
+    // A hidden original is out of reach of a non-admin device: nothing joins it.
+    if !created_by(conn, device, known)? || frozen_for(conn, device, known)? {
         return Ok(Vec::new());
     }
     let candidates: Vec<MediaId> = conn
@@ -538,14 +545,22 @@ fn absorb_one(
     if !crate::sync::authority::created_by(conn, device, p)? {
         return Ok(false);
     }
-    let (trashed, foreign_or_original): (bool, bool) = conn.query_row(
+    let (trashed, foreign_or_original, across_hidden): (bool, bool, bool) = conn.query_row(
         "SELECT (SELECT trashed_at IS NOT NULL FROM media WHERE id = ?1), \
                 EXISTS (SELECT 1 FROM asset_links WHERE media_id = ?1 \
-                        AND (device_id <> ?2 OR variant = 'original'))",
-        params![p, device],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+                        AND (device_id <> ?2 OR variant = 'original')), \
+                (SELECT hidden FROM media WHERE id = ?1) \
+                    IS NOT (SELECT hidden FROM media WHERE id = ?3)",
+        params![p, device, known],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    if trashed || foreign_or_original {
+    // Never merged across the visibility boundary (a hidden item's content must not
+    // become visible, nor a visible item's disappear), nor out of the device's reach.
+    if trashed
+        || foreign_or_original
+        || across_hidden
+        || crate::sync::authority::frozen_for(conn, device, p)?
+    {
         return Ok(false);
     }
     let Some(variant) = provisional_variant(conn, device, p)? else {
@@ -745,17 +760,34 @@ fn live_photo_still(conn: &Connection, plan: &ImportPlan) -> IngestResult<Option
     {
         return Ok(None);
     }
+    // A hidden still does not exist for an uploader who is not an administrator.
     Ok(conn
         .query_row(
             "SELECT id FROM media m WHERE content_id = ?1 AND kind = 'photo' \
-               AND trashed_at IS NULL \
+               AND trashed_at IS NULL AND (?2 OR hidden = 0) \
                AND NOT EXISTS (SELECT 1 FROM media_files f \
                     WHERE f.media_id = m.id AND f.role = 'live_movie') \
              ORDER BY id LIMIT 1",
-            [cid],
+            params![cid, uploader_sees_hidden(conn, plan)?],
             |r| r.get(0),
         )
         .optional()?)
+}
+
+/// Whether the uploader of `plan` sees hidden items: an administrator, or the CLI and
+/// the reconcile job. A user who is gone does not.
+fn uploader_sees_hidden(conn: &Connection, plan: &ImportPlan) -> IngestResult<bool> {
+    Ok(match &plan.origin {
+        crate::ingest::plan::Origin::Upload { user_id, .. } => conn
+            .query_row(
+                "SELECT 1 FROM users WHERE id = ?1 AND role = 'admin'",
+                [user_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some(),
+        _ => true,
+    })
 }
 
 /// The existing item a resource belongs to: `attach_to` (web), or another resource of
@@ -779,8 +811,16 @@ fn attach_candidate(conn: &Connection, plan: &ImportPlan) -> IngestResult<Option
     if plan.role != ResourceRole::Original
         && let Some(m) = plan.attach_to
     {
+        // For a browser upload of a user who is not an administrator a hidden item does
+        // not exist. A device's own items, hidden or not, are its to attach to
+        // (`attach_target` checks that it created them).
+        let reaches_hidden = device_of(plan).is_some() || uploader_sees_hidden(conn, plan)?;
         let exists = conn
-            .query_row("SELECT 1 FROM media WHERE id = ?1", [m], |_| Ok(()))
+            .query_row(
+                "SELECT 1 FROM media WHERE id = ?1 AND (?2 OR hidden = 0)",
+                params![m, reaches_hidden],
+                |_| Ok(()),
+            )
             .optional()?
             .is_some();
         if exists {
@@ -936,6 +976,11 @@ fn insert_new(
             "UPDATE media SET content_id = ?2 WHERE id = ?1",
             params![id, cid],
         )?;
+    }
+    // Arriving hidden from an administrator (or the CLI): locked, as if hidden in the
+    // web UI. A non-admin's phone does not lock its own upload.
+    if plan.hidden && uploader_sees_hidden(conn, plan)? {
+        conn.execute("UPDATE media SET hidden_locked = 1 WHERE id = ?1", [id])?;
     }
     // An upload that arrives hidden is the administrators' business.
     let scope = gallery_db::changelog::media_scope(conn, id.0)?;

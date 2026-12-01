@@ -5191,7 +5191,7 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
         "boolean",
         "null"
       ],
-      "description": "Hidden state. Only on items the device created; `false` (unhide) applies only\nwhen the device's user is an administrator, otherwise it is ignored and the\noutcome follows the item's other fields."
+      "description": "Hidden state. Only on items the device created; `false` (unhide) applies only\nwhen the device's user is an administrator. Once an administrator (or the\nShotwell import) hid an item, a device whose user is not an administrator\nchanges nothing of it: the creating device's whole delta is ignored and reported\n`unchanged`; any other device gets the answer a visible item would get, but\nnothing is written."
     },
     "albums": {
       "type": [

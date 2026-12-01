@@ -1197,6 +1197,8 @@ fn a_new_ancestor_shared_with_a_hidden_only_place_is_public() {
             params![v, visible_place],
         )
         .unwrap();
+        // The places so far were announced when their items arrived.
+        conn.execute("UPDATE places SET announced = 1", []).unwrap();
         let seq = head(&conn);
         places::refresh_places(&conn, &v2, NOW).unwrap();
         assert_eq!(
@@ -1240,6 +1242,13 @@ fn a_division_adopted_by_a_visible_city_is_announced() {
     )
     .unwrap();
     let north = place_by_geoname(&conn, 200);
+    // The visible item's places were announced when it arrived; the division and Alpha
+    // (hidden items only) were not.
+    conn.execute(
+        "UPDATE places SET announced = 1 WHERE id IN (?1, ?2)",
+        params![beta, place_by_geoname(&conn, 100)],
+    )
+    .unwrap();
     let seq = head(&conn);
     places::refresh_places(&conn, &v2, NOW).unwrap();
     assert_eq!(announced(&conn, seq), vec![north]);
@@ -1284,11 +1293,70 @@ fn a_place_is_announced_when_it_gets_its_first_visible_item() {
     };
     media::update(&conn, h, &r, &tz(), gallery_types::Visibility::All, NOW).unwrap();
     assert_eq!(announced(&conn, seq).first(), Some(&paris.0));
-    // Trashing and restoring it announces it again (it answered 404 meanwhile).
+    // A place is announced once: trashing and restoring it (it answered 404 meanwhile)
+    // announces nothing new.
     media::trash(&conn, &[h], gallery_types::Visibility::All, NOW).unwrap();
     let seq = head(&conn);
     media::restore(&conn, &[h], gallery_types::Visibility::All, NOW).unwrap();
-    assert_eq!(announced(&conn, seq).first(), Some(&paris.0));
+    assert!(announced(&conn, seq).is_empty());
+}
+
+/// Unhiding and relocating in one PATCH announces each place of the new chain once.
+#[test]
+fn unhide_and_relocate_announce_each_place_once() {
+    let (conn, root) = conn();
+    let h = photo(&conn, root, "h.jpg", None);
+    conn.execute("UPDATE media SET hidden = 1 WHERE id = ?1", [h])
+        .unwrap();
+    let seq = head(&conn);
+    let r = UpdateMediaRequest {
+        hidden: Some(false),
+        location: Some(Some(PARIS)),
+        ..UpdateMediaRequest::default()
+    };
+    media::update(&conn, h, &r, &tz(), gallery_types::Visibility::All, NOW).unwrap();
+    let chain = announced(&conn, seq);
+    let mut unique = chain.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), chain.len(), "announced twice: {chain:?}");
+    assert_eq!(chain.first(), Some(&place_id(&conn, h).unwrap().0));
+    assert!(chain.len() >= 2, "{chain:?}");
+}
+
+/// Moving the only visible item between two cities of one division announces only the
+/// new city: the division and the country were announced already.
+#[test]
+fn a_move_between_sibling_cities_announces_only_the_new_city() {
+    let (conn, root) = conn();
+    let khimki = GeoPoint {
+        lat: 55.8970,
+        lon: 37.4297,
+        alt: None,
+    };
+    let podolsk = GeoPoint {
+        lat: 55.4242,
+        lon: 37.5547,
+        alt: None,
+    };
+    let v = photo(&conn, root, "v.jpg", None);
+    set_location(&conn, v, Some(khimki));
+    let first = place_id(&conn, v).unwrap();
+    let division = |p: PlaceId| -> Option<i64> {
+        conn.query_row(
+            "SELECT admin1_id FROM geo_places WHERE place_id = ?1",
+            [p],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let seq = head(&conn);
+    set_location(&conn, v, Some(podolsk));
+    let second = place_id(&conn, v).unwrap();
+    assert_ne!(first, second);
+    assert!(division(first).is_some());
+    assert_eq!(division(first), division(second), "sibling cities");
+    assert_eq!(announced(&conn, seq), vec![second.0]);
 }
 
 fn conn_fresh() -> (Connection, gallery_types::RootId) {

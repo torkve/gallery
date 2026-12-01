@@ -775,9 +775,9 @@ fn insert_media(
         "INSERT INTO media (kind, root_id, rel_path, file_name, size, md5, format, width, height, \
              orientation, duration_ms, taken_utc, taken_local, file_mtime, imported_at, \
              import_roll_id, event_id, title, comment, rating, flagged, trashed_at, offline, \
-             lat, lon, location_source, shotwell_kind, shotwell_id, hidden) \
+             lat, lon, location_source, shotwell_kind, shotwell_id, hidden, hidden_locked) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-             ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)",
+             ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?29)",
     )?
     .execute(params![
         r.kind,
@@ -871,10 +871,6 @@ fn apply_fields(
                     "UPDATE media SET trashed_at = ?2 WHERE id = ?1",
                     params![id, r.trashed.then_some(s.now)],
                 )?;
-                if !r.trashed {
-                    // Out of the trash: its place may become listed again.
-                    crate::geo::places::announce_listed(tx, &[id], s.now)?;
-                }
             }
             "edits" => {
                 tx.execute(
@@ -897,8 +893,15 @@ fn apply_fields(
                 )?;
                 bump = true;
             }
+            // Hidden by the import: locked like an administrator's hiding.
+            "hidden" => {
+                tx.execute(
+                    "UPDATE media SET hidden = ?2, hidden_locked = ?2 WHERE id = ?1",
+                    params![id, r.hidden],
+                )?;
+            }
             col @ ("imported_at" | "roll" | "event" | "title" | "comment" | "rating"
-            | "flagged" | "hidden") => {
+            | "flagged") => {
                 let column = match col {
                     "roll" => "import_roll_id",
                     "event" => "event_id",
@@ -1068,6 +1071,9 @@ fn place(
             }
         }
     }
+    // Every merged field (location, hidden, trash) is applied: the item's places may be
+    // listed now.
+    crate::geo::places::announce_listed(tx, &[media_id], s.now)?;
     Ok(Some(media_id))
 }
 

@@ -664,6 +664,30 @@ fields of the same item are still applied, and the refusal is final (it does not
 back the cursor). Deletions of such items are `ignored`. Results for merely linked
 items carry no `media_id`.
 
+**Hidden items.** Hidden items exist only for administrators. Once an administrator
+hid an item (in the web UI, from an administrator's device — also an asset it uploads
+hidden, or an item a phone had hidden already —, or by the Shotwell import; the
+upgrade to this behaviour counts every item hidden before it as hidden by an
+administrator), a device whose user is not an administrator changes nothing of it —
+not even an item its own upload created: for the creating device every field of its delta (deletion
+included, also past the deletion cap, and a re-key) is ignored and the outcome is
+`unchanged` (with the `media_id` the device is told anyway); any other device gets
+exactly the answer a visible item would get (`rejected`/`not_owner`, `ignored`,
+`applied`, …), but nothing is written. What is frozen is the item's metadata and
+state, never bytes: a further resource the device uploads for it (`resource_role`
+`edited`, `live_movie`, `alternate`, also the original of a provisional item) is stored
+and attached as for any item of the device, with the normal answer, but none of that
+upload's `client_meta` facts apply. A re-key moves the asset's link rows to the new
+local id except those to a frozen item, which keep the old id (later deltas under the
+new local id alone answer `not_linked` for it); a `cloud_id` is not recorded on them
+either. The `client_meta` of a `known` link to it is not applied; a link moved to
+or away from it changes none of its tags, events, favourite or flag. An item the
+device's own phone hid (`hidden: true`, or an asset that arrived hidden under the
+`upload_hidden` rule) stays within its reach — further resources attach, deltas apply —
+except that it cannot unhide it, until an administrator hides it too. A provisional item never joins an item on the other
+side of the visibility boundary. Upload answers keep telling the creating device its
+own item's id. An administrator's device is unaffected.
+
 Per item, in this order:
 
 1. `replaces_local_id`: the asset got a new local id (Android MediaStore
@@ -704,8 +728,8 @@ Per item, in this order:
      device stays).
    - `hidden: true` hides the item. `hidden: false` unhides it only when the device's
      user is an administrator (hidden items exist only for administrators); from
-     anybody else's device it is ignored, and the item's outcome follows its other
-     fields (`unchanged` when there are none).
+     anybody else's device it is ignored; an item an administrator hid is out of
+     that device's reach altogether (see "Hidden items" above).
    - `edited: false` means the phone reverted the edit: the server renders the
      original again (the `edited` file is kept); `edited: true` shows the newest
      `edited` file again. A new or changed edit is an upload with

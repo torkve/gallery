@@ -200,7 +200,8 @@ The check is a middleware on `/api/v1` (`gallery-server/auth.rs`):
   updates and deletion, and event, person and place changes caused only by hidden
   media; an event's entry is restricted per event, by the items that changed it; a
   place's own insert is restricted, and the place is announced with a public `insert`
-  when it becomes listed, i.e. gets its first visible item), showing
+  once, when it first gets a visible item, after every field of that change is
+  applied), showing
   the moment an item becomes hidden as its `delete` and the moment it becomes visible
   again as an `insert`. Hiding by `PATCH /media/{id}` or the bulk `set_hidden` writes
   exactly the entries the deletion of a visible item writes, in the same order and
@@ -346,7 +347,7 @@ device's.
 
 | What | Item created by this device | Item only linked by this device (`known`/`duplicate`) | Item not linked by this device |
 |---|---|---|---|
-| `hidden`, `edited` (revert / re-apply), `burst_id`, `taken_at`, `location` via `/sync/assets` | yes (`hidden: false` only when the device's user is an admin; otherwise ignored) | refused: outcome `rejected`, reason `not_owner` (final; the link's own fields of the item still apply) | `not_linked` |
+| `hidden`, `edited` (revert / re-apply), `burst_id`, `taken_at`, `location` via `/sync/assets` | yes, while the item is visible or the device's user is an admin (see below) | refused: outcome `rejected`, reason `not_owner` (final; the link's own fields of the item still apply) | `not_linked` |
 | `hidden: true` / `burst_id` in `client_meta` of a `known`/`duplicate` link | applied (never lowered) | ignored | — |
 | Album memberships of its link (`albums`, `album_ids`) and the tag attachments they claimed (`sync_tag_claims`) | yes | yes | `not_linked` |
 | Moving the item into / out of an album event (`album_mapping = "event"`) | yes | no (membership recorded only) | — |
@@ -356,6 +357,23 @@ device's.
 | Attach further resources (`edited`, `live_movie`, `alternate`, `attach_to`) | yes | no: the resource becomes a separate item of this device | no (same) |
 | Propagated deletion (moves to trash; needs `sync.propagate_deletions`, the app's opt-in, ≤ `max_deletions_per_call`) | yes, if no other device links the item | `ignored` | `not_linked` |
 | Told the item's `media_id` | yes | no (see below) | — |
+
+**Hidden items** override this table: once an admin hid an item (web UI, an admin's
+device — also an asset it uploads hidden or an item a phone had hidden already —, or
+the Shotwell import: `media.hidden_locked`; the upgrade locks every item hidden before
+it), a device whose user is not an
+admin changes none of its metadata or state, whichever column applies — the creating device's deltas
+(deletion included) are ignored and reported `unchanged`; any other device gets the
+answer a visible item would get, computed in a savepoint that is rolled back; a further
+resource for it is stored and attached as usual (bytes are never refused; the upload's
+`client_meta` facts are ignored); a re-key or `cloud_id` leaves its link rows as they
+are; the `client_meta` of a
+link to it is not applied; a link re-pointed to or away from it changes none of its
+tags, events, favourite or flag. An item a non-admin's own phone hid (or that arrived
+hidden under `upload_hidden`) stays within that phone's reach, except that it cannot be
+unhidden, until an admin hides it too; a provisional item is never merged across the visibility boundary. The
+creating device keeps being told its own item's id. Browser uploads of a non-admin
+treat a hidden item as absent (`attach_to`, Live Photo pairing by content id).
 
 Browser sessions and `library` devices are not restricted by this table (they act
 with their role through the library routes).
@@ -401,8 +419,10 @@ revoked in Settings → Paired devices:
 
 - upload new photos into the library (the thief's pictures appear in your timeline);
 - learn whether content it has a copy of exists in the library (no id, no metadata);
-- on items it uploaded itself: hide them (unhide only if its user is an admin), change
-  capture time, location, edited state, burst grouping, album tags and favourite;
+- on items it uploaded itself, unless an admin hid them: hide them, change capture
+  time, location, edited state, burst grouping, album tags and favourite (once an admin
+  hid an item, a phone whose user is not an admin changes none of its metadata any
+  more, though further resources it uploads for it are still stored);
 - on content it can present the bytes of: add album tags under `Albums/`, raise the
   favourite mapping (rating 5 or the flag) and the picked-frame flag — and undo only
   those claims of its own;

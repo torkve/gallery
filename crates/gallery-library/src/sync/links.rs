@@ -200,6 +200,10 @@ pub fn held_elsewhere(
 ///   already holds the value there, else dropped — the value is someone else's);
 /// * the Live Photo and burst ids stay in the link's state; the burst group reaches
 ///   `new` only when this device created it.
+///
+/// A side out of the device's reach ([`super::authority::frozen_for`]: an item an
+/// administrator hid) is not written: the link and its state still move, but the
+/// frozen item keeps its tags, event, favourite, flag and burst group as they are.
 #[allow(clippy::too_many_arguments)]
 pub fn relinked(
     conn: &Connection,
@@ -227,6 +231,8 @@ pub fn relinked(
         // was not absorbed): its memberships and assertions keep applying there.
         return Ok(());
     }
+    let old_frozen = super::authority::frozen_for(conn, device, old)?;
+    let new_frozen = super::authority::frozen_for(conn, device, new)?;
     let mut old_changed = false;
     let mut new_changed = false;
     // Album memberships (tag mode: `tag_id` set).
@@ -243,8 +249,12 @@ pub fn relinked(
     };
     for (_, _, tag) in &memberships {
         if let Some(t) = tag {
-            new_changed |= albums::attach_claimed(conn, new, *t, now)?;
-            old_changed |= albums::release_claim(conn, old, *t, now)?;
+            if !new_frozen {
+                new_changed |= albums::attach_claimed(conn, new, *t, now)?;
+            }
+            if !old_frozen {
+                old_changed |= albums::release_claim(conn, old, *t, now)?;
+            }
         }
     }
     // Event mode: leave the album event this link placed `old` in, then place `new`.
@@ -263,7 +273,7 @@ pub fn relinked(
             })
             .optional()?
             .flatten();
-        if current == Some(p) {
+        if current == Some(p) && !old_frozen {
             crate::events::move_media(conn, &[old], None, gallery_types::Visibility::All, now)?;
             crate::events::assign_auto_event(conn, old, events, now)?;
             old_changed = true;
@@ -276,6 +286,7 @@ pub fn relinked(
     }
     if mapping.album_mapping == gallery_types::api::sync::AlbumMapping::Event
         && !memberships.is_empty()
+        && !new_frozen
     {
         let list: Vec<Album> = memberships
             .iter()
@@ -292,10 +303,15 @@ pub fn relinked(
     let none = LinkState::default();
     let fav = mapping.favorite;
     if st.favorite_set {
-        if !held_elsewhere(conn, fav, old, device, local_id, &none, Assertion::Favorite)? {
+        if !old_frozen
+            && !held_elsewhere(conn, fav, old, device, local_id, &none, Assertion::Favorite)?
+        {
             old_changed |= lower_favorite(conn, fav, old)?;
         }
-        if raise_favorite(conn, fav, new)? {
+        if new_frozen {
+            // Not asserted on an item out of reach.
+            st.favorite_set = false;
+        } else if raise_favorite(conn, fav, new)? {
             new_changed = true;
         } else {
             st.favorite_set =
@@ -303,21 +319,26 @@ pub fn relinked(
         }
     }
     if st.burst_flagged {
-        if !held_elsewhere(
-            conn,
-            fav,
-            old,
-            device,
-            local_id,
-            &none,
-            Assertion::BurstPicked,
-        )? {
+        if !old_frozen
+            && !held_elsewhere(
+                conn,
+                fav,
+                old,
+                device,
+                local_id,
+                &none,
+                Assertion::BurstPicked,
+            )?
+        {
             old_changed |= conn.execute(
                 "UPDATE media SET flagged = 0 WHERE id = ?1 AND flagged = 1",
                 [old],
             )? > 0;
         }
-        if conn.execute(
+        if new_frozen {
+            // Not asserted on an item out of reach.
+            st.burst_flagged = false;
+        } else if conn.execute(
             "UPDATE media SET flagged = 1 WHERE id = ?1 AND flagged = 0",
             [new],
         )? > 0
@@ -339,6 +360,7 @@ pub fn relinked(
         }
     }
     if let Some(b) = st.burst_id.as_deref()
+        && !new_frozen
         && super::authority::created_by(conn, device, new)?
     {
         new_changed |= conn.execute(
@@ -436,6 +458,12 @@ pub fn record_link_facts(
     kind: LinkKind,
     now: Timestamp,
 ) -> Result<()> {
+    // A hidden item is out of a non-admin device's reach, even one it created: its
+    // facts are ignored. (Those of an upload that just created the item, hidden by the
+    // `upload_hidden` rule, still apply.)
+    if kind != LinkKind::Created && super::authority::frozen_for(conn, device, media)? {
+        return Ok(());
+    }
     // Hiding by `client_meta` shows in the change feed as that transition.
     let was_hidden = gallery_db::changelog::media_hidden(conn, media.0)?;
     // An upload without albums leaves the link's memberships alone (a further
@@ -494,8 +522,11 @@ pub fn record_link_facts(
             if owner
                 && facts.hidden == Some(true)
                 && conn.execute(
-                    "UPDATE media SET hidden = 1 WHERE id = ?1 AND hidden = 0",
-                    [media],
+                    // Hidden by an administrator's device: locked, as in the web UI (also
+                    // an item a phone hid already).
+                    "UPDATE media SET hidden = 1, hidden_locked = ?2 \
+                     WHERE id = ?1 AND (hidden = 0 OR hidden_locked < ?2)",
+                    params![media, super::authority::device_is_admin(conn, device)?],
                 )? > 0
             {
                 changed = true;

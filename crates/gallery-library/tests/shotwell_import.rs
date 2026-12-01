@@ -1412,6 +1412,39 @@ fn schema24_fixture_imports() {
     );
 }
 
+/// A Shotwell re-run that relocates an item and rejects it (so it is hidden) announces
+/// no place: the place is announced only once every merged field of the row is applied.
+#[test]
+fn a_relocated_and_rejected_item_announces_no_place() {
+    let env = Env::with(&[&fixture("schema24.sql"), &fixture("data24.sql")]);
+    env.import();
+    let conn = env.open();
+    let before: i64 = q(&conn, "SELECT coalesce(max(seq), 0) FROM change_log");
+    drop(conn);
+    env.shotwell(
+        "UPDATE PhotoTable SET gps_lat = 48.8534, gps_lon = 2.3488, rating = -1 WHERE id = 1;",
+    );
+    env.import_at(LATER);
+    let conn = env.open();
+    let p1 = media_id(&conn, "photo", 1);
+    let (hidden, place): (bool, Option<i64>) = conn
+        .query_row(
+            "SELECT hidden, place_id FROM media WHERE id = ?1",
+            [p1],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(hidden && place.is_some(), "relocated and hidden");
+    let announced: i64 = q(
+        &conn,
+        &format!(
+            "SELECT count(*) FROM change_log WHERE entity = 'place' AND op = 'insert' \
+             AND vis = 0 AND seq > {before}"
+        ),
+    );
+    assert_eq!(announced, 0);
+}
+
 #[test]
 fn large_generated_library_imports_in_bounded_time() {
     const N: i64 = 25_000;

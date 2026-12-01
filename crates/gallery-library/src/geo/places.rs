@@ -208,67 +208,71 @@ pub fn geocode_media(
              updated_at = excluded.updated_at",
         params![id, lat, lon, geocoder.dataset().version, now],
     )?;
-    if changed {
-        announce_listed(conn, &[id], now)?;
-    }
     Ok(changed)
 }
 
-/// Places become listed: records a public `insert` of every place in the chains of the
-/// places of `items` (the place, its division, its country) that no visible item other
-/// than `items` is at — the items just became visible members of them (located there,
-/// unhidden, restored from the trash, copied). Call it right after that change, in the
-/// same transaction, with every item the change made visible; items that are hidden,
-/// trashed or not placed are ignored. A place stays recorded for administrators only
-/// until then ([`upsert`]), and answers `404` once no visible item is there any more
-/// (no entry is recorded for that).
+/// Announces the places of `items`: for each item that is visible, not trashed and
+/// placed, every place of its chain (the place, its division, its country) not
+/// announced yet gets a public `insert` and is marked announced (`places.announced`).
+/// A place is created recorded for administrators only ([`upsert`]) and is announced
+/// once, when it first has a visible item; one that has none any more answers `404`
+/// and lists again later without a new entry.
+///
+/// Idempotent: call it at the end of a mutation that can change an item's place,
+/// visibility or trash state — after all of the item's fields are applied — with every
+/// item it touched.
 pub(crate) fn announce_listed(conn: &Connection, items: &[MediaId], now: Timestamp) -> Result<()> {
-    let batch = serde_json::to_string(items)?;
-    let mut chain_stmt = conn.prepare_cached(
-        "SELECT m.place_id, g.admin1_id, g.country_id FROM media m \
-         LEFT JOIN geo_places g ON g.place_id = m.place_id \
-         WHERE m.id = ?1 AND m.hidden = 0 AND m.trashed_at IS NULL \
-           AND m.place_id IS NOT NULL",
+    let mut place_stmt = conn.prepare_cached(
+        "SELECT place_id FROM media WHERE id = ?1 AND hidden = 0 AND trashed_at IS NULL \
+           AND place_id IS NOT NULL",
     )?;
-    let mut others = conn.prepare_cached(
-        "SELECT EXISTS (SELECT 1 FROM media m LEFT JOIN geo_places g ON g.place_id = m.place_id \
-         WHERE m.id NOT IN (SELECT value FROM json_each(?2)) \
-           AND m.hidden = 0 AND m.trashed_at IS NULL \
-           AND (m.place_id = ?1 OR g.admin1_id = ?1 OR g.country_id = ?1))",
-    )?;
-    let mut appeared: Vec<PlaceId> = Vec::new();
     for id in items {
-        type Chain = (Option<PlaceId>, Option<PlaceId>, Option<PlaceId>);
-        let chain: Option<Chain> = chain_stmt
-            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .optional()?;
-        let Some((place, admin1, country)) = chain else {
+        let place: Option<PlaceId> = place_stmt.query_row([id], |r| r.get(0)).optional()?;
+        let Some(place) = place else {
             continue;
         };
-        for p in [place, admin1, country].into_iter().flatten() {
-            if appeared.contains(&p) {
-                continue;
-            }
-            let listed: bool = others.query_row(params![p, batch], |r| r.get(0))?;
-            if !listed {
-                appeared.push(p);
-            }
+        // Only a placed item needs the hierarchy (`geo_places`, geo namespace).
+        let ancestors: Option<(Option<PlaceId>, Option<PlaceId>)> = conn
+            .prepare_cached("SELECT admin1_id, country_id FROM geo_places WHERE place_id = ?1")?
+            .query_row([place], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let (admin1, country) = ancestors.unwrap_or((None, None));
+        announce_places(
+            conn,
+            [Some(place), admin1, country].into_iter().flatten(),
+            now,
+        )?;
+    }
+    Ok(())
+}
+
+/// Announces those of `places` not announced yet (see [`announce_listed`]).
+fn announce_places(
+    conn: &Connection,
+    places: impl IntoIterator<Item = PlaceId>,
+    now: Timestamp,
+) -> Result<()> {
+    let mut mark =
+        conn.prepare_cached("UPDATE places SET announced = 1 WHERE id = ?1 AND announced = 0")?;
+    for p in places {
+        if mark.execute([p])? > 0 {
+            gallery_db::changelog::record_change(
+                conn,
+                ChangeEntity::Place,
+                p.0,
+                ChangeOp::Insert,
+                ChangeScope::Public,
+                now,
+            )?;
         }
     }
-    gallery_db::changelog::record_changes(
-        conn,
-        ChangeEntity::Place,
-        appeared.iter().map(|p| p.0),
-        ChangeOp::Insert,
-        ChangeScope::Public,
-        now,
-    )?;
     Ok(())
 }
 
 /// [`geocode_media`] with the embedded geocoder, recording a `change_log` row when the
 /// place changed. For writers that change `media.lat/lon` outside the geo code
-/// (ingest, Shotwell mapping, phone sync): call it in the same transaction.
+/// (ingest, Shotwell mapping, phone sync): call it in the same transaction, and
+/// [`announce_listed`] once all of the item's fields are applied.
 pub fn assign_place(conn: &Connection, id: MediaId, now: Timestamp) -> Result<bool> {
     let changed = geocode_media(conn, Geocoder::embedded(), id, now)?;
     if changed {
@@ -687,22 +691,11 @@ pub fn refresh_places(conn: &Connection, data: &Dataset, now: Timestamp) -> Resu
             report.updated += 1;
         }
     }
-    // A new hierarchy can list a place that was not listed before (a division that a
-    // city with visible media now belongs to, created now or earlier for hidden media):
-    // it becomes listed, as in `announce_listed`.
-    let mut appeared: Vec<PlaceId> = listed_places(conn)?
-        .into_iter()
-        .filter(|p| !listed.contains(p))
-        .collect();
-    appeared.sort_unstable();
-    gallery_db::changelog::record_changes(
-        conn,
-        ChangeEntity::Place,
-        appeared.iter().map(|p| p.0),
-        ChangeOp::Insert,
-        ChangeScope::Public,
-        now,
-    )?;
+    // A new hierarchy can list a place not announced yet (a division that a city with
+    // visible media now belongs to, created now or earlier for hidden media).
+    let mut now_listed: Vec<PlaceId> = listed_places(conn)?.into_iter().collect();
+    now_listed.sort_unstable();
+    announce_places(conn, now_listed, now)?;
     conn.execute(
         "INSERT INTO settings (key, value_json, updated_at) VALUES (?1, ?2, ?3) \
          ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json, \

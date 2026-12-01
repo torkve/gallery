@@ -486,20 +486,17 @@ pub fn live_movie(conn: &Connection, id: MediaId) -> Result<Option<(MediaFileId,
 }
 
 /// Records updates of media items `(id, was_hidden)` that may have been hidden or
-/// unhidden ([`gallery_db::changelog::record_media_updates`]); an item that became
-/// visible again may make its place listed ([`crate::geo::places::announce_listed`]).
+/// unhidden ([`gallery_db::changelog::record_media_updates`]) and announces their
+/// places ([`crate::geo::places::announce_listed`]). Call it once all of the items'
+/// fields are applied.
 pub(crate) fn record_hidden_updates(
     conn: &Connection,
     items: &[(i64, bool)],
     now: Timestamp,
 ) -> Result<()> {
     gallery_db::changelog::record_media_updates(conn, items, now)?;
-    let unhidden: Vec<MediaId> = items
-        .iter()
-        .filter(|(_, was_hidden)| *was_hidden)
-        .map(|(id, _)| MediaId(*id))
-        .collect();
-    crate::geo::places::announce_listed(conn, &unhidden, now)
+    let ids: Vec<MediaId> = items.iter().map(|(id, _)| MediaId(*id)).collect();
+    crate::geo::places::announce_listed(conn, &ids, now)
 }
 
 /// Records updates of `ids` (each restricted to administrators while hidden).
@@ -680,10 +677,10 @@ pub fn update(
         )? > 0;
     }
     if let Some(hidden) = r.hidden {
-        changed |= conn.execute(
-            "UPDATE media SET hidden = ?2 WHERE id = ?1 AND hidden IS NOT ?2",
-            params![id, hidden],
-        )? > 0;
+        // Only administrators reach this: their hiding locks the item for non-admin
+        // devices (`hidden_locked`), also one already hidden by a phone; unhiding
+        // unlocks it.
+        changed |= set_hidden(conn, id, hidden)?;
     }
     if let Some(t) = &r.taken_at {
         let t = t.as_ref().map(|t| resolve_taken(t, tz)).transpose()?;
@@ -702,6 +699,18 @@ pub fn update(
         record_hidden_updates(conn, &[(id.0, was_hidden)], now)?;
     }
     Ok(())
+}
+
+/// Sets `hidden` as an administrator does (PATCH, bulk): hiding locks the item for
+/// non-admin devices (`hidden_locked`) — also an item already hidden by a phone, which
+/// counts as a change although its visibility stays — and unhiding unlocks it. Returns
+/// whether anything changed.
+fn set_hidden(conn: &Connection, id: MediaId, hidden: bool) -> Result<bool> {
+    Ok(conn.execute(
+        "UPDATE media SET hidden = ?2, hidden_locked = ?2 \
+         WHERE id = ?1 AND (hidden IS NOT ?2 OR hidden_locked IS NOT ?2)",
+        params![id, hidden],
+    )? > 0)
 }
 
 fn load_edits(conn: &Connection, id: MediaId) -> Result<(Orientation, Option<Edits>, u32)> {
@@ -1007,6 +1016,8 @@ pub fn bulk(
     }
     let (present, mut skipped) = split_existing(conn, ids, vis)?;
     let mut changed = Vec::new();
+    // Items `set_hidden` only locked: hidden already (by a phone), so no transition.
+    let mut lock_only = Vec::new();
     for id in present {
         let applied: Option<bool> = match op {
             BulkOp::SetRating { rating } => Some(set_rating(conn, id, *rating)?),
@@ -1016,12 +1027,13 @@ pub fn bulk(
                     params![id, flagged],
                 )? > 0,
             ),
-            BulkOp::SetHidden { hidden } => Some(
-                conn.execute(
-                    "UPDATE media SET hidden = ?2 WHERE id = ?1 AND hidden IS NOT ?2",
-                    params![id, hidden],
-                )? > 0,
-            ),
+            // Only administrators reach this (see `set_hidden`).
+            BulkOp::SetHidden { hidden } => {
+                if *hidden && gallery_db::changelog::media_hidden(conn, id.0)? {
+                    lock_only.push(id);
+                }
+                Some(set_hidden(conn, id, *hidden)?)
+            }
             BulkOp::SetTitle { .. } => Some(
                 conn.execute(
                     "UPDATE media SET title = ?2 WHERE id = ?1 AND title IS NOT ?2",
@@ -1074,13 +1086,19 @@ pub fn bulk(
         }
     }
     match op {
-        // Each changed item went from `!hidden` to `hidden`.
+        // Each changed item went from `!hidden` to `hidden`, except one an
+        // administrator locked while it was hidden already (no transition).
         BulkOp::SetHidden { hidden } => {
-            let items: Vec<(i64, bool)> = changed.iter().map(|id| (id.0, !hidden)).collect();
+            let items: Vec<(i64, bool)> = changed
+                .iter()
+                .map(|id| (id.0, !hidden || lock_only.contains(id)))
+                .collect();
             record_hidden_updates(conn, &items, now)?;
         }
         _ => record(conn, &changed, now)?,
     }
+    // After every field: a new location may make a place listed.
+    crate::geo::places::announce_listed(conn, &changed, now)?;
     skipped.sort_unstable();
     Ok(BulkOutcome { changed, skipped })
 }
@@ -1429,12 +1447,13 @@ pub fn insert_duplicate(
         "INSERT INTO media (kind, root_id, rel_path, file_name, size, md5, sha256, format, width, \
              height, orientation, duration_ms, taken_utc, taken_offset_min, taken_local, file_mtime, \
              imported_at, import_roll_id, event_id, title, comment, rating, flagged, hidden, \
-             trashed_at, offline, edits_json, edits_rev, developer, current_file_id, camera_make, \
-             camera_model, lens, iso, aperture, shutter_s, focal_mm, lat, lon, alt, \
+             hidden_locked, trashed_at, offline, edits_json, edits_rev, developer, current_file_id, \
+             camera_make, camera_model, lens, iso, aperture, shutter_s, focal_mm, lat, lon, alt, \
              location_source, place_id, burst_id) \
          SELECT kind, root_id, ?2, ?3, size, md5, sha256, format, width, height, orientation, \
              duration_ms, taken_utc, taken_offset_min, taken_local, file_mtime, ?4, NULL, \
-             event_id, title, comment, rating, flagged, hidden, NULL, 0, edits_json, 0, \
+             event_id, title, comment, rating, flagged, hidden, hidden_locked, NULL, 0, \
+             edits_json, 0, \
              CASE WHEN developer IS NULL THEN NULL ELSE 'embedded' END, NULL, camera_make, \
              camera_model, lens, iso, aperture, shutter_s, focal_mm, lat, lon, alt, \
              location_source, place_id, NULL \
