@@ -183,9 +183,13 @@ class Bidi:
         while True:
             try:
                 raw = self.ws.recv()
-            except Exception as e:  # connection closed or broken
+                closed = "close frame" if raw in ("", b"") else None
+            except Exception as e:  # connection broken
+                closed = repr(e)
+            if closed:
+                # websocket-client returns an empty message for a close frame.
                 with self._lock:
-                    self._dead = f"websocket closed: {e!r}"
+                    self._dead = f"websocket closed: {closed}"
                     waiters = list(self._pending.values())
                     self._pending.clear()
                 for q in waiters:
