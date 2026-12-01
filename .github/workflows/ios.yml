@@ -71,6 +71,51 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             | tee "$RUNNER_TEMP/xcodebuild-sim.log" | tail -n 200
 
+      # The first time the app actually runs: boot a simulator, install the unsigned
+      # simulator build, launch it and check that it is still alive after a while. The
+      # Secure Enclave and the upload extension do not exist in the simulator, so this
+      # only proves that the app starts and shows its first screen.
+      - name: Launch in the simulator (smoke)
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/DerivedData/Build/Products/Debug-iphonesimulator/GalleryBackup.app"
+          test -d "$APP"
+          BUNDLE=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")
+          UDID=$(xcrun simctl list devices available -j | python3 -c "
+          import json, sys
+          devices = json.load(sys.stdin)['devices']
+          for runtime in sorted(devices, reverse=True):
+              if 'iOS' not in runtime:
+                  continue
+              for d in devices[runtime]:
+                  if d.get('isAvailable') and d['name'].startswith('iPhone'):
+                      print(d['udid']); sys.exit(0)
+          sys.exit('no available iPhone simulator')
+          ")
+          echo "simulator $UDID, bundle $BUNDLE"
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl install "$UDID" "$APP"
+          xcrun simctl launch "$UDID" "$BUNDLE" | tee "$RUNNER_TEMP/launch.txt"
+          PID=$(awk -F': ' '{print $2}' "$RUNNER_TEMP/launch.txt" | tr -d '[:space:]')
+          sleep 20
+          xcrun simctl io "$UDID" screenshot "$RUNNER_TEMP/simulator-launch.png"
+          if ! xcrun simctl spawn "$UDID" launchctl list | grep -q "$BUNDLE"; then
+            echo "::error::the app is not running 20 s after launch (pid $PID)"
+            xcrun simctl spawn "$UDID" log show --last 1m --predicate "process == 'GalleryBackup'" | tail -n 80 || true
+            exit 1
+          fi
+          echo "app still running after 20 s (pid $PID)"
+          xcrun simctl shutdown "$UDID"
+
+      - name: Keep the simulator screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: simulator-launch
+          path: ${{ runner.temp }}/simulator-launch.png
+          if-no-files-found: ignore
+
       - name: Build for device (unsigned, catches device-only API use)
         working-directory: ios/GalleryApp
         run: |
