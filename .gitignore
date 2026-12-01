@@ -27,3 +27,5 @@ ios/fastlane/devices.txt
 
 # Internal working notes for coding agents (local paths); not part of the project
 docs/AGENT-RULES.md
+__pycache__/
+*.pyc
