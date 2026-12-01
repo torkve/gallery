@@ -14,5 +14,8 @@ GALLERY_SERVER_ORIGIN = https:/$()/photos.example.org
 CURRENT_PROJECT_VERSION = 1
 DEVELOPMENT_TEAM =
 CODE_SIGN_STYLE = Automatic
+// The targets take CODE_SIGN_IDENTITY from this (a target-level setting, so that
+// XcodeGen's own "iPhone Developer" default does not win over the xcconfig).
+GALLERY_CODE_SIGN_IDENTITY = Apple Development
 PP_APP =
 PP_UPLOAD =

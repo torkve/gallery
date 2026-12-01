@@ -38,7 +38,7 @@ def write_signing_xcconfig(profile_type)
     GALLERY_SERVER_ORIGIN = #{xcconfig_url(ENV.fetch('IOS_SERVER_ORIGIN'))}
     DEVELOPMENT_TEAM = #{ENV.fetch('APPLE_TEAM_ID')}
     CODE_SIGN_STYLE = Manual
-    CODE_SIGN_IDENTITY = Apple Distribution
+    GALLERY_CODE_SIGN_IDENTITY = Apple Distribution
     PP_APP = match #{profile_type} #{APP_ID}
     PP_UPLOAD = match #{profile_type} #{UPLOAD_ID}
     CURRENT_PROJECT_VERSION = #{build_number}
