@@ -157,5 +157,9 @@ accepted risks and what was verified only on synthetic data:
 
 The optional `arcface-r100-int8` model (ONNX Model Zoo, stated Apache-2.0, unclear
 training-data provenance) is an explicit opt-in and never fetched by default. Rust crate
-dependencies keep their own licences (see `Cargo.lock`). The project itself has no
-licence file yet.
+dependencies keep their own licences (see `Cargo.lock`).
+
+## Licence
+
+The project is released under the MIT licence ([`LICENSE`](LICENSE)). Contributions are
+welcome under [Torkve's Code of Conduct](CODE_OF_CONDUCT.md).
