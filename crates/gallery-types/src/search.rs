@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::InvalidValue;
 use crate::geo::BBox;
-use crate::ids::{EventId, ImportRollId, PersonId, PlaceId, RootId, TagId};
-use crate::media::{MediaFormat, Rating};
+use crate::ids::{DeviceId, EventId, ImportRollId, PersonId, PlaceId, RootId, TagId};
+use crate::media::{MediaFormat, MediaOrigin, Rating};
 use crate::time::LocalDate;
 
 /// Maximum nesting depth accepted by [`SearchQuery::validate`].
@@ -157,6 +157,15 @@ pub enum SearchQuery {
         /// Include the directory's subdirectories.
         #[serde(default)]
         recursive: bool,
+    },
+    /// Where the item was imported from; `device` narrows `origin: device` to one
+    /// paired device (only with that origin).
+    Origin {
+        /// The origin.
+        origin: MediaOrigin,
+        /// The uploading device (`origin` must be `device`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<DeviceId>,
     },
 }
 
@@ -307,6 +316,13 @@ impl SearchQuery {
                     Ok(())
                 }
             }
+            Self::Origin {
+                origin,
+                device: Some(_),
+            } if *origin != MediaOrigin::Device => Err(InvalidValue::new(
+                "SearchQuery",
+                "an origin device requires origin `device`",
+            )),
             _ => Ok(()),
         }
     }
@@ -397,6 +413,50 @@ mod tests {
                 recursive: false
             }
         );
+    }
+
+    #[test]
+    fn origin_round_trip_and_validate() {
+        let q = SearchQuery::Origin {
+            origin: MediaOrigin::Device,
+            device: Some(DeviceId(3)),
+        };
+        q.validate().unwrap();
+        let v = serde_json::to_value(&q).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"op":"origin","origin":"device","device":3})
+        );
+        assert_eq!(serde_json::from_value::<SearchQuery>(v).unwrap(), q);
+        // Without a device the field is absent on the wire and optional on input.
+        let plain = SearchQuery::Origin {
+            origin: MediaOrigin::Shotwell,
+            device: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            serde_json::json!({"op":"origin","origin":"shotwell"})
+        );
+        let parsed: SearchQuery =
+            serde_json::from_str(r#"{"op":"origin","origin":"shotwell"}"#).unwrap();
+        assert_eq!(parsed, plain);
+        for origin in MediaOrigin::ALL {
+            let any = SearchQuery::Origin {
+                origin: *origin,
+                device: None,
+            };
+            assert!(any.validate().is_ok(), "{origin:?}");
+            let with_device = SearchQuery::Origin {
+                origin: *origin,
+                device: Some(DeviceId(1)),
+            };
+            assert_eq!(
+                with_device.validate().is_ok(),
+                *origin == MediaOrigin::Device,
+                "{origin:?} with a device"
+            );
+        }
+        assert!(serde_json::from_str::<SearchQuery>(r#"{"op":"origin","origin":"nope"}"#).is_err());
     }
 
     #[test]

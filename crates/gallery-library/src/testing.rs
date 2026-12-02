@@ -4,8 +4,8 @@
 use rusqlite::{Connection, params};
 
 use gallery_types::{
-    ChangeEntity, ChangeOp, EventId, ImportRollId, LocalDateTime, MediaFormat, MediaId, MediaKind,
-    RootId, Sha256Digest, Timestamp,
+    ChangeEntity, ChangeOp, DeviceId, EventId, ImportRollId, LocalDateTime, MediaFormat, MediaId,
+    MediaKind, RootId, Sha256Digest, Timestamp, UserId,
 };
 
 use crate::error::Result;
@@ -160,6 +160,21 @@ pub fn insert_roll(conn: &Connection, started_at: Timestamp, source: &str) -> Re
     conn.execute(
         "INSERT INTO import_rolls (started_at, source) VALUES (?1, ?2)",
         params![started_at, source],
+    )?;
+    Ok(ImportRollId(conn.last_insert_rowid()))
+}
+
+/// Inserts a phone-upload (`device`) import roll of `user`'s `device` and returns its id.
+pub fn insert_device_roll(
+    conn: &Connection,
+    started_at: Timestamp,
+    user: UserId,
+    device: DeviceId,
+) -> Result<ImportRollId> {
+    conn.execute(
+        "INSERT INTO import_rolls (started_at, source, user_id, device_id) \
+         VALUES (?1, 'device', ?2, ?3)",
+        params![started_at, user, device],
     )?;
     Ok(ImportRollId(conn.last_insert_rowid()))
 }

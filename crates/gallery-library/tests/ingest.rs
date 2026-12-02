@@ -1425,3 +1425,201 @@ async fn live_photo_movies_join_their_stills() {
         .await;
     assert_eq!(rows, 0, "no item of its own");
 }
+
+/// Ids of the items listed with `origin=` / `origin_device=` (hidden included).
+async fn origin_ids(
+    env: &Env,
+    origin: Option<gallery_types::MediaOrigin>,
+    device: Option<gallery_types::DeviceId>,
+) -> Vec<i64> {
+    use gallery_types::api::media::{HiddenFilter, MediaListQuery};
+    let page = env
+        .db
+        .read(move |tx| {
+            gallery_library::query::list_media(
+                tx,
+                &MediaListQuery {
+                    origin,
+                    origin_device: device,
+                    hidden: Some(HiddenFilter::Include),
+                    ..MediaListQuery::default()
+                },
+                gallery_types::Visibility::All,
+            )
+        })
+        .await
+        .unwrap();
+    let mut v: Vec<i64> = page.items.iter().map(|m| m.id.0).collect();
+    v.sort_unstable();
+    v
+}
+
+/// Every import path records where the item came from; an upload answered `known` /
+/// `duplicate` creates no item, so the existing item keeps its origin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_import_path_records_its_origin() {
+    use gallery_library::ingest::uploads::{Created, TokenGrant, Uploader};
+    use gallery_types::api::uploads::{CreateUploadRequest, FinishState};
+    use gallery_types::client_meta::ClientMeta;
+    use gallery_types::{DeviceId, MediaOrigin, Sha256Digest, UserId};
+
+    let env = Env::new();
+    let ingest = env.ingest();
+    env.db
+        .write(|tx| -> gallery_db::Result<()> {
+            tx.execute_batch(
+                "INSERT INTO users (id, username, username_key, display_name, role, webauthn_user_id, created_at, updated_at) \
+                 VALUES (1, 'anna', 'anna', 'Anna', 'editor', zeroblob(16), 1, 1); \
+                 INSERT INTO devices (id, user_id, name, platform, public_key_jwk, jkt, scopes_json, created_at) \
+                 VALUES (1, 1, 'Pixel 8', 'android', '{}', 'jkt-1', '[\"sync\"]', 1);",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // `gallery import`: two files; the second becomes a Shotwell row (no roll).
+    env.put("cli.jpg", &photo(31, "2021:01:01 10:00:00"));
+    let shotwell_bytes = photo(32, "2021:01:02 10:00:00");
+    env.put("shotwell.jpg", &shotwell_bytes);
+    let report = ingest
+        .import_paths(std::slice::from_ref(&env.src), &clock())
+        .await
+        .unwrap();
+    assert_eq!(report.failures(), 0, "{report:?}");
+    let mut by_name = report
+        .files
+        .iter()
+        .map(|(p, o)| {
+            (
+                p.file_name().unwrap().to_string_lossy().into_owned(),
+                imported(o).0,
+            )
+        })
+        .collect::<std::collections::HashMap<_, _>>();
+    let cli = by_name.remove("cli.jpg").unwrap();
+    let shotwell = by_name.remove("shotwell.jpg").unwrap();
+    assert_eq!(origin_ids(&env, Some(MediaOrigin::Cli), None).await, {
+        let mut v = vec![cli, shotwell];
+        v.sort_unstable();
+        v
+    });
+    env.db
+        .write(move |tx| -> gallery_db::Result<()> {
+            tx.execute(
+                "UPDATE media SET shotwell_kind = 'photo', shotwell_id = 7, import_roll_id = NULL \
+                 WHERE id = ?1",
+                [shotwell],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Reconcile finds a file placed in the library by hand.
+    std::fs::create_dir_all(env.root.join("2019")).unwrap();
+    std::fs::write(
+        env.root.join("2019/found.jpg"),
+        photo(33, "2019:01:01 10:00:00"),
+    )
+    .unwrap();
+    let pool = gallery_db::jobs::CpuPool::new(1);
+    let r = ingest.reconcile(&pool, &clock()).await.unwrap();
+    assert_eq!(r.imported, 1, "{r:?}");
+    let found: i64 = env
+        .q(|tx| {
+            tx.query_row(
+                "SELECT id FROM media WHERE rel_path = '2019/found.jpg'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .await;
+
+    // Uploads: the browser's, the phone's, and the phone's copy of the Shotwell item.
+    let upload = |who: Uploader, n: u8, bytes: Vec<u8>| {
+        let ingest = ingest.clone();
+        async move {
+            let sha: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&bytes).into();
+            let created = ingest
+                .create_upload(
+                    who,
+                    CreateUploadRequest {
+                        sha256: Sha256Digest(sha),
+                        size: bytes.len() as u64,
+                        file_name: format!("UP_{n}.JPG"),
+                        mtime: None,
+                        client_meta: ClientMeta::default(),
+                    },
+                    TokenGrant {
+                        hash: [n; 32],
+                        expires: Timestamp::from_unix_ms(NOW.as_unix_ms() + 86_400_000),
+                    },
+                    NOW,
+                )
+                .await
+                .unwrap();
+            let id = match created {
+                Created::Known(m) => return (None, m.0),
+                Created::Upload { id, .. } => id,
+            };
+            let body =
+                futures_util::stream::iter([Ok::<_, std::io::Error>(bytes::Bytes::from(bytes))]);
+            ingest
+                .append_upload(id, [n; 32], 0, body, NOW)
+                .await
+                .unwrap();
+            let (state, m) = ingest.finish_upload(id, [n; 32], NOW).await.unwrap();
+            (Some(state), m.0)
+        }
+    };
+    let browser = Uploader {
+        user_id: UserId(1),
+        device_id: None,
+    };
+    let phone = Uploader {
+        user_id: UserId(1),
+        device_id: Some(DeviceId(1)),
+    };
+    let (state, web) = upload(browser, 1, photo(34, "2022:03:04 10:00:00")).await;
+    assert_eq!(state, Some(FinishState::Imported));
+    let (state, from_phone) = upload(phone, 2, photo(35, "2022:03:05 10:00:00")).await;
+    assert_eq!(state, Some(FinishState::Imported));
+    let (state, again) = upload(phone, 3, shotwell_bytes).await;
+    assert!(
+        matches!(state, None | Some(FinishState::Duplicate)),
+        "{state:?}"
+    );
+    assert_eq!(again, shotwell, "the phone's copy is the Shotwell item");
+
+    assert_eq!(
+        origin_ids(&env, Some(MediaOrigin::Cli), None).await,
+        vec![cli]
+    );
+    assert_eq!(
+        origin_ids(&env, Some(MediaOrigin::Shotwell), None).await,
+        vec![shotwell]
+    );
+    assert_eq!(
+        origin_ids(&env, Some(MediaOrigin::Reconcile), None).await,
+        vec![found]
+    );
+    assert_eq!(
+        origin_ids(&env, Some(MediaOrigin::Web), None).await,
+        vec![web]
+    );
+    assert_eq!(
+        origin_ids(&env, Some(MediaOrigin::Device), None).await,
+        vec![from_phone]
+    );
+    assert_eq!(
+        origin_ids(&env, None, Some(DeviceId(1))).await,
+        vec![from_phone],
+        "the phone's duplicate of the Shotwell item is not listed under the phone"
+    );
+    assert!(
+        origin_ids(&env, Some(MediaOrigin::Other), None)
+            .await
+            .is_empty()
+    );
+}

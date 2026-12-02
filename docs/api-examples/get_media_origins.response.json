@@ -1,0 +1,23 @@
+{
+  "origins": [
+    {
+      "origin": "shotwell",
+      "device": null,
+      "count": 41210
+    },
+    {
+      "origin": "device",
+      "device": {
+        "id": 3,
+        "name": "Pixel 8",
+        "revoked": false
+      },
+      "count": 1532
+    },
+    {
+      "origin": "web",
+      "device": null,
+      "count": 87
+    }
+  ]
+}

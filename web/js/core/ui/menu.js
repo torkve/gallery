@@ -87,6 +87,8 @@ export function openMenu(anchor, items) {
     if (r.right - mw > 8 && r.left + mw > window.innerWidth - 8) left = r.right - mw;
     let top = r.bottom + 4;
     if (top + mh > window.innerHeight - 8 && r.top - mh - 4 > 8) top = r.top - mh - 4;
+    // Fits neither below nor above: keep it on screen (it scrolls when taller).
+    if (top + mh > window.innerHeight - 8) top = window.innerHeight - mh - 8;
     menu.style.setProperty('left', `${Math.max(8, left)}px`);
     menu.style.setProperty('top', `${Math.max(8, top)}px`);
   };

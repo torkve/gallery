@@ -4,10 +4,11 @@
 import { h, uid } from '../../core/dom.js';
 import { t } from '../../core/i18n.js';
 import { hasRole } from '../../core/session.js';
+import { originLabel, parseOriginValue } from '../../media/origin.js';
 import './strings.js';
 
 /** URL keys that are /media filters on the map (bbox/place are the map's own). */
-export const FILTER_KEYS = ['event', 'tag', 'person', 'rating_min', 'flagged', 'kind', 'from', 'to', 'q', 'search', 'hidden', 'roll'];
+export const FILTER_KEYS = ['event', 'tag', 'person', 'rating_min', 'flagged', 'kind', 'from', 'to', 'q', 'search', 'hidden', 'roll', 'origin', 'origin_device'];
 
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -31,6 +32,13 @@ export function apiFilters(query) {
     else if (k === 'to') out[k] = dayToInstant(v, true);
     else out[k] = v;
   }
+  // One consistent origin pair, as on the timeline: a phone id implies `device`, and
+  // anything invalid is dropped (the server refuses a mismatched pair).
+  let origin = parseOriginValue(`device:${out.origin_device}`);
+  if (!origin.origin) origin = parseOriginValue(out.origin);
+  delete out.origin;
+  delete out.origin_device;
+  Object.assign(out, origin);
   return out;
 }
 
@@ -57,6 +65,11 @@ export function filterBar(query, onChange) {
     else p.set(k, String(v));
     onChange(p);
   };
+  const remove = (keys) => {
+    const p = filterParams(query);
+    for (const k of [keys].flat()) p.delete(k);
+    onChange(p);
+  };
   const ratingId = uid('f-rating');
   const rating = h('select', { id: ratingId, name: 'rating_min', on: { change: () => set('rating_min', rating.value) } },
     h('option', { value: '' }, t('map.filter.ratingAny')),
@@ -71,6 +84,13 @@ export function filterBar(query, onChange) {
   const from = h('input', { type: 'date', id: fromId, name: 'from', value: DAY.test(cur.get('from') ?? '') ? cur.get('from') : '', on: { change: () => set('from', from.value) } });
   const toId = uid('f-to');
   const to = h('input', { type: 'date', id: toId, name: 'to', value: DAY.test(cur.get('to') ?? '') ? cur.get('to') : '', on: { change: () => set('to', to.value) } });
+  // Hidden items exist only for administrators: '' leaves them out, `true` includes them.
+  const hiddenId = uid('f-hidden');
+  const hidden = hasRole('admin')
+    ? h('select', { id: hiddenId, name: 'hidden', dataset: { testid: 'filter-hidden' }, on: { change: () => set('hidden', hidden.value) } },
+      h('option', { value: '' }, t('map.filter.hiddenExclude')),
+      ['true', 'only'].map((v) => h('option', { value: v, selected: cur.get('hidden') === v }, t(`map.filter.hidden.${v}`))))
+    : null;
 
   const chips = [];
   for (const [k, key] of Object.entries(CHIP_KEYS)) {
@@ -78,7 +98,12 @@ export function filterBar(query, onChange) {
     if (v) chips.push([k, t(key, { id: v })]);
   }
   if (cur.get('q')) chips.push(['q', t('map.filter.q', { q: cur.get('q') })]);
-  if (cur.get('hidden') === 'true' && hasRole('admin')) chips.push(['hidden', t('map.filter.hidden')]);
+  // One chip for the origin pair (origin_device implies origin=device).
+  // Built from the pair as it is sent (see apiFilters), so the chip names the filter that
+  // is really applied; removing it always drops both URL parameters.
+  const origin = apiFilters(cur);
+  if (origin.origin_device) chips.push([['origin', 'origin_device'], t('map.filter.originDevice', { id: origin.origin_device })]);
+  else if (origin.origin) chips.push([['origin', 'origin_device'], t('map.filter.origin', { v: originLabel(origin.origin) })]);
 
   return h('div', { class: 'map-filters', role: 'group', 'aria-label': t('map.filters') },
     h('label', { class: 'visually-hidden', for: ratingId }, t('map.filter.rating')), rating,
@@ -86,7 +111,8 @@ export function filterBar(query, onChange) {
     h('span', { class: 'field-inline' }, flagged, h('label', { for: flaggedId }, t('map.filter.flagged'))),
     h('span', { class: 'field-inline' }, h('label', { for: fromId }, t('map.filter.from')), from),
     h('span', { class: 'field-inline' }, h('label', { for: toId }, t('map.filter.to')), to),
+    hidden ? [h('label', { class: 'visually-hidden', for: hiddenId }, t('map.filter.hidden')), hidden] : null,
     chips.map(([k, label]) => h('span', { class: 'chip map-chip' }, label,
-      h('button', { type: 'button', class: 'icon-button chip-remove', 'aria-label': t('map.filter.remove', { name: label }), on: { click: () => set(k, null) } }, '×'))),
+      h('button', { type: 'button', class: 'icon-button chip-remove', 'aria-label': t('map.filter.remove', { name: label }), on: { click: () => remove(k) } }, '×'))),
     cur.toString() ? h('button', { type: 'button', class: 'link-button', dataset: { action: 'clear-filters' }, on: { click: () => onChange(new URLSearchParams()) } }, t('map.filter.clear')) : null);
 }

@@ -1636,6 +1636,180 @@ async fn import_rolls_route() {
     );
 }
 
+/// `GET /media/origins` and `MediaDetail.origin`: rows per origin (per phone), counts
+/// equal to the `/media?origin=` listings, revoked and deleted-owner phones.
+#[tokio::test]
+async fn media_origins_route_and_detail() {
+    use gallery_library::testing::insert_device_roll;
+    use gallery_types::{DeviceId, UserId};
+    let lib = Lib::new().await;
+    let (pixel_roll, iphone_roll, old_roll, web_roll) = lib
+        .app
+        .state()
+        .db()
+        .write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO users (id, username, username_key, display_name, role, webauthn_user_id, created_at, updated_at) \
+                 VALUES (42, 'anna', 'anna', 'Anna', 'editor', randomblob(16), 1, 1), \
+                        (45, 'boris', 'boris', 'Boris', 'editor', randomblob(16), 1, 1); \
+                 INSERT INTO devices (id, user_id, name, platform, public_key_jwk, jkt, scopes_json, created_at) \
+                 VALUES (43, 42, 'Pixel 8', 'android', '{}', 'jkt-43', '[\"library\"]', 1), \
+                        (44, 42, 'iPhone', 'ios', '{}', 'jkt-44', '[\"library\"]', 1), \
+                        (46, 45, 'Old phone', 'android', '{}', 'jkt-46', '[\"library\"]', 1);",
+            )?;
+            Ok::<_, gallery_library::Error>((
+                insert_device_roll(tx, TEST_NOW, UserId(42), DeviceId(43))?,
+                insert_device_roll(tx, TEST_NOW, UserId(42), DeviceId(44))?,
+                insert_device_roll(tx, TEST_NOW, UserId(45), DeviceId(46))?,
+                insert_roll(tx, TEST_NOW, "web")?,
+            ))
+        })
+        .await
+        .unwrap();
+    let in_roll = |roll| {
+        move |f: MediaFixture| MediaFixture {
+            roll: Some(roll),
+            ..f
+        }
+    };
+    let a = lib.add("a.jpg", b"a", in_roll(pixel_roll)).await;
+    lib.add("b.jpg", b"b", in_roll(pixel_roll)).await;
+    let c = lib.add("c.jpg", b"c", in_roll(iphone_roll)).await;
+    let d = lib.add("d.jpg", b"d", in_roll(old_roll)).await;
+    lib.add("e.jpg", b"e", in_roll(web_roll)).await;
+    let f = lib.add("f.jpg", b"f", |f| f).await;
+    lib.add("g.jpg", b"g", |f| f).await;
+    lib.add("h.jpg", b"h", |f| MediaFixture {
+        hidden: true,
+        ..in_roll(pixel_roll)(f)
+    })
+    .await;
+    lib.app
+        .state()
+        .db()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE media SET shotwell_kind = 'photo', shotwell_id = 5 WHERE id = ?1",
+                [f.0],
+            )?;
+            // The iPhone is unpaired; Boris (and so his phone) is deleted.
+            tx.execute_batch(
+                "UPDATE devices SET revoked_at = 2 WHERE id = 44; DELETE FROM users WHERE id = 45;",
+            )?;
+            Ok::<_, gallery_library::Error>(())
+        })
+        .await
+        .unwrap();
+
+    lib.check_roles("GET", "/api/v1/media/origins", None, "viewer")
+        .await;
+    let rows = ok(&lib.get("viewer", "/api/v1/media/origins").await);
+    let summary: Vec<(String, Option<i64>, u64)> = rows["origins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["origin"].as_str().unwrap().to_owned(),
+                r["device"]["id"].as_i64(),
+                r["count"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    let row = |o: &str, dev: Option<i64>, n: u64| (o.to_owned(), dev, n);
+    assert_eq!(
+        summary,
+        [
+            row("shotwell", None, 1),
+            row("device", None, 1),
+            row("device", Some(43), 2),
+            row("device", Some(44), 1),
+            row("web", None, 1),
+            row("other", None, 1),
+        ],
+        "{rows}"
+    );
+    assert_eq!(rows["origins"][2]["device"]["name"], "Pixel 8");
+    assert_eq!(rows["origins"][2]["device"]["revoked"], false);
+    assert_eq!(rows["origins"][3]["device"]["revoked"], true);
+    // Every row's count is what its filter lists.
+    let mut device_total = 0;
+    for (origin, device, count) in &summary {
+        let path = match device {
+            Some(id) => format!("/api/v1/media?origin={origin}&origin_device={id}"),
+            None => format!("/api/v1/media?origin={origin}"),
+        };
+        if origin == "device" {
+            device_total += count;
+            if device.is_none() {
+                continue;
+            }
+        }
+        let listed = ids(&ok(&lib.get("viewer", &path).await)).len() as u64;
+        assert_eq!(listed, *count, "{path}");
+    }
+    let devices = ids(&ok(&lib.get("viewer", "/api/v1/media?origin=device").await));
+    assert_eq!(devices.len() as u64, device_total);
+    // The administrator's hidden filter counts the hidden upload too.
+    let with_hidden = ok(&lib.get("admin", "/api/v1/media/origins?hidden=only").await);
+    assert_eq!(
+        with_hidden["origins"],
+        json!([{"origin": "device", "device": {"id": 43, "name": "Pixel 8", "revoked": false}, "count": 1}])
+    );
+    let r = lib.get("viewer", "/api/v1/media/origins?hidden=true").await;
+    expect_error(&r, StatusCode::FORBIDDEN, ErrorCode::Forbidden);
+    // Filters narrow the facet.
+    let narrowed = ok(&lib
+        .get("viewer", "/api/v1/media/origins?origin_device=44")
+        .await);
+    assert_eq!(
+        narrowed["origins"].as_array().unwrap().len(),
+        1,
+        "{narrowed}"
+    );
+    // An unknown device lists nothing; a device with another origin is refused.
+    assert!(
+        ids(&ok(&lib
+            .get("viewer", "/api/v1/media?origin_device=999")
+            .await))
+        .is_empty()
+    );
+    let r = lib
+        .get("viewer", "/api/v1/media?origin=web&origin_device=43")
+        .await;
+    expect_error(
+        &r,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        ErrorCode::ValidationFailed,
+    );
+    assert_eq!(
+        r.json::<Value>()["error"]["details"]["field"],
+        "origin_device"
+    );
+
+    // The detail names the origin and, while it exists, the phone.
+    let origin_of = |id: MediaId| {
+        let lib = &lib;
+        async move { ok(&lib.get("viewer", &format!("/api/v1/media/{}", id.0)).await)["origin"].clone() }
+    };
+    assert_eq!(
+        origin_of(a).await,
+        json!({"source": "device", "device": {"id": 43, "name": "Pixel 8", "revoked": false}})
+    );
+    assert_eq!(
+        origin_of(c).await,
+        json!({"source": "device", "device": {"id": 44, "name": "iPhone", "revoked": true}})
+    );
+    assert_eq!(
+        origin_of(d).await,
+        json!({"source": "device", "device": null})
+    );
+    assert_eq!(
+        origin_of(f).await,
+        json!({"source": "shotwell", "device": null})
+    );
+}
+
 /// Device tokens without the `library` scope cannot read the library.
 #[tokio::test]
 async fn device_tokens_need_the_library_scope() {

@@ -1,7 +1,8 @@
 // The ad-hoc search bar: free text plus filter chips (kind, rating at least / at
 // most / exactly, flagged, date range, tag, event, person, with or without a
-// location, has edits, not in an event). The filters live in the URL (query.js);
-// onChange gets the new filters.
+// location, has edits, not in an event, import origin; for administrators: hidden
+// items). The
+// filters live in the URL (query.js); onChange gets the new filters.
 
 import { scope as newScope } from '../../core/component.js';
 import { h } from '../../core/dom.js';
@@ -12,9 +13,11 @@ import { hasRole } from '../../core/session.js';
 import { openDialog } from '../../core/ui/dialog.js';
 import { field } from '../../core/ui/form.js';
 import { menuButton } from '../../core/ui/menu.js';
+import { toast } from '../../core/ui/toast.js';
 import { eventLabel, pickEvent, tagInput } from '../organize/pickers.js';
 import { loadTags } from '../tags/model.js';
-import { adhocToAst } from './query.js';
+import { ORIGINS, originLabel, originValue, parseOriginValue } from '../../media/origin.js';
+import { HIDDEN_MODES, adhocToAst } from './query.js';
 import './strings.js';
 
 /** Opens the builder for the current filters plus an extra criterion. */
@@ -47,7 +50,7 @@ function valueDialog(title, build) {
 export function createAdhocBar({ api, filters, onChange, navigate }) {
   const s = newScope();
   let f = { ...filters };
-  const names = { tag: new Map(), event: new Map(), person: new Map() };
+  const names = { tag: new Map(), event: new Map(), person: new Map(), device: new Map() };
   const input = h('input', { type: 'search', class: 'adhoc-text', value: f.q ?? '', placeholder: t('search.adhoc.placeholder'), 'aria-label': t('search.adhoc.label'), dataset: { testid: 'adhoc-text' } });
   const chips = h('ul', { class: 'adhoc-chips list-plain', 'aria-label': t('search.adhoc.filters') });
   const commit = (next) => {
@@ -90,6 +93,20 @@ export function createAdhocBar({ api, filters, onChange, navigate }) {
       case 'loc': return f.loc ? t('search.chip.loc') : t('search.chip.noLoc');
       case 'edits': return t('search.chip.edits');
       case 'noevent': return t('search.chip.noEvent');
+      case 'hidden': return t(`search.chip.hidden.${f.hidden}`);
+      case 'origin': {
+        const o = parseOriginValue(f.origin);
+        if (!o.origin_device) return t('search.chip.origin', { v: o.origin === 'device' ? t('media.origin.device') : originLabel(o.origin) });
+        if (!names.device.has(o.origin_device)) {
+          try {
+            for (const r of (await api.get('/media/origins', { signal: s.signal })).origins) if (r.device) names.device.set(r.device.id, r.device);
+          } catch {
+            // "phone #id" says enough
+          }
+        }
+        const d = names.device.get(o.origin_device) ?? { name: `#${o.origin_device}`, revoked: false };
+        return t('search.chip.origin', { v: originLabel('device', d) });
+      }
       case 'tag': {
         if (!names.tag.has(f.tag)) {
           try {
@@ -128,7 +145,7 @@ export function createAdhocBar({ api, filters, onChange, navigate }) {
   let renderGen = 0;
   async function renderChips() {
     const gen = ++renderGen;
-    const keys = ['kind', 'rating', 'rmax', 'flagged', 'from', 'to', 'tag', 'event', 'noevent', 'person', 'loc', 'edits'].filter((k) => f[k] !== undefined);
+    const keys = ['kind', 'rating', 'rmax', 'flagged', 'from', 'to', 'tag', 'event', 'noevent', 'person', 'loc', 'edits', 'origin', 'hidden'].filter((k) => f[k] !== undefined);
     const labels = await Promise.all(keys.map(label));
     if (gen !== renderGen) return;
     chips.replaceChildren(...keys.map((k, i) => h('li', { class: 'adhoc-chip', dataset: { filter: k } },
@@ -220,11 +237,35 @@ export function createAdhocBar({ api, filters, onChange, navigate }) {
       { label: t('search.chip.loc'), run: () => setKey('loc', true) },
       { label: t('search.adhoc.noLocation'), run: () => setKey('loc', false) },
       { label: t('search.adhoc.hasEdits'), run: () => setKey('edits', true) },
+      { label: t('search.op.origin'), run: async () => {
+        let devices = [];
+        try {
+          devices = (await api.get('/media/origins', { signal: s.signal })).origins.filter((o) => o.origin === 'device' && o.device).map((o) => o.device);
+        } catch {
+          // the origins without phones say enough
+        }
+        for (const d of devices) names.device.set(d.id, d);
+        const options = [
+          ...ORIGINS.map((o) => ({ value: o, label: o === 'device' ? t('media.origin.device') : originLabel(o) })),
+          ...devices.map((d) => ({ value: originValue('device', d.id), label: originLabel('device', d) })),
+        ];
+        setKey('origin', await valueDialog(t('search.op.origin'), () => {
+          const fl = field({ label: t('search.op.origin'), name: 'origin', type: 'select', value: f.origin ?? 'shotwell', options });
+          return { el: fl.el, read: () => fl.input.value || undefined };
+        }));
+      } },
+      // Hidden items exist only for administrators.
+      ...(hasRole('admin') ? HIDDEN_MODES.map((v) => ({ label: t(`search.chip.hidden.${v}`), run: () => setKey('hidden', v) })) : []),
     ],
   });
   addMenu.dataset.testid = 'adhoc-add';
 
-  const save = hasRole('editor') ? h('button', { type: 'button', class: 'small', dataset: { action: 'save-adhoc' }, on: { click: () => navigate(builderUrl(f)) } }, t('search.adhoc.save')) : null;
+  // A saved search has no hidden-items filter (it is shared; hidden items are not).
+  const saveAdhoc = () => {
+    if (f.hidden) toast(t('search.adhoc.hiddenNotSaved'));
+    navigate(builderUrl(f));
+  };
+  const save = hasRole('editor') ? h('button', { type: 'button', class: 'small', dataset: { action: 'save-adhoc' }, on: { click: saveAdhoc } }, t('search.adhoc.save')) : null;
   const clearBtn = h('button', { type: 'button', class: 'small', on: { click: () => { input.value = ''; commit({}); } } }, t('search.adhoc.clear'));
 
   renderChips();

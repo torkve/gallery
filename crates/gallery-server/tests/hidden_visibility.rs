@@ -23,7 +23,7 @@ use schemars::SchemaGenerator;
 use serde_json::{Value, json};
 
 use gallery_library::roots::{RootKind, ensure_root};
-use gallery_library::testing::{MediaFixture, insert_roll};
+use gallery_library::testing::{MediaFixture, insert_device_roll, insert_roll};
 use gallery_server::testing::{TEST_NOW, TestApp, TestResponse, browser_request};
 use gallery_types::api::ErrorCode;
 use gallery_types::api::catalog::{self, Body as SpecBody, RouteSpec};
@@ -49,6 +49,11 @@ const ABSENT_FACE: i64 = 900_177;
 const H_FILE: i64 = 900_201;
 /// The cluster label shared by a face of V and one of H.
 const CLUSTER: i64 = 7;
+/// The owner of [`D_H`] (in both libraries).
+const PHONE_OWNER: i64 = 42;
+/// The paired phone whose import roll holds H and TH (in both libraries; in the one
+/// without hidden items its roll is empty).
+const D_H: i64 = 43;
 /// Title and comment of the hidden items.
 const SENTINEL: &str = "H-SENTINEL";
 
@@ -112,7 +117,9 @@ fn probe(r: &RouteSpec) -> Probe {
     }
     match label.as_str() {
         "GET /health" => NoMedia("liveness"),
-        "GET /media" | "GET /media/buckets" | "GET /media/folders" => Listing,
+        "GET /media" | "GET /media/buckets" | "GET /media/folders" | "GET /media/origins" => {
+            Listing
+        }
         "GET /media/tags" => ById("ids"),
         "GET /media/{id}"
         | "PATCH /media/{id}"
@@ -227,6 +234,27 @@ async fn seed(app: &TestApp, hidden: bool) -> Seed {
             let root = ensure_root(tx, &root_path, RootKind::Library, TEST_NOW)?;
             let roll = insert_roll(tx, TEST_NOW, "web")?;
             let now = TEST_NOW;
+            // A phone and its (upload) roll: H and TH come from it, so a listing by
+            // origin or a device name must not tell them apart from nothing.
+            tx.execute(
+                "INSERT INTO users (id, username, username_key, display_name, role, \
+                     webauthn_user_id, created_at, updated_at) \
+                 VALUES (?1, 'phone-owner', 'phone-owner', 'Phone owner', 'editor', \
+                     randomblob(16), 1, 1)",
+                [PHONE_OWNER],
+            )?;
+            tx.execute(
+                "INSERT INTO devices (id, user_id, name, platform, public_key_jwk, jkt, \
+                     scopes_json, created_at) \
+                 VALUES (?1, ?2, ?3, 'android', '{}', 'jkt-h', '[\"library\"]', 1)",
+                gallery_db::rusqlite::params![D_H, PHONE_OWNER, format!("{SENTINEL} phone")],
+            )?;
+            let h_roll = insert_device_roll(
+                tx,
+                TEST_NOW,
+                gallery_types::UserId(PHONE_OWNER),
+                gallery_types::DeviceId(D_H),
+            )?;
             tx.execute(
                 "INSERT INTO events (name, created_at, updated_at) VALUES ('Trip', ?1, ?1), \
                  ('Other', ?1, ?1)",
@@ -292,6 +320,7 @@ async fn seed(app: &TestApp, hidden: bool) -> Seed {
                 h.roll = Some(roll);
                 h.location = Some(H_LOCATION);
                 h.sha256 = Some(sha(2));
+                h.roll = Some(h_roll);
                 h.hidden = true;
                 h.title = Some(SENTINEL.into());
                 h.comment = Some(SENTINEL.into());
@@ -304,7 +333,7 @@ async fn seed(app: &TestApp, hidden: bool) -> Seed {
                 th.hidden = true;
                 th.trashed_at = Some(now);
                 th.title = Some(SENTINEL.into());
-                th.roll = Some(roll);
+                th.roll = Some(h_roll);
                 th.event = Some(gallery_types::EventId(event));
                 assert_eq!(th.insert(tx, now)?.0, TH);
                 tx.execute(
@@ -584,9 +613,17 @@ fn listing_requests(r: &RouteSpec, s: &Seed) -> Vec<Req> {
         out
     };
     match label.as_str() {
-        "GET /media" => gets("/media".into(), true),
+        "GET /media" => {
+            let mut out = gets("/media".into(), true);
+            out.push(Req::new(
+                "GET",
+                format!("/media?origin=device&origin_device={D_H}"),
+            ));
+            out
+        }
         "GET /media/buckets" => gets("/media/buckets".into(), true),
         "GET /media/folders" => gets("/media/folders".into(), true),
+        "GET /media/origins" => gets("/media/origins".into(), true),
         "GET /map/clusters" => gets("/map/clusters?zoom=3".into(), true),
         "GET /duplicates" => gets("/duplicates".into(), false),
         "GET /events" => gets("/events".into(), false),
@@ -960,6 +997,7 @@ async fn hidden_filter_and_hidden_mutations_are_admin_only() {
             "GET /media",
             "GET /media/buckets",
             "GET /media/folders",
+            "GET /media/origins",
             "GET /map/clusters"
         ],
         "routes with the media hidden filter"

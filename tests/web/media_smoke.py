@@ -635,10 +635,13 @@ def mock_suite(s: Suite):
             b.wait_route("/")
             grid_ready(b)
             check(not b.js("return !!$('.error-panel');"), f"{role}: error panel on /?hidden=true")
+            check(not b.js("return !!$('[data-testid=filter-hidden]');"), f"{role}: a hidden-items control on the timeline")
             # The app's own calls (logged before the mock answers, 403s included).
-            reads = b.js("return (await import('/mock/mock.js')).callLog().filter((c) => c.method === 'GET' && ['/media', '/media/buckets'].includes(c.path));")
+            b.wait("(await import('/mock/mock.js')).callLog().some((c) => c.path === '/media/origins')", what=f"{role}: origins facet read")
+            reads = b.js("return (await import('/mock/mock.js')).callLog().filter((c) => c.method === 'GET' && ['/media', '/media/buckets', '/media/origins'].includes(c.path));")
             check(any(r["path"] == "/media" for r in reads), f"{role}: no /media read: {reads[-3:]}")
-            check(not [r for r in reads if "hidden=" in r["query"]], f"{role}: a /media or /media/buckets read sent hidden: {reads}")
+            check(any(r["path"] == "/media/origins" for r in reads), f"{role}: no /media/origins read: {reads[-3:]}")
+            check(not [r for r in reads if "hidden=" in r["query"]], f"{role}: a /media, /media/buckets or /media/origins read sent hidden: {reads}")
             # (A page load starts a fresh call log.)
             n0 = 0
             b.goto(s.url("/map?hidden=true"))
@@ -650,8 +653,148 @@ def mock_suite(s: Suite):
             check(not [c for c in chips if "idden" in c or "крыт" in c], f"{role}: hidden chip on the map: {chips}")
             clusters = [c for c in calls_since(n0) if c["path"] == "/map/clusters"]
             check(clusters and not [c for c in clusters if "hidden" in c["query"]], f"{role}: map clusters sent hidden: {clusters}")
-            out.append(f"{role}: {len(reads)} /media reads, {len(clusters)} cluster reads")
+            check(not b.js("return !!$('[data-testid=filter-hidden]');"), f"{role}: a hidden-items control on the map")
+            # The ad-hoc search: no chip, no menu item, nothing sent.
+            b.goto(s.url("/searches?kind=photo&hidden=only"))
+            b.wait_route("/searches")
+            grid_ready(b)
+            check(not b.js("return !!$('.adhoc-chip[data-filter=hidden]');"), f"{role}: a hidden chip in the search bar")
+            sreads = [c for c in calls_since(0) if c["method"] == "GET" and c["path"] == "/media"]
+            check(sreads and not [r for r in sreads if "hidden=" in r["query"]], f"{role}: search sent hidden: {sreads}")
+            b.click("$('[data-testid=adhoc-add]')")
+            b.wait("$('.menu button')", what=f"{role}: add-filter menu")
+            items = b.js("return $$('.menu button').map((x) => x.textContent);")
+            check(not [i for i in items if "idden" in i], f"{role}: hidden items in the add-filter menu: {items}")
+            b.key(ESC)
+            out.append(f"{role}: {len(reads)} /media reads, {len(clusters)} cluster reads, {len(sreads)} search reads")
         return "; ".join(out)
+
+    def admin_hidden_filter():
+        # The administrator's three-state hidden filter: timeline and map selects; the
+        # /media, /media/buckets and /map/clusters reads carry `hidden=`; Unhide is offered
+        # wherever the listing lets hidden items in.
+        def media_reads(value):
+            b.wait("(await import('/mock/mock.js')).callLog().some((c) => c.path === '/media/origins')", what=f"hidden={value}: origins facet read")
+            paths = ("/media", "/media/buckets", "/media/origins")
+            calls = [c for c in calls_since(0) if c["method"] == "GET" and c["path"] in paths]
+            sent = {dict(urllib.parse.parse_qsl(c["query"].lstrip("?"))).get("hidden") for c in calls}
+            check({c["path"] for c in calls} == set(paths), f"hidden={value}: reads {calls[-4:]}")
+            check(sent == {value}, f"hidden={value}: the reads sent hidden {sent}")
+            return len(calls)
+
+        b.goto(s.url("/?mock=1"))
+        b.wait_route("/")
+        grid_ready(b)
+        opts = b.js("return $$('[data-testid=filter-hidden] option').map((o) => o.value);")
+        check(opts == ["", "true", "only"], f"timeline hidden select options {opts}")
+        hidden = b.js("return (await import('/mock/library.js')).hiddenIds();")
+        check(hidden, "the mock library has no hidden items")
+        out = []
+        for value in ("true", "only"):
+            b.goto(s.url(f"/?hidden={value}"))
+            b.wait_route("/")
+            grid_ready(b)
+            check(b.js("return $('[data-testid=filter-hidden]').value;") == value, f"the select does not show {value}")
+            b.wait(f"(await import('/mock/mock.js')).callLog().some((c) => c.path === '/media/buckets' && c.query.includes('hidden={value}'))", what=f"buckets with hidden={value}")
+            out.append(f"{value}: {media_reads(value)} reads")
+        # hidden=only lists hidden items only; Hide and Unhide are both offered.
+        ids = b.js("return $$('.media-tile').slice(0, 3).map((t) => Number(t.dataset.id));")
+        check(ids and all(i in hidden for i in ids), f"hidden=only shows non-hidden items: {ids}")
+        click_tile(b, f"$('[data-id=\"{ids[0]}\"]')", ctrl=True)
+        b.wait("!$('[data-testid=bulk-bar]').hidden", what="bulk bar")
+        acts = b.js("return $$('[data-testid=bulk-bar] [data-action]').map((x) => x.dataset.action);")
+        check("media.hide" in acts and "media.unhide" in acts, f"hidden=only bulk bar: {acts}")
+        b.key(ESC)
+        # Choosing "without hidden" navigates: no `hidden=`, no Unhide.
+        b.js("fill($('[data-testid=filter-hidden]'), ''); return true;")
+        b.wait("!new URLSearchParams(location.search).has('hidden')", what="hidden removed from the URL")
+        grid_ready(b)
+        b.wait(f"$('[data-testid=filter-hidden]').value === '' && $$('.media-tile:not(.is-video)').some((t) => !{json.dumps(hidden)}.includes(Number(t.dataset.id)))", what="timeline without hidden")
+        tid = b.js(f"return $$('.media-tile:not(.is-video)').map((t) => Number(t.dataset.id)).find((id) => !{json.dumps(hidden)}.includes(id));")
+        b.js(GRID + "G().selection.clear(); return true;")
+        click_tile(b, f"$('[data-id=\"{tid}\"]')", ctrl=True)
+        b.wait("!$('[data-testid=bulk-bar]').hidden", what="bulk bar")
+        acts = b.js("return $$('[data-testid=bulk-bar] [data-action]').map((x) => x.dataset.action);")
+        check("media.hide" in acts and "media.unhide" not in acts, f"plain timeline bulk bar: {acts}")
+        b.key(ESC)
+        # Choosing a value in the select navigates to it.
+        b.js("fill($('[data-testid=filter-hidden]'), 'true'); return true;")
+        b.wait("new URLSearchParams(location.search).get('hidden') === 'true'", what="select → hidden=true in the URL")
+        grid_ready(b)
+        # The map: the select shows the URL's value and the clusters read carries it.
+        b.goto(s.url("/map?hidden=only"))
+        b.wait_route("/map")
+        b.wait("$('[data-testid=map]') && $('.map-filters [data-testid=filter-hidden]')", what="map hidden select")
+        check(b.js("return $('.map-filters [data-testid=filter-hidden]').value;") == "only", "map select does not show hidden=only")
+        b.wait("(await import('/mock/mock.js')).callLog().some((c) => c.path === '/map/clusters' && c.query.includes('hidden=only'))", what="clusters with hidden=only")
+        b.js("fill($('.map-filters [data-testid=filter-hidden]'), 'true'); return true;")
+        b.wait("new URLSearchParams(location.search).get('hidden') === 'true'", what="map: hidden=true in the URL")
+        b.wait("(await import('/mock/mock.js')).callLog().some((c) => c.path === '/map/clusters' && c.query.includes('hidden=true'))", what="clusters with hidden=true")
+        chips = b.js("return $$('.map-chip').map((c) => c.textContent);")
+        check(not [c for c in chips if "idden" in c], f"a hidden chip next to the select: {chips}")
+        out.append("map select only → true")
+        return "; ".join(out)
+
+    def origin_filter():
+        # The timeline's origin select lists /media/origins (read without the origin
+        # params); choosing the phone sends origin=device&origin_device=3; the viewer's
+        # info panel names the origin.
+        b.goto(s.url("/?mock=1"))
+        b.wait_route("/")
+        grid_ready(b)
+        b.wait("$('[data-testid=filter-origin] option[value=\"device:3\"]')", what="origin options")
+        opts = b.js("return $$('[data-testid=filter-origin] option').map((o) => [o.value, o.textContent]);")
+        values = [v for v, _ in opts]
+        check(values == ["", "shotwell", "device", "device:3", "web"], f"origin options {opts}")
+        check("Pixel 8" in dict(opts)["device:3"], f"phone option {opts}")
+        n0 = calls_len()
+        b.js("fill($('[data-testid=filter-origin]'), 'device:3'); return true;")
+        b.wait("new URLSearchParams(location.search).get('origin') === 'device' && new URLSearchParams(location.search).get('origin_device') === '3'", what="origin in the URL")
+        # The old view stays in the DOM (inert) until the new one resolves: wait for the grid
+        # that carries the new filter, not for any ready grid.
+        b.wait(f"{GX} && {GX}.source.filters.origin_device === 3 && $('[data-testid=media-grid]').dataset.ready === 'true' && $$('.media-tile').length > 0", 20, "the phone's grid")
+        b.wait("$('[data-testid=filter-origin]').value === 'device:3'", what="select shows the phone")
+        calls = calls_since(n0)
+        media = [dict(urllib.parse.parse_qsl(c["query"].lstrip("?"))) for c in calls if c["method"] == "GET" and c["path"] == "/media"]
+        check(media and all(q.get("origin") == "device" and q.get("origin_device") == "3" for q in media), f"/media reads {media[-3:]}")
+        facet = [c["query"] for c in calls if c["path"] == "/media/origins"]
+        check(facet and not [q for q in facet if "origin" in q], f"/media/origins read with origin params: {facet}")
+        tid = tile_ids(1)[0]
+        b.click(f"$('[data-id=\"{tid}\"]')")
+        b.wait("$('[data-testid=viewer]') && $('[data-testid=viewer-origin]')", what="viewer info origin row")
+        row = b.js("return norm($('[data-testid=viewer-origin]').textContent);")
+        check(row == "phone “Pixel 8”", f"info panel origin {row!r}")
+        b.key(ESC)
+        b.wait("!new URLSearchParams(location.search).has('view')", what="viewer closed")
+        # The map keeps the pair as one chip; removing it drops both parameters.
+        b.goto(s.url("/map?origin=device&origin_device=3"))
+        b.wait_route("/map")
+        b.wait("$('[data-testid=map]') && $$('.map-chip').some((c) => c.textContent.includes('phone #3'))", what="map origin chip")
+        b.wait("(await import('/mock/mock.js')).callLog().some((c) => c.path === '/map/clusters' && c.query.includes('origin_device=3'))", what="clusters with the phone")
+        b.click("$$('.map-chip').find((c) => c.textContent.includes('phone #3')).querySelector('button')")
+        b.wait("!new URLSearchParams(location.search).has('origin') && !new URLSearchParams(location.search).has('origin_device')", what="map origin chip removed")
+        # A stale or hand-made URL: a phone id implies `device` whatever `origin` says, and an
+        # invalid id is ignored (the server would refuse both pairs as sent).
+        clusters = "(await import('/mock/mock.js')).callLog().filter((c) => c.path === '/map/clusters').map((c) => c.query)"
+        b.goto(s.url("/map?origin=web&origin_device=3"))
+        b.wait_route("/map")
+        b.wait(f"{clusters}.length > 0", what="clusters read")
+        sent = [dict(urllib.parse.parse_qsl(q.lstrip("?"))) for q in b.js(f"return {clusters};")]
+        check(all(q.get("origin") == "device" and q.get("origin_device") == "3" for q in sent), f"map with a mismatched pair sent {sent}")
+        check(not b.js("return !!$('.error-panel');"), "error panel on the map with a mismatched origin pair")
+        b.goto(s.url("/map?origin=web&origin_device=0"))
+        b.wait_route("/map")
+        b.wait(f"{clusters}.length > 0", what="clusters read")
+        sent = [dict(urllib.parse.parse_qsl(q.lstrip("?"))) for q in b.js(f"return {clusters};")]
+        check(all(q.get("origin") == "web" and "origin_device" not in q for q in sent), f"map with phone id 0 sent {sent}")
+        chips = b.js("return $$('.map-chip').map((c) => norm(c.textContent));")
+        check(chips and not [c for c in chips if "phone" in c], f"the chip names the filter that is applied: {chips}")
+        b.goto(s.url("/?origin_device=0"))
+        b.wait_route("/")
+        grid_ready(b)
+        reads = b.js("return (await import('/mock/mock.js')).callLog().filter((c) => c.path === '/media').map((c) => c.query);")
+        check(reads and not [q for q in reads if "origin" in q], f"timeline with phone id 0 sent {reads}")
+        return f"{len(opts)} options; {len(media)} /media reads with the phone; info row {row!r}; map chip; stale pairs"
 
     def viewer_role_hides_actions():
         b.goto(s.url("/?mock=viewer"))
@@ -875,7 +1018,7 @@ def mock_suite(s: Suite):
         grid_ready(b)
         time.sleep(0.5)
         check(b.js("return location.search;") == "?mock=1", "the fresh navigation was replaced")
-        vid = b.js(GRID + "for (const s of G().source.segments) { await G().loadSegment(s); const v = (s.items || []).find((x) => x.kind === 'video'); if (v) return v.id; } return null;")
+        vid = b.js(GRID + "const g = G(); for (const s of g.source.segments) { await g.loadSegment(s); const v = (s.items || []).find((x) => x.kind === 'video'); if (v) return v.id; } return null;")
         check(vid, "no video in the mock library")
         b.goto(s.url(f"/?view={vid}"))
         b.wait("$('[data-testid=viewer]') && $('.viewer-video')", 15, "video element")
@@ -883,7 +1026,11 @@ def mock_suite(s: Suite):
         # The mock serves an SVG: the stream fails, the original is tried, then a notice.
         b.wait("!$('.viewer-notice').hidden || $('.viewer-video').readyState > 0", 15, "fallback handled")
         b.key(ESC)
-        live = b.js(GRID + "for (const s of G().source.segments) { await G().loadSegment(s); const v = (s.items || []).find((x) => x.live); if (v) return v.id; } return null;")
+        # If the route had not finished rendering, closing the deep-linked viewer re-renders
+        # the timeline with a new grid: wait for it before using it.
+        b.wait("!$('[data-testid=viewer]') && document.documentElement.dataset.routeState === 'ready'", 15, "viewer closed")
+        grid_ready(b)
+        live = b.js(GRID + "const g = G(); for (const s of g.source.segments) { await g.loadSegment(s); const v = (s.items || []).find((x) => x.live); if (v) return v.id; } return null;")
         check(live, "no Live Photo in the mock library")
         b.goto(s.url(f"/?view={live}"))
         b.wait("$('.viewer-live') && !$('.viewer-live').hidden && $('[data-testid=viewer-info] dl')", 15, "Live Photo button")
@@ -899,7 +1046,7 @@ def mock_suite(s: Suite):
         return f"video {vid} src {src}; live photo {live}: 503 → retry → stream → file fallback → download {href}"
 
     def version_switcher():
-        raw = b.js(GRID + "for (const s of G().source.segments) { await G().loadSegment(s); const v = (s.items || []).find((x) => x.format === 'raw'); if (v) return v.id; } return null;")
+        raw = b.js(GRID + "const g = G(); for (const s of g.source.segments) { await g.loadSegment(s); const v = (s.items || []).find((x) => x.format === 'raw'); if (v) return v.id; } return null;")
         check(raw, "no RAW item in the mock library")
         b.goto(s.url(f"/?view={raw}"))
         b.wait("$('[data-testid=viewer]') && $('.viewer-files [data-action=show-version]')", 15, "version buttons")
@@ -1030,6 +1177,8 @@ def mock_suite(s: Suite):
     s.step("viewer role: no editing actions", viewer_role_hides_actions)
     s.step("editor role: no Ctrl+H, no Hide action (admin has it)", editor_no_hiding)
     s.step("stale hidden= in the URL (editor, viewer)", stale_hidden_parameter)
+    s.step("admin hidden filter: timeline + map selects, Unhide", admin_hidden_filter)
+    s.step("origin filter: select from /media/origins, phone, info row", origin_filter)
     s.step("missing files: offline items, remove from library", missing_files)
     s.step("folders: tree per root, folder / subfolders / root itself", folders_view)
     s.step("viewer: open, navigate, zoom, close, Back", viewer_navigation)
@@ -1137,7 +1286,7 @@ def real_suite(s: Suite, server: GalleryServer, binary: str):
         return f"media {vid} ({path}): title, 5★, flag persisted"
 
     def video_viewer():
-        vid = b.js(GRID + "for (const s of G().source.segments) { await G().loadSegment(s); const v = (s.items || []).find((x) => x.kind === 'video'); if (v) return v.id; } return null;")
+        vid = b.js(GRID + "const g = G(); for (const s of g.source.segments) { await g.loadSegment(s); const v = (s.items || []).find((x) => x.kind === 'video'); if (v) return v.id; } return null;")
         if not vid:
             return "no video imported (ffmpeg missing?)"
         b.goto(s.url(f"/?view={vid}"))

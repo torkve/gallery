@@ -19,6 +19,26 @@ string_enum! {
 }
 
 string_enum! {
+    /// Where an item was imported from, derived from its import roll
+    /// (`import_rolls.source`) and its Shotwell id. An uploader's roll wins over a later
+    /// Shotwell adoption; a Shotwell id wins over a reconcile roll.
+    pub enum MediaOrigin {
+        /// Imported from (or adopted by) the Shotwell library.
+        Shotwell => "shotwell",
+        /// Uploaded by a paired phone.
+        Device => "device",
+        /// Uploaded in the browser.
+        Web => "web",
+        /// `gallery import`.
+        Cli => "cli",
+        /// Found by the filesystem reconcile / watcher.
+        Reconcile => "reconcile",
+        /// No import record (e.g. a "Duplicate" copy).
+        Other => "other",
+    }
+}
+
+string_enum! {
     /// Role of a file belonging to a media item.
     ///
     /// The master file is described by the `media` row itself; `media_files` stores

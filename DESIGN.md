@@ -513,10 +513,13 @@ POST   /admin/jobs/{id}/retry|cancel    POST /admin/reconcile
 GET  /media?sort=&order=&event=&tag=&person=&rating_min=&flagged=&kind=&from=&to=
             &bbox=&place=&q=&search=&trash=&hidden=&roll=&undated=&offline=
             &local_from=&local_to=&folder_root=&folder=&subfolders=
+            &origin=&origin_device=
             &query=<SearchQuery JSON>
 GET  /media/buckets?by=month|day            counts for the timeline scrubber
 GET  /media/folders                         directory tree of the roots with counts
                                             (same filters; relative paths only)
+GET  /media/origins                         import origins (Shotwell, phone, browser, …)
+                                            with counts (same filters)
 GET  /media/tags?ids=…                      explicit tags of many media at once
 GET  /media/{id}                            detail (exif, tags, event, faces, place, files)
 PATCH /media/{id}                           title, comment, rating, flagged, hidden,

@@ -583,7 +583,23 @@ def mock_steps(s):
         for k in ("rmax", "noevent"):
             b.click(f"$('.adhoc-chip[data-filter={k}] button')")
             b.wait(f"!new URLSearchParams(location.search).has('{k}')", what=f"{k} chip removed")
-        return f"URL {url}; query criteria {ops}"
+        # An administrator's hidden-items chip (GET /media hidden=); "Save as search" leaves
+        # it out and says so.
+        b.click("$('[data-testid=adhoc-add]')")
+        b.click("byText('.menu button', 'Only hidden items')")
+        b.wait("new URLSearchParams(location.search).get('hidden') === 'only' && $('.adhoc-chip[data-filter=hidden]')", what="hidden chip")
+        b.wait("$('.search-results [data-testid=media-grid]') && $('.search-results [data-testid=media-grid]')._grid.source.filters.hidden === 'only'", what="grid with hidden=only")
+        b.click("$('[data-action=save-adhoc]')")
+        b.wait_route("/searches/new")
+        b.wait("$$('.toast').some((x) => x.textContent.includes('hidden-items filter is not saved'))", what="not-saved notice")
+        ast = b.js("return new URLSearchParams(location.search).get('ast');")
+        check("hidden" not in ast and '"kind"' in ast, f"builder AST {ast}")
+        b.js("history.back(); return true;")
+        b.wait_route("/searches")
+        b.wait("$('.adhoc-chip[data-filter=hidden]')", what="back on the search with the hidden chip")
+        b.click("$('.adhoc-chip[data-filter=hidden] button')")
+        b.wait("!new URLSearchParams(location.search).has('hidden') && !$('.adhoc-chip[data-filter=hidden]')", what="hidden chip removed")
+        return f"URL {url}; query criteria {ops}; hidden chip not saved"
 
     def save_adhoc_and_builder():
         b.click("$('[data-action=save-adhoc]')")
@@ -714,6 +730,45 @@ def mock_steps(s):
         b.wait("$('.search-rule.invalid')", what="incomplete folder rule flagged")
         check(len(mlog()) == n1, "an incomplete folder rule was sent")
         return f"describe + round trip; builder saved {json.dumps(want, ensure_ascii=False)}"
+
+    def search_origin():
+        phone = {"op": "origin", "origin": "device", "device": 3}
+        shot = {"op": "origin", "origin": "shotwell"}
+        res = b.js("""const q = await import('/js/views/search/query.js'); const d = await import('/js/views/search/describe.js');
+          const phone = %s, shot = %s;
+          return { back: q.toAst(q.fromAst({ op: 'all', of: [phone, shot] })), phone: d.describe(phone), shot: d.describe(shot),
+                   bad: q.validate(q.fromAst({ op: 'origin', origin: 'web', device: 3 })).length,
+                   media: q.adhocToMedia(q.adhocFromQuery(new URLSearchParams('origin=web&origin_device=3'))),
+                   ast: q.adhocToAst(q.adhocFromQuery(new URLSearchParams('origin_device=3'))),
+                   url: q.adhocToSearch(q.adhocFromQuery(new URLSearchParams('origin=cli&junk=1'))) };""" % (json.dumps(phone), json.dumps(shot)))
+        check(res["back"] == {"op": "all", "of": [phone, shot]}, f"round trip {res['back']}")
+        check(res["phone"] == "Uploaded by phone #3" and res["shot"] == "Imported from: Shotwell", f"describe {res}")
+        check(res["bad"] == 1, f"a device with origin web validated: {res['bad']}")
+        check(res["media"] == {"origin": "device", "origin_device": 3}, f"ad-hoc → /media {res['media']}")
+        check(res["ast"] == {"op": "all", "of": [phone]} and res["url"] == "?origin=cli", f"ad-hoc → AST / URL {res}")
+        # The builder lists the phones from /media/origins, keeps the rule and saves a change.
+        b.goto(s.url("/searches/new?" + urllib.parse.urlencode({"ast": json.dumps({"op": "all", "of": [phone]})})))
+        b.wait_route("/searches/new")
+        b.wait("$('select[data-field=origin]') && [...$('select[data-field=origin]').options].some((o) => o.value === 'device:3' && o.textContent.includes('Pixel 8'))", what="phones from /media/origins")
+        state = b.js("const sel = $('select[data-field=origin]'); return { value: sel.value, opts: [...sel.options].map((o) => o.value) };")
+        check(state["value"] == "device:3" and state["opts"][:6] == ["shotwell", "device", "web", "cli", "reconcile", "other"], f"builder {state}")
+        n0 = len(mlog())
+        b.js("fill($('input[name=name]'), 'Из браузера'); fill($('select[data-field=origin]'), 'web'); return true;")
+        b.click("$('button[type=submit]')")
+        b.wait_route("/searches/:id")
+        made = [x for x in mlog()[n0:] if x["path"] == "/searches" and x["method"] == "POST"]
+        want = {"op": "all", "of": [{"op": "origin", "origin": "web"}]}
+        check(len(made) == 1 and made[0]["body"]["query"] == want, f"saved {made}")
+        summary = b.js("return norm($('.saved-search-summary').textContent);")
+        check(summary == "Imported from: browser upload", f"summary {summary!r}")
+        # The ad-hoc chip names the phone; the results are read with the origin pair.
+        b.goto(s.url("/searches?origin_device=3"))
+        b.wait_route("/searches")
+        b.wait("$('.adhoc-chip[data-filter=origin]') && $('.adhoc-chip[data-filter=origin]').textContent.includes('Pixel 8')", what="origin chip")
+        b.wait("$('.search-results [data-testid=media-grid]') && $('.search-results [data-testid=media-grid]')._grid.source.filters.origin_device === 3", what="grid with the phone")
+        b.click("$('.adhoc-chip[data-filter=origin] button')")
+        b.wait("!new URLSearchParams(location.search).has('origin_device') && !$('.adhoc-chip[data-filter=origin]')", what="origin chip removed")
+        return f"describe + round trip + ad-hoc; builder saved {json.dumps(want)}; chip"
 
     def duplicates_view():
         b.click("$('nav#nav a[data-nav=duplicates]')")
@@ -905,6 +960,7 @@ def mock_steps(s):
     s.step("search: save as search via the builder", save_adhoc_and_builder)
     s.step("search: edit (none group) + delete", edit_and_delete_search)
     s.step("search: missing-file and folder criteria (describe, builder)", search_offline_folder)
+    s.step("search: origin criterion (describe, ad-hoc, builder)", search_origin)
     s.step("duplicates: compare + keep", duplicates_view)
     s.step("upload: protocol outcomes + batch options", upload_page)
     s.step("upload: pause / resume / cancel", upload_pause_resume_cancel)

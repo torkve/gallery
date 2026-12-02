@@ -10,7 +10,9 @@ use crate::example::{Example, example_sha256, example_time};
 use crate::geo::{BBox, GeoPoint};
 use crate::hash::Sha256Digest;
 use crate::ids::*;
-use crate::media::{FileRole, MediaFormat, MediaKind, Orientation, Rating, RawDeveloper};
+use crate::media::{
+    FileRole, MediaFormat, MediaKind, MediaOrigin, Orientation, Rating, RawDeveloper,
+};
 use crate::search::KindFilter;
 use crate::time::{LocalDateTime, TakenAt, Timestamp};
 
@@ -105,6 +107,14 @@ macro_rules! media_filter_query {
             /// Only media of this import roll.
             #[serde(default, skip_serializing_if = "Option::is_none")]
             pub roll: Option<ImportRollId>,
+            /// Only media imported from this origin (see `MediaOrigin`).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub origin: Option<$crate::media::MediaOrigin>,
+            /// Only media uploaded by this paired device; implies `origin=device` (any
+            /// other `origin` is `422 validation_failed`, `details.field =
+            /// "origin_device"`). An unknown device lists nothing.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub origin_device: Option<$crate::ids::DeviceId>,
             /// `true` lists only items without capture time, `false` only items with one.
             #[serde(default, skip_serializing_if = "Option::is_none")]
             pub undated: Option<bool>,
@@ -262,6 +272,67 @@ impl Example for FoldersResponse {
                 e("2024", 0, 440),
                 e("2024/04", 128, 128),
                 e("2024/05", 312, 312),
+            ],
+        }
+    }
+}
+
+media_filter_query! {
+    /// `GET /media/origins` query: the filters restrict which media are counted.
+    pub struct OriginsQuery {}
+}
+
+impl Example for OriginsQuery {
+    fn example() -> Self {
+        Self {
+            kind: Some(KindFilter::Photo),
+            ..Self::default()
+        }
+    }
+}
+
+/// Matching media of one origin (one row per uploading device for `device`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OriginCount {
+    /// The origin (`GET /media?origin=`).
+    pub origin: MediaOrigin,
+    /// The uploading device (`origin = device`; `null` for uploads of phones whose owner
+    /// was deleted). Filter with `origin_device=`.
+    pub device: Option<DeviceRef>,
+    /// Matching media.
+    pub count: u64,
+}
+
+/// `GET /media/origins` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OriginsResponse {
+    /// Origins with at least one matching item, in `MediaOrigin` order (devices by id).
+    pub origins: Vec<OriginCount>,
+}
+
+impl Example for OriginsResponse {
+    fn example() -> Self {
+        Self {
+            origins: vec![
+                OriginCount {
+                    origin: MediaOrigin::Shotwell,
+                    device: None,
+                    count: 41_210,
+                },
+                OriginCount {
+                    origin: MediaOrigin::Device,
+                    device: Some(DeviceRef {
+                        id: DeviceId(3),
+                        name: "Pixel 8".into(),
+                        revoked: false,
+                    }),
+                    count: 1_532,
+                },
+                OriginCount {
+                    origin: MediaOrigin::Web,
+                    device: None,
+                    count: 87,
+                },
             ],
         }
     }
@@ -466,6 +537,26 @@ pub struct PlaceRef {
     pub country: String,
 }
 
+/// A paired device an item was uploaded from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DeviceRef {
+    /// Device id.
+    pub id: DeviceId,
+    /// Name given at pairing.
+    pub name: String,
+    /// The device was unpaired (its uploads keep naming it).
+    pub revoked: bool,
+}
+
+/// Where an item was imported from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MediaOriginInfo {
+    /// The origin (`GET /media?origin=`).
+    pub source: MediaOrigin,
+    /// The uploading device (`source = device`; `null` once its owner was deleted).
+    pub device: Option<DeviceRef>,
+}
+
 /// `GET /media/{id}` and mutation responses.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct MediaDetail {
@@ -486,6 +577,8 @@ pub struct MediaDetail {
     pub file_mtime: Option<Timestamp>,
     /// Import roll.
     pub import_roll_id: Option<ImportRollId>,
+    /// Where the item was imported from.
+    pub origin: MediaOriginInfo,
     /// Camera facts.
     pub exif: ExifInfo,
     /// Location.
@@ -517,6 +610,14 @@ impl Example for MediaDetail {
             imported_at: example_time(3600),
             file_mtime: Some(example_time(60)),
             import_roll_id: Some(ImportRollId(5)),
+            origin: MediaOriginInfo {
+                source: MediaOrigin::Device,
+                device: Some(DeviceRef {
+                    id: DeviceId(3),
+                    name: "Pixel 8".into(),
+                    revoked: false,
+                }),
+            },
             exif: ExifInfo {
                 camera_make: Some("NIKON CORPORATION".into()),
                 camera_model: Some("NIKON D750".into()),

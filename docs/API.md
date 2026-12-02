@@ -96,6 +96,7 @@ sync — are specified in [PROTOCOL.md](PROTOCOL.md). JSON Schemas of every type
 | `GET` | [`/media`](#route-get-media) | role ≥ viewer | List media (filters, sort, keyset pagination) |
 | `GET` | [`/media/buckets`](#route-get-media-buckets) | role ≥ viewer | Counts per month/day for the timeline scrubber |
 | `GET` | [`/media/folders`](#route-get-media-folders) | role ≥ viewer | Directory tree of the library roots with item counts |
+| `GET` | [`/media/origins`](#route-get-media-origins) | role ≥ viewer | Where the matching media were imported from, with counts |
 | `GET` | [`/media/tags`](#route-get-media-tags) | role ≥ viewer | Explicitly attached tags of many media at once |
 | `GET` | [`/media/{id}`](#route-get-media-id) | role ≥ viewer | Media detail |
 | `PATCH` | [`/media/{id}`](#route-patch-media-id) | role ≥ editor | Update title, comment, rating, flag, hidden (admin only), time, location, developer, current file |
@@ -1469,7 +1470,7 @@ List media (filters, sort, keyset pagination)
 - **Auth:** role ≥ viewer
 - **Query:** [`MediaListQuery`](#type-medialistquery)
 - **Response:** `200`, `application/json` [`PageOfMediaSummary`](#type-pageofmediasummary)
-- **Notes:** Hidden items exist only for administrators: `hidden=true|only` is `403 forbidden` for anybody else (here and on `/media/buckets`, `/media/folders`, `/map/clusters`), and every route addressing a hidden item by id answers them exactly as for an id that does not exist.
+- **Notes:** Hidden items exist only for administrators: `hidden=true|only` is `403 forbidden` for anybody else (here and on `/media/buckets`, `/media/folders`, `/media/origins`, `/map/clusters`), and every route addressing a hidden item by id answers them exactly as for an id that does not exist.
 
 Example request:
 
@@ -1591,6 +1592,50 @@ Example response (`200`):
 }
 ```
 
+<a id="route-get-media-origins"></a>
+### `GET /api/v1/media/origins`
+
+Where the matching media were imported from, with counts
+
+- **Auth:** role ≥ viewer
+- **Query:** [`OriginsQuery`](#type-originsquery)
+- **Response:** `200`, `application/json` [`OriginsResponse`](#type-originsresponse)
+- **Notes:** One row per origin with at least one matching item; phone uploads have one row per uploading device (its name, and `revoked` once unpaired; `device: null` for phones whose owner was deleted). List an origin with `GET /media?origin=` (and `origin_device=` for a device). An origin is classified from the item's import roll and Shotwell id: an uploader's roll (`device`, `web`, `cli`) wins, then `shotwell` (a Shotwell roll or id), then `reconcile`, else `other`.
+
+Example request:
+
+```http
+GET /api/v1/media/origins?kind=photo
+```
+
+Example response (`200`):
+
+```json
+{
+  "origins": [
+    {
+      "origin": "shotwell",
+      "device": null,
+      "count": 41210
+    },
+    {
+      "origin": "device",
+      "device": {
+        "id": 3,
+        "name": "Pixel 8",
+        "revoked": false
+      },
+      "count": 1532
+    },
+    {
+      "origin": "web",
+      "device": null,
+      "count": 87
+    }
+  ]
+}
+```
+
 <a id="route-get-media-tags"></a>
 ### `GET /api/v1/media/tags`
 
@@ -1671,6 +1716,14 @@ Example response (`200`):
   "imported_at": "2024-05-17T10:30:00Z",
   "file_mtime": "2024-05-17T09:31:00Z",
   "import_roll_id": 5,
+  "origin": {
+    "source": "device",
+    "device": {
+      "id": 3,
+      "name": "Pixel 8",
+      "revoked": false
+    }
+  },
   "exif": {
     "camera_make": "NIKON CORPORATION",
     "camera_model": "NIKON D750",
@@ -1839,6 +1892,14 @@ Example response (`200`):
   "imported_at": "2024-05-17T10:30:00Z",
   "file_mtime": "2024-05-17T09:31:00Z",
   "import_roll_id": 5,
+  "origin": {
+    "source": "device",
+    "device": {
+      "id": 3,
+      "name": "Pixel 8",
+      "revoked": false
+    }
+  },
   "exif": {
     "camera_make": "NIKON CORPORATION",
     "camera_model": "NIKON D750",
@@ -2317,6 +2378,14 @@ Example response (`201`):
   "imported_at": "2024-05-17T10:30:00Z",
   "file_mtime": "2024-05-17T09:31:00Z",
   "import_roll_id": 5,
+  "origin": {
+    "source": "device",
+    "device": {
+      "id": 3,
+      "name": "Pixel 8",
+      "revoked": false
+    }
+  },
   "exif": {
     "camera_make": "NIKON CORPORATION",
     "camera_model": "NIKON D750",
@@ -5808,6 +5877,26 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
       "minimum": 1,
       "description": "Only media of this import roll."
     },
+    "origin": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MediaOrigin"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Only media imported from this origin (see `MediaOrigin`)."
+    },
+    "origin_device": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int64",
+      "minimum": 1,
+      "description": "Only media uploaded by this paired device; implies `origin=device` (any\nother `origin` is `422 validation_failed`, `details.field =\n\"origin_device\"`). An unknown device lists nothing."
+    },
     "undated": {
       "type": [
         "boolean",
@@ -7552,6 +7641,37 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
     "attested"
   ],
   "description": "A paired device."
+}
+```
+
+<a id="type-deviceref"></a>
+### `DeviceRef`
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "id": {
+      "type": "integer",
+      "format": "int64",
+      "minimum": 1,
+      "description": "Device id."
+    },
+    "name": {
+      "type": "string",
+      "description": "Name given at pairing."
+    },
+    "revoked": {
+      "type": "boolean",
+      "description": "The device was unpaired (its uploads keep naming it)."
+    }
+  },
+  "required": [
+    "id",
+    "name",
+    "revoked"
+  ],
+  "description": "A paired device an item was uploaded from."
 }
 ```
 
@@ -9312,6 +9432,26 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
       "minimum": 1,
       "description": "Only media of this import roll."
     },
+    "origin": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MediaOrigin"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Only media imported from this origin (see `MediaOrigin`)."
+    },
+    "origin_device": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int64",
+      "minimum": 1,
+      "description": "Only media uploaded by this paired device; implies `origin=device` (any\nother `origin` is `422 validation_failed`, `details.field =\n\"origin_device\"`). An unknown device lists nothing."
+    },
     "undated": {
       "type": [
         "boolean",
@@ -10209,6 +10349,26 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
       "minimum": 1,
       "description": "Only media of this import roll."
     },
+    "origin": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MediaOrigin"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Only media imported from this origin (see `MediaOrigin`)."
+    },
+    "origin_device": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int64",
+      "minimum": 1,
+      "description": "Only media uploaded by this paired device; implies `origin=device` (any\nother `origin` is `422 validation_failed`, `details.field =\n\"origin_device\"`). An unknown device lists nothing."
+    },
     "undated": {
       "type": [
         "boolean",
@@ -10470,6 +10630,10 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
       "minimum": 1,
       "description": "Import roll."
     },
+    "origin": {
+      "$ref": "#/$defs/MediaOriginInfo",
+      "description": "Where the item was imported from."
+    },
     "exif": {
       "$ref": "#/$defs/ExifInfo",
       "description": "Camera facts."
@@ -10565,6 +10729,7 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
     "size",
     "orientation",
     "imported_at",
+    "origin",
     "exif",
     "tags",
     "faces",
@@ -10971,6 +11136,26 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
       "minimum": 1,
       "description": "Only media of this import roll."
     },
+    "origin": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MediaOrigin"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Only media imported from this origin (see `MediaOrigin`)."
+    },
+    "origin_device": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int64",
+      "minimum": 1,
+      "description": "Only media uploaded by this paired device; implies `origin=device` (any\nother `origin` is `422 validation_failed`, `details.field =\n\"origin_device\"`). An unknown device lists nothing."
+    },
     "undated": {
       "type": [
         "boolean",
@@ -11033,6 +11218,77 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
     }
   },
   "description": "`GET /media` query. All filters combine with AND."
+}
+```
+
+<a id="type-mediaorigin"></a>
+### `MediaOrigin`
+
+```json
+{
+  "oneOf": [
+    {
+      "type": "string",
+      "const": "shotwell",
+      "description": "Imported from (or adopted by) the Shotwell library."
+    },
+    {
+      "type": "string",
+      "const": "device",
+      "description": "Uploaded by a paired phone."
+    },
+    {
+      "type": "string",
+      "const": "web",
+      "description": "Uploaded in the browser."
+    },
+    {
+      "type": "string",
+      "const": "cli",
+      "description": "`gallery import`."
+    },
+    {
+      "type": "string",
+      "const": "reconcile",
+      "description": "Found by the filesystem reconcile / watcher."
+    },
+    {
+      "type": "string",
+      "const": "other",
+      "description": "No import record (e.g. a \"Duplicate\" copy)."
+    }
+  ],
+  "description": "Where an item was imported from, derived from its import roll\n(`import_rolls.source`) and its Shotwell id. An uploader's roll wins over a later\nShotwell adoption; a Shotwell id wins over a reconcile roll."
+}
+```
+
+<a id="type-mediaorigininfo"></a>
+### `MediaOriginInfo`
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "source": {
+      "$ref": "#/$defs/MediaOrigin",
+      "description": "The origin (`GET /media?origin=`)."
+    },
+    "device": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DeviceRef"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The uploading device (`source = device`; `null` once its owner was deleted)."
+    }
+  },
+  "required": [
+    "source"
+  ],
+  "description": "Where an item was imported from."
 }
 ```
 
@@ -11409,6 +11665,289 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
     }
   ],
   "description": "Which modification a [`SearchQuery::ModifiedBy`] criterion looks at."
+}
+```
+
+<a id="type-origincount"></a>
+### `OriginCount`
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "origin": {
+      "$ref": "#/$defs/MediaOrigin",
+      "description": "The origin (`GET /media?origin=`)."
+    },
+    "device": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DeviceRef"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The uploading device (`origin = device`; `null` for uploads of phones whose owner\nwas deleted). Filter with `origin_device=`."
+    },
+    "count": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "description": "Matching media."
+    }
+  },
+  "required": [
+    "origin",
+    "count"
+  ],
+  "description": "Matching media of one origin (one row per uploading device for `device`)."
+}
+```
+
+<a id="type-originsquery"></a>
+### `OriginsQuery`
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "event": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int64",
+      "minimum": 1,
+      "description": "Only media of this event."
+    },
+    "tag": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int64",
+      "minimum": 1,
+      "description": "Only media with this tag or any of its descendants."
+    },
+    "person": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int64",
+      "minimum": 1,
+      "description": "Only media showing this person (confirmed faces)."
+    },
+    "rating_min": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": -1,
+      "maximum": 5,
+      "description": "Minimum rating (−1…5)."
+    },
+    "flagged": {
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "description": "Flag state."
+    },
+    "kind": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/KindFilter"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Kind (`photo`, `video`, `raw`)."
+    },
+    "from": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date-time",
+      "description": "Captured at or after (RFC 3339)."
+    },
+    "to": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date-time",
+      "description": "Captured before (RFC 3339)."
+    },
+    "bbox": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Located inside `min_lon,min_lat,max_lon,max_lat`.",
+      "examples": [
+        "30.2,59.8,30.5,60.0"
+      ]
+    },
+    "place": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int64",
+      "minimum": 1,
+      "description": "Reverse-geocoded to this place."
+    },
+    "q": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Free text (title, comment, tags, event, file name, people, place)."
+    },
+    "search": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int64",
+      "minimum": 1,
+      "description": "Apply a saved search."
+    },
+    "trash": {
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "description": "`true` lists only trashed items; default lists only non-trashed."
+    },
+    "hidden": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/HiddenFilter"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "`true` includes hidden items, `only` lists only hidden items; default\n(`false`) excludes them. `true` and `only` are for administrators: anybody\nelse gets `403 forbidden` (`details.field = \"hidden\"`)."
+    },
+    "roll": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int64",
+      "minimum": 1,
+      "description": "Only media of this import roll."
+    },
+    "origin": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MediaOrigin"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Only media imported from this origin (see `MediaOrigin`)."
+    },
+    "origin_device": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int64",
+      "minimum": 1,
+      "description": "Only media uploaded by this paired device; implies `origin=device` (any\nother `origin` is `422 validation_failed`, `details.field =\n\"origin_device\"`). An unknown device lists nothing."
+    },
+    "undated": {
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "description": "`true` lists only items without capture time, `false` only items with one."
+    },
+    "offline": {
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "description": "`true` lists only items whose master file is missing from disk, `false`\nonly items whose file is present."
+    },
+    "folder_root": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int64",
+      "minimum": 1,
+      "description": "Only media in a directory of this library root (see `folder`; alone it means\nthe root's top directory)."
+    },
+    "folder": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Directory relative to `folder_root` (`2024/05`, no leading or trailing `/`;\nrequires `folder_root`)."
+    },
+    "subfolders": {
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "description": "With `folder_root`: include subdirectories (default `false`)."
+    },
+    "local_from": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date",
+      "description": "Captured on or after this local calendar day (`YYYY-MM-DD` of the wall-clock\ncapture time, the day `/media/buckets` counts by)."
+    },
+    "local_to": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date",
+      "description": "Captured before this local calendar day (exclusive; `local_from=2024-05-01&\nlocal_to=2024-06-01` is the bucket `2024-05`)."
+    },
+    "query": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Further criteria: a saved-search AST (`SearchQuery`, see `/searches`) as JSON\ntext, ANDed with the other filters (`query={\"op\":\"no_event\"}`, URL-encoded)."
+    }
+  },
+  "description": "`GET /media/origins` query: the filters restrict which media are counted."
+}
+```
+
+<a id="type-originsresponse"></a>
+### `OriginsResponse`
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "origins": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/OriginCount"
+      },
+      "description": "Origins with at least one matching item, in `MediaOrigin` order (devices by id)."
+    }
+  },
+  "required": [
+    "origins"
+  ],
+  "description": "`GET /media/origins` response."
 }
 ```
 
@@ -13607,6 +14146,33 @@ JSON Schema (draft 2020-12) of every named type; `$ref`s point into this list.
         "path"
       ],
       "description": "Master file in a directory of a library root."
+    },
+    {
+      "type": "object",
+      "properties": {
+        "op": {
+          "type": "string",
+          "const": "origin"
+        },
+        "origin": {
+          "$ref": "#/$defs/MediaOrigin",
+          "description": "The origin."
+        },
+        "device": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64",
+          "minimum": 1,
+          "description": "The uploading device (`origin` must be `device`)."
+        }
+      },
+      "required": [
+        "op",
+        "origin"
+      ],
+      "description": "Where the item was imported from; `device` narrows `origin: device` to one\npaired device (only with that origin)."
     }
   ],
   "description": "A boolean search expression over media."

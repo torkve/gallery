@@ -22,14 +22,15 @@ use gallery_types::api::Page;
 use gallery_types::api::common::{Cursor, effective_limit};
 use gallery_types::api::map::MapClustersQuery;
 use gallery_types::api::media::{
-    Bucket, BucketBy, BucketsQuery, BucketsResponse, FolderEntry, FoldersQuery, FoldersResponse,
-    HiddenFilter, MediaListQuery, MediaSort, MediaSummary, SortOrder,
+    Bucket, BucketBy, BucketsQuery, BucketsResponse, DeviceRef, FolderEntry, FoldersQuery,
+    FoldersResponse, HiddenFilter, MediaListQuery, MediaSort, MediaSummary, OriginCount,
+    OriginsQuery, OriginsResponse, SortOrder,
 };
 use gallery_types::search::{Cmp, DateCmp, KindFilter, ModifiedChange, TextField, TextMode};
 use gallery_types::tags::name_key;
 use gallery_types::{
-    BBox, EventId, ImportRollId, LocalDate, PersonId, PlaceId, Rating, RootId, SavedSearchId,
-    SearchQuery, TagId, Timestamp, Visibility,
+    BBox, DeviceId, EventId, ImportRollId, LocalDate, MediaOrigin, PersonId, PlaceId, Rating,
+    RootId, SavedSearchId, SearchQuery, TagId, Timestamp, Visibility,
 };
 
 use crate::error::{Error, Result};
@@ -98,6 +99,10 @@ pub struct FilterParams {
     pub hidden: Option<HiddenFilter>,
     /// Import roll.
     pub roll: Option<ImportRollId>,
+    /// Import origin.
+    pub origin: Option<MediaOrigin>,
+    /// Uploading device (implies `origin = device`).
+    pub origin_device: Option<DeviceId>,
     /// `true` = only items without capture time, `false` = only items with one.
     pub undated: Option<bool>,
     /// `true` = only items whose master file is missing, `false` = only present ones.
@@ -136,6 +141,8 @@ macro_rules! filter_params_from {
                     trash: q.trash,
                     hidden: q.hidden,
                     roll: q.roll,
+                    origin: q.origin,
+                    origin_device: q.origin_device,
                     undated: q.undated,
                     offline: q.offline,
                     folder_root: q.folder_root,
@@ -154,6 +161,7 @@ filter_params_from!(MediaListQuery);
 filter_params_from!(BucketsQuery);
 filter_params_from!(MapClustersQuery);
 filter_params_from!(FoldersQuery);
+filter_params_from!(OriginsQuery);
 
 /// A resolved filter: the AST plus the conditions the AST cannot express.
 #[derive(Debug, Clone, PartialEq)]
@@ -236,6 +244,23 @@ impl MediaFilter {
         }
         if let Some(roll) = p.roll {
             of.push(SearchQuery::Roll { roll });
+        }
+        match (p.origin, p.origin_device) {
+            (Some(MediaOrigin::Device) | None, Some(device)) => of.push(SearchQuery::Origin {
+                origin: MediaOrigin::Device,
+                device: Some(device),
+            }),
+            (Some(_), Some(_)) => {
+                return Err(Error::invalid(
+                    "origin_device",
+                    "requires `origin=device` (or no `origin`)",
+                ));
+            }
+            (Some(origin), None) => of.push(SearchQuery::Origin {
+                origin,
+                device: None,
+            }),
+            (None, None) => {}
         }
         if let Some(q) = &p.q {
             of.extend(free_text(q)?);
@@ -576,6 +601,52 @@ pub fn compile(q: &SearchQuery, out: &mut SqlBuf) {
             path,
             recursive,
         } => compile_folder(*root, path, *recursive, out),
+        SearchQuery::Origin { origin, device } => compile_origin(*origin, *device, out),
+    }
+}
+
+/// The origin of `media m` as text, over `LEFT JOIN import_rolls ir ON ir.id =
+/// m.import_roll_id`: the same classification as [`compile_origin`] (an uploader's roll
+/// first, then a Shotwell roll or id, then a reconcile roll, else `other`).
+pub(crate) const ORIGIN_CASE: &str = "CASE \
+     WHEN ir.source IN ('device', 'web', 'cli') THEN ir.source \
+     WHEN ir.source = 'shotwell' OR m.shotwell_id IS NOT NULL THEN 'shotwell' \
+     WHEN ir.source = 'reconcile' THEN 'reconcile' \
+     ELSE 'other' END";
+
+/// [`SearchQuery::Origin`]: no joins, and NULL only where "false" is meant (an item
+/// without a roll is in no uploader's roll).
+fn compile_origin(origin: MediaOrigin, device: Option<DeviceId>, out: &mut SqlBuf) {
+    match origin {
+        MediaOrigin::Device | MediaOrigin::Web | MediaOrigin::Cli => {
+            out.push("m.import_roll_id IN (SELECT id FROM import_rolls WHERE source = '")
+                .push(origin.as_str())
+                .push("'");
+            if let Some(device) = device {
+                out.push(" AND device_id = ").param(device.get());
+            }
+            out.push(")");
+        }
+        MediaOrigin::Shotwell => {
+            out.push(
+                "(EXISTS (SELECT 1 FROM import_rolls ir WHERE ir.id = m.import_roll_id \
+                 AND ir.source = 'shotwell') OR (m.shotwell_id IS NOT NULL AND NOT EXISTS \
+                 (SELECT 1 FROM import_rolls ir WHERE ir.id = m.import_roll_id \
+                 AND ir.source IN ('device', 'web', 'cli'))))",
+            );
+        }
+        MediaOrigin::Reconcile => {
+            out.push(
+                "(m.shotwell_id IS NULL AND EXISTS (SELECT 1 FROM import_rolls ir \
+                 WHERE ir.id = m.import_roll_id AND ir.source = 'reconcile'))",
+            );
+        }
+        MediaOrigin::Other => {
+            out.push(
+                "(m.shotwell_id IS NULL AND NOT EXISTS (SELECT 1 FROM import_rolls ir \
+                 WHERE ir.id = m.import_roll_id))",
+            );
+        }
     }
 }
 
@@ -1077,6 +1148,45 @@ pub fn folders(conn: &Connection, q: &FoldersQuery, vis: Visibility) -> Result<F
         })
         .collect();
     Ok(FoldersResponse { folders })
+}
+
+/// `GET /media/origins`: matching media per origin, phone uploads per device. Only
+/// origins with a matching item are listed, so a device's name reaches only callers who
+/// see something it uploaded.
+pub fn origins(conn: &Connection, q: &OriginsQuery, vis: Visibility) -> Result<OriginsResponse> {
+    sqlfn::register(conn)?;
+    let filter = MediaFilter::resolve(conn, &FilterParams::from(q), vis)?;
+    let mut sql = SqlBuf::default();
+    sql.push("SELECT ").push(ORIGIN_CASE).push(
+        " AS origin, CASE WHEN ir.source = 'device' THEN ir.device_id END AS device, \
+             d.name, d.revoked_at IS NOT NULL, count(*) \
+             FROM media m LEFT JOIN import_rolls ir ON ir.id = m.import_roll_id \
+             LEFT JOIN devices d ON d.id = ir.device_id AND ir.source = 'device' WHERE ",
+    );
+    filter.to_sql(&mut sql)?;
+    sql.push(" GROUP BY origin, device");
+    let mut stmt = conn.prepare(&sql.sql)?;
+    let rows = stmt.query_map(params_from_iter(sql.params.iter()), |r| {
+        let device = match (
+            r.get::<_, Option<DeviceId>>(1)?,
+            r.get::<_, Option<String>>(2)?,
+        ) {
+            (Some(id), Some(name)) => Some(DeviceRef {
+                id,
+                name,
+                revoked: r.get(3)?,
+            }),
+            _ => None,
+        };
+        Ok(OriginCount {
+            origin: r.get(0)?,
+            device,
+            count: u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
+        })
+    })?;
+    let mut origins = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    origins.sort_by_key(|o| (o.origin, o.device.as_ref().map(|d| d.id)));
+    Ok(OriginsResponse { origins })
 }
 
 /// Ids of every media item matching `filter` (bulk actions over a search result),

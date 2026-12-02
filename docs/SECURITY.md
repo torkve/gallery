@@ -190,7 +190,8 @@ The check is a middleware on `/api/v1` (`gallery-server/auth.rs`):
   they are the only ones who can purge.
 - **Hidden media** exist only for admins (an admin's device with the `library` scope
   included; jobs and the CLI see everything). Only admins list hidden items
-  (`hidden=true|only`), hide or unhide them (`PATCH {hidden}`, bulk `set_hidden`); for
+  (`hidden=true|only` on `/media`, `/media/buckets`, `/media/folders`, `/media/origins`
+  and `/map/clusters`), hide or unhide them (`PATCH {hidden}`, bulk `set_hidden`); for
   anybody else those are `403 forbidden` with `details.field`, checked before anything
   is read. To anybody else a hidden item does not exist: every by-id route answers
   `404 not_found` byte-identically to an id that does not exist, selections list it

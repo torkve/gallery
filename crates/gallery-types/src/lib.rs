@@ -39,7 +39,7 @@ pub use faces::{FaceBox, FaceLandmarks, FaceSource, FaceState, NormPoint};
 pub use geo::{BBox, GeoPoint};
 pub use hash::{Md5Digest, Sha256Digest};
 pub use ids::*;
-pub use media::{FileRole, MediaFormat, MediaKind, Orientation, Rating, RawDeveloper};
+pub use media::{FileRole, MediaFormat, MediaKind, MediaOrigin, Orientation, Rating, RawDeveloper};
 pub use search::SearchQuery;
 pub use time::{LocalDate, LocalDateTime, TakenAt, Timestamp};
 

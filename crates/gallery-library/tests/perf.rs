@@ -143,6 +143,19 @@ fn generate(conn: &Connection, root: RootId) {
     // A few missing files (Shotwell's "offline"), so `media_offline` is selective.
     tx.execute("UPDATE media SET offline = 1 WHERE id % 97 = 0", [])
         .unwrap();
+    // Origins: most items from a Shotwell roll, some found by reconcile (a third of
+    // those adopted by Shotwell), one in 50 uploaded by a phone.
+    tx.execute_batch(
+        "INSERT INTO users (id, username, username_key, display_name, role, webauthn_user_id, created_at, updated_at) \
+         VALUES (1, 'anna', 'anna', 'Anna', 'admin', zeroblob(16), 1, 1); \
+         INSERT INTO devices (id, user_id, name, platform, public_key_jwk, jkt, scopes_json, created_at) \
+         VALUES (1, 1, 'Pixel 8', 'android', '{}', 'jkt-1', '[\"sync\"]', 1); \
+         INSERT INTO import_rolls (id, started_at, source) VALUES (1, 0, 'shotwell'), (2, 0, 'reconcile'); \
+         INSERT INTO import_rolls (id, started_at, source, user_id, device_id) VALUES (3, 0, 'device', 1, 1); \
+         UPDATE media SET import_roll_id = CASE WHEN id % 50 = 0 THEN 3 WHEN id % 7 = 0 THEN 2 ELSE 1 END; \
+         UPDATE media SET shotwell_kind = 'photo', shotwell_id = id WHERE import_roll_id = 1 OR id % 21 = 0;",
+    )
+    .unwrap();
     tx.execute_batch("ANALYZE").unwrap();
     tx.commit().unwrap();
 }
@@ -279,6 +292,21 @@ fn indexes_are_used_and_queries_are_fast_on_50k_items() {
             "rating",
             FilterParams {
                 rating_min: Some(gallery_types::Rating::MAX),
+                ..Default::default()
+            },
+        ),
+        (
+            "origin shotwell",
+            FilterParams {
+                origin: Some(gallery_types::MediaOrigin::Shotwell),
+                ..Default::default()
+            },
+        ),
+        (
+            "origin device",
+            FilterParams {
+                origin: Some(gallery_types::MediaOrigin::Device),
+                origin_device: Some(gallery_types::DeviceId(1)),
                 ..Default::default()
             },
         ),

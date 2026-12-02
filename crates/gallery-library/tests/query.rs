@@ -860,3 +860,280 @@ fn folders_tree_and_filter() {
         })
     ));
 }
+
+/// Users and devices of the origin fixtures: user 1 with phones 1 ("Pixel 8") and 2.
+fn origin_devices(conn: &Connection) {
+    conn.execute_batch(
+        "INSERT INTO users (id, username, username_key, display_name, role, webauthn_user_id, created_at, updated_at) \
+         VALUES (1, 'anna', 'anna', 'Anna', 'editor', zeroblob(16), 1, 1); \
+         INSERT INTO devices (id, user_id, name, platform, public_key_jwk, jkt, scopes_json, created_at) \
+         VALUES (1, 1, 'Pixel 8', 'android', '{}', 'jkt-1', '[\"sync\"]', 1), \
+                (2, 1, 'iPhone', 'ios', '{}', 'jkt-2', '[\"sync\"]', 1);",
+    )
+    .unwrap();
+}
+
+fn set_shotwell_id(conn: &Connection, m: MediaId, shotwell_id: i64) {
+    conn.execute(
+        "UPDATE media SET shotwell_kind = 'photo', shotwell_id = ?1 WHERE id = ?2",
+        params![shotwell_id, m.0],
+    )
+    .unwrap();
+}
+
+/// One item per origin rule (DESIGN.md §9.2 `origin=`).
+struct OriginFixture {
+    web: i64,
+    cli: i64,
+    reconcile: i64,
+    pixel: i64,
+    iphone: i64,
+    shotwell_roll: i64,
+    shotwell_no_roll: i64,
+    adopted: i64,
+    pixel_in_shotwell: i64,
+    duplicate: i64,
+    hidden_pixel: i64,
+}
+
+fn origin_fixture(conn: &Connection, root: gallery_types::RootId) -> OriginFixture {
+    use gallery_library::testing::insert_device_roll;
+    use gallery_types::{DeviceId, UserId};
+    origin_devices(conn);
+    let web_roll = insert_roll(conn, NOW, "web").unwrap();
+    let cli_roll = insert_roll(conn, NOW, "cli").unwrap();
+    let reconcile_roll = insert_roll(conn, NOW, "reconcile").unwrap();
+    let shotwell_roll = insert_roll(conn, NOW, "shotwell").unwrap();
+    let pixel_roll = insert_device_roll(conn, NOW, UserId(1), DeviceId(1)).unwrap();
+    let iphone_roll = insert_device_roll(conn, NOW, UserId(1), DeviceId(2)).unwrap();
+    let add = |name: &str, roll: Option<gallery_types::ImportRollId>| {
+        let mut f = MediaFixture::new(root, name);
+        f.roll = roll;
+        f.insert(conn, NOW).unwrap()
+    };
+    let web = add("web.jpg", Some(web_roll));
+    let cli = add("cli.jpg", Some(cli_roll));
+    let reconcile = add("reconcile.jpg", Some(reconcile_roll));
+    let pixel = add("pixel.jpg", Some(pixel_roll));
+    let iphone = add("iphone.jpg", Some(iphone_roll));
+    let shotwell_with_roll = add("shotwell-roll.jpg", Some(shotwell_roll));
+    set_shotwell_id(conn, shotwell_with_roll, 101);
+    let shotwell_no_roll = add("shotwell-no-roll.jpg", None);
+    set_shotwell_id(conn, shotwell_no_roll, 102);
+    // Found by reconcile first, adopted by the Shotwell import later.
+    let adopted = add("adopted.jpg", Some(reconcile_roll));
+    set_shotwell_id(conn, adopted, 103);
+    // Uploaded by the phone, adopted by Shotwell later: the uploader wins.
+    let pixel_in_shotwell = add("pixel-shotwell.jpg", Some(pixel_roll));
+    set_shotwell_id(conn, pixel_in_shotwell, 104);
+    let duplicate = add("duplicate.jpg", None);
+    let mut f = MediaFixture::new(root, "hidden-pixel.jpg");
+    f.roll = Some(pixel_roll);
+    f.hidden = true;
+    let hidden_pixel = f.insert(conn, NOW).unwrap();
+    OriginFixture {
+        web: web.0,
+        cli: cli.0,
+        reconcile: reconcile.0,
+        pixel: pixel.0,
+        iphone: iphone.0,
+        shotwell_roll: shotwell_with_roll.0,
+        shotwell_no_roll: shotwell_no_roll.0,
+        adopted: adopted.0,
+        pixel_in_shotwell: pixel_in_shotwell.0,
+        duplicate: duplicate.0,
+        hidden_pixel: hidden_pixel.0,
+    }
+}
+
+fn sorted(mut v: Vec<i64>) -> Vec<i64> {
+    v.sort_unstable();
+    v
+}
+
+#[test]
+fn origin_filter_classifies_every_item() {
+    use gallery_types::api::media::HiddenFilter;
+    use gallery_types::{DeviceId, MediaOrigin};
+    let (conn, root) = conn();
+    let f = origin_fixture(&conn, root);
+    let by_origin = |origin: MediaOrigin| run(&conn, |q| q.origin = Some(origin));
+    let expected = [
+        (
+            MediaOrigin::Shotwell,
+            sorted(vec![f.shotwell_roll, f.shotwell_no_roll, f.adopted]),
+        ),
+        (
+            MediaOrigin::Device,
+            sorted(vec![f.pixel, f.iphone, f.pixel_in_shotwell]),
+        ),
+        (MediaOrigin::Web, vec![f.web]),
+        (MediaOrigin::Cli, vec![f.cli]),
+        (MediaOrigin::Reconcile, vec![f.reconcile]),
+        (MediaOrigin::Other, vec![f.duplicate]),
+    ];
+    assert_eq!(expected.len(), MediaOrigin::ALL.len());
+    // The six sets partition every visible item.
+    let all = run(&conn, |_| {});
+    let mut union = Vec::new();
+    for (origin, want) in &expected {
+        assert_eq!(&by_origin(*origin), want, "{origin:?}");
+        union.extend(want.iter().copied());
+        // `Not` has no NULL leak: the complement is everything else.
+        let not = search(
+            &conn,
+            SearchQuery::Not {
+                of: Box::new(SearchQuery::Origin {
+                    origin: *origin,
+                    device: None,
+                }),
+            },
+        );
+        let rest: Vec<i64> = all
+            .iter()
+            .copied()
+            .filter(|id| !want.contains(id))
+            .collect();
+        assert_eq!(not, rest, "not {origin:?}");
+    }
+    assert_eq!(sorted(union), all, "the origins partition the listing");
+    assert!(!all.contains(&f.hidden_pixel));
+
+    // `origin_device` narrows to one phone and implies `origin=device`.
+    let pixel = run(&conn, |q| q.origin_device = Some(DeviceId(1)));
+    assert_eq!(pixel, sorted(vec![f.pixel, f.pixel_in_shotwell]));
+    assert_eq!(
+        run(&conn, |q| {
+            q.origin = Some(MediaOrigin::Device);
+            q.origin_device = Some(DeviceId(2));
+        }),
+        vec![f.iphone]
+    );
+    // An unknown device lists nothing (no oracle).
+    assert!(run(&conn, |q| q.origin_device = Some(DeviceId(999))).is_empty());
+    // Hidden items stay out unless asked for.
+    assert_eq!(
+        run(&conn, |q| {
+            q.origin_device = Some(DeviceId(1));
+            q.hidden = Some(HiddenFilter::Include);
+        }),
+        sorted(vec![f.pixel, f.pixel_in_shotwell, f.hidden_pixel])
+    );
+    // A device with another origin is refused.
+    let bad = query::list_media(
+        &conn,
+        &MediaListQuery {
+            origin: Some(MediaOrigin::Web),
+            origin_device: Some(DeviceId(1)),
+            ..MediaListQuery::default()
+        },
+        gallery_types::Visibility::All,
+    );
+    assert!(
+        matches!(
+            bad,
+            Err(Error::Invalid {
+                field: "origin_device",
+                ..
+            })
+        ),
+        "{bad:?}"
+    );
+    // A device inside a saved-search AST with another origin is refused too.
+    let bad_ast = query::list(
+        &conn,
+        &MediaFilter::search(SearchQuery::Origin {
+            origin: MediaOrigin::Cli,
+            device: Some(DeviceId(1)),
+        }),
+        MediaSort::Taken,
+        SortOrder::Asc,
+        10,
+        None,
+    );
+    assert!(matches!(bad_ast, Err(Error::Invalid { .. })), "{bad_ast:?}");
+
+    // A revoked phone still matches its uploads.
+    conn.execute("UPDATE devices SET revoked_at = 1 WHERE id = 2", [])
+        .unwrap();
+    assert_eq!(
+        run(&conn, |q| q.origin_device = Some(DeviceId(2))),
+        vec![f.iphone]
+    );
+    // Deleting the user removes the phones: the uploads stay `device`, with no device.
+    conn.execute("DELETE FROM users WHERE id = 1", []).unwrap();
+    assert_eq!(
+        by_origin(MediaOrigin::Device),
+        sorted(vec![f.pixel, f.iphone, f.pixel_in_shotwell])
+    );
+    assert!(run(&conn, |q| q.origin_device = Some(DeviceId(1))).is_empty());
+}
+
+#[test]
+fn origin_facet_counts_match_the_filters() {
+    use gallery_types::api::media::{HiddenFilter, OriginsQuery};
+    use gallery_types::{DeviceId, MediaOrigin, Visibility};
+    let (conn, root) = conn();
+    origin_fixture(&conn, root);
+    let facet = |q: OriginsQuery| query::origins(&conn, &q, Visibility::All).unwrap().origins;
+    let rows = facet(OriginsQuery::default());
+    let keys: Vec<(MediaOrigin, Option<DeviceId>, u64)> = rows
+        .iter()
+        .map(|r| (r.origin, r.device.as_ref().map(|d| d.id), r.count))
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            (MediaOrigin::Shotwell, None, 3),
+            (MediaOrigin::Device, Some(DeviceId(1)), 2),
+            (MediaOrigin::Device, Some(DeviceId(2)), 1),
+            (MediaOrigin::Web, None, 1),
+            (MediaOrigin::Cli, None, 1),
+            (MediaOrigin::Reconcile, None, 1),
+            (MediaOrigin::Other, None, 1),
+        ]
+    );
+    assert_eq!(rows[1].device.as_ref().unwrap().name, "Pixel 8");
+    assert!(!rows[1].device.as_ref().unwrap().revoked);
+    // Each row's count is its filter's result size.
+    for r in &rows {
+        let listed = run(&conn, |q| {
+            q.origin = Some(r.origin);
+            q.origin_device = r.device.as_ref().map(|d| d.id);
+        });
+        assert_eq!(listed.len() as u64, r.count, "{r:?}");
+    }
+    // Filters apply; the hidden upload counts only when asked for.
+    let only_hidden = facet(OriginsQuery {
+        hidden: Some(HiddenFilter::Only),
+        ..OriginsQuery::default()
+    });
+    assert_eq!(only_hidden.len(), 1);
+    assert_eq!(
+        (only_hidden[0].origin, only_hidden[0].count),
+        (MediaOrigin::Device, 1)
+    );
+    let narrowed = facet(OriginsQuery {
+        origin_device: Some(DeviceId(2)),
+        ..OriginsQuery::default()
+    });
+    assert_eq!(narrowed.len(), 1);
+    assert_eq!(narrowed[0].count, 1);
+    // A revoked phone keeps its name and is marked; a deleted owner's phones collapse
+    // into one row without a device.
+    conn.execute("UPDATE devices SET revoked_at = 1 WHERE id = 2", [])
+        .unwrap();
+    let rows = facet(OriginsQuery::default());
+    assert!(rows[2].device.as_ref().unwrap().revoked);
+    conn.execute("DELETE FROM users WHERE id = 1", []).unwrap();
+    let rows = facet(OriginsQuery::default());
+    let device_rows: Vec<_> = rows
+        .iter()
+        .filter(|r| r.origin == MediaOrigin::Device)
+        .collect();
+    assert_eq!(device_rows.len(), 1);
+    assert_eq!(
+        (device_rows[0].device.as_ref(), device_rows[0].count),
+        (None, 3)
+    );
+}

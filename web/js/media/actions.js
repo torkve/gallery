@@ -495,7 +495,9 @@ registerBulkAction({
   label: 'media.bulk.unhide',
   icon: 'eye',
   role: 'admin',
-  available: ({ context }) => context === 'hidden',
+  // The Hidden view, and any library listing whose filters let hidden items in.
+  available: ({ context, source }) => context === 'hidden'
+    || (context === 'library' && ['true', 'only'].includes(String(source?.filters?.hidden ?? ''))),
   run: ({ ids, api }) => setHidden(api, ids, false),
 });
 

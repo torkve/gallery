@@ -1,14 +1,19 @@
 // Timeline: every item, newest first, grouped by day, with the month scrubber.
-// Sort order and filters live in the URL: ?sort=&order=&kind=&rating=&flagged=.
+// Sort order and filters live in the URL: ?sort=&order=&kind=&rating=&flagged=
+// (and &hidden=true|only for administrators), &origin=&origin_device=.
 
 import { h } from '../../core/dom.js';
+import { formatNumber } from '../../core/format.js';
 import { t } from '../../core/i18n.js';
 import { hasRole } from '../../core/session.js';
+import { originLabel, originValue, parseOriginValue } from '../../media/origin.js';
+import { filtersOf } from '../../media/source.js';
 import { libraryView, querySelect, setParam } from './common.js';
 import './strings.js';
 
 const SORTS = ['taken', 'imported', 'title', 'rating', 'file_name'];
 const KINDS = ['photo', 'video', 'raw'];
+const HIDDEN = ['true', 'only'];
 
 /** Parses the timeline filters from the URL (invalid values are ignored). */
 export function timelineQuery(q) {
@@ -27,7 +32,61 @@ export function timelineQuery(q) {
     const v = q.get(k);
     if (v && /^\d+$/.test(v)) out[k] = Number(v);
   }
+  // Hidden items exist only for administrators (a stale URL is ignored for others).
+  const hidden = q.get('hidden');
+  if (HIDDEN.includes(hidden) && hasRole('admin')) out.hidden = hidden;
+  // origin_device implies origin=device (any other origin is refused by the server).
+  const device = q.get('origin_device');
+  const phone = parseOriginValue(`device:${device}`);
+  Object.assign(out, phone.origin ? phone : parseOriginValue(q.get('origin')));
   return out;
+}
+
+/**
+ * The origin filter: a select filled from GET /media/origins (with the other filters,
+ * so it lists the alternatives); `device:<id>` stands for origin=device&origin_device=.
+ */
+function originSelect(ctx, query) {
+  const value = originValue(query.origin, query.origin_device);
+  const sel = querySelect(ctx, {
+    name: 'origin',
+    label: t('library.origin'),
+    value,
+    options: [{ value: '', label: t('library.origin.any') }, ...(value ? [{ value, label: value }] : [])],
+    onChange: (v) => {
+      const u = new URL(location.href);
+      for (const k of ['origin', 'origin_device', 'view']) u.searchParams.delete(k);
+      for (const [k, x] of Object.entries(parseOriginValue(v))) u.searchParams.set(k, String(x));
+      ctx.navigate(u.pathname + u.search);
+    },
+  });
+  const { origin: _o, origin_device: _d, ...rest } = query;
+  ctx.api.get('/media/origins', { query: filtersOf(rest) }).then((res) => {
+    const options = [{ value: '', label: t('library.origin.any') }];
+    const devices = res.origins.filter((r) => r.origin === 'device');
+    const count = (n) => ` (${formatNumber(n)})`;
+    for (const r of res.origins) {
+      if (r.origin !== 'device') {
+        options.push({ value: r.origin, label: originLabel(r.origin) + count(r.count) });
+      } else if (r === devices[0]) {
+        // Every phone (uploads of phones whose owner was deleted have no device), then
+        // each phone.
+        options.push({ value: 'device', label: t('media.origin.device') + count(devices.reduce((n, d) => n + d.count, 0)) });
+        for (const d of devices.filter((x) => x.device)) {
+          options.push({ value: originValue('device', d.device.id), label: originLabel('device', d.device) + count(d.count) });
+        }
+      }
+    }
+    // The current value stays choosable even when nothing matches it now.
+    if (value && !options.some((o) => o.value === value)) {
+      const parsed = parseOriginValue(value);
+      options.push({ value, label: parsed.origin_device ? originLabel('device', { name: `#${parsed.origin_device}`, revoked: false }) : originLabel(parsed.origin) });
+    }
+    sel.replaceChildren(...options.map((o) => h('option', { value: o.value, selected: o.value === value }, o.label)));
+  }).catch(() => {
+    // Without the list the select keeps "Any origin" (and the current value).
+  });
+  return sel;
 }
 
 export default async function TimelineView(ctx) {
@@ -76,7 +135,14 @@ export default async function TimelineView(ctx) {
       }),
       h('span', null, t('library.flaggedOnly'))),
     // Hidden items exist only for administrators.
-    hasRole('admin') ? h('a', { href: '/hidden', class: 'button library-hidden-link' }, t('library.hidden.link')) : null,
+    originSelect(ctx, query),
+    hasRole('admin') ? querySelect(ctx, {
+      name: 'hidden',
+      label: t('library.hiddenFilter'),
+      value: query.hidden ?? '',
+      options: [{ value: '', label: t('library.hiddenFilter.exclude') }, ...HIDDEN.map((v) => ({ value: v, label: t(`library.hiddenFilter.${v}`) }))],
+    }) : null,
+    hasRole('admin') ? h('a',{ href: '/hidden', class: 'button library-hidden-link' }, t('library.hidden.link')) : null,
   ];
   return libraryView(ctx, {
     title: t('nav.timeline'),

@@ -2,7 +2,7 @@
 // covering every SearchQuery criterion and operator (Shotwell's saved-search
 // dialog: text contexts, media type, flagged, modified, rating comparisons, dates;
 // plus format, tags, events, people, places, location, import roll, missing file,
-// folder). Nested
+// folder, import origin). Nested
 // groups go DEPTH_MAX deep.
 //
 //   const b = createBuilder({ api, root: fromAst(query) });
@@ -16,6 +16,7 @@ import { icon } from '../../core/icons.js';
 import { toastError } from '../../core/ui/toast.js';
 import { eventLabel, pickEvent, tagInput } from '../organize/pickers.js';
 import { folderLabel, loadFolders } from '../folders/model.js';
+import { ORIGINS, originLabel, originValue, parseOriginValue } from '../../media/origin.js';
 import { loadTags } from '../tags/model.js';
 import { CHANGES, CMPS, DATE_CMPS, FORMATS, GROUP_MODES, KINDS, RULE_OPS, TEXT_FIELDS, TEXT_MODES, newGroup, newRule, validate } from './query.js';
 import './strings.js';
@@ -37,6 +38,7 @@ export function createBuilder({ api, root }) {
   let people = null;
   let rolls = null;
   let folders = null;
+  let origins = null;
   let showProblems = false;
 
   // Labels of referenced objects (tags, events, …) are fetched once.
@@ -100,6 +102,17 @@ export function createBuilder({ api, root }) {
     }
     for (const r of rolls) names.roll.set(r.id, rollLabel(r));
     return rolls;
+  }
+
+  /** The phones that uploaded something, fetched once (GET /media/origins). */
+  function loadDevices() {
+    origins ??= api.get('/media/origins', { signal: s.signal })
+      .then((r) => r.origins.filter((o) => o.origin === 'device' && o.device).map((o) => o.device))
+      .catch((e) => {
+        if (e?.name !== 'AbortError') toastError(e);
+        return [];
+      });
+    return origins;
   }
 
   /** The folder list, fetched once (every folder rule's select waits for the same request). */
@@ -176,6 +189,26 @@ export function createBuilder({ api, root }) {
           h('input', { type: 'checkbox', checked: !!rule.recursive, dataset: { field: 'recursive' }, on: { change: (e) => { rule.recursive = e.target.checked; onChange(); } } }),
           h('span', null, t('search.subfolders')));
         return [sel, rec];
+      }
+      case 'origin': {
+        // Every origin, "Phones" for any phone, then each phone that uploaded something.
+        const current = originValue(rule.origin, rule.device);
+        const deviceOption = (d) => h('option', { value: originValue('device', d.id), selected: originValue('device', d.id) === current }, originLabel('device', d));
+        const base = () => ORIGINS.map((o) => h('option', { value: o, selected: o === current }, o === 'device' ? t('media.origin.device') : originLabel(o)));
+        const unknown = () => (rule.device != null ? deviceOption({ id: rule.device, name: `#${rule.device}`, revoked: false }) : null);
+        const sel = h('select', { 'aria-label': t('search.op.origin'), dataset: { field: 'origin' } }, base(), unknown());
+        loadDevices().then((devices) => {
+          // A phone the search names that uploaded nothing visible now stays choosable.
+          const known = devices.some((d) => d.id === rule.device);
+          sel.replaceChildren(...base(), ...devices.map(deviceOption), known ? null : unknown());
+        });
+        sel.addEventListener('change', () => {
+          const v = parseOriginValue(sel.value);
+          rule.origin = v.origin ?? 'shotwell';
+          rule.device = v.origin_device ?? null;
+          onChange();
+        });
+        return [sel];
       }
       case 'modified_by':
         return [

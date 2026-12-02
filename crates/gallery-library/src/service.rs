@@ -11,7 +11,7 @@ use gallery_types::api::events::{EventInfo, UpdateEventRequest};
 use gallery_types::api::media::{
     BucketsQuery, BucketsResponse, BulkOp, DownloadVariant, DuplicateGroup, EditsResponse,
     ExportOptions, FoldersQuery, FoldersResponse, MEDIA_TAGS_MAX_IDS, MediaDetail, MediaListQuery,
-    MediaSummary, MediaTags, SortOrder, UpdateMediaRequest,
+    MediaSummary, MediaTags, OriginsQuery, OriginsResponse, SortOrder, UpdateMediaRequest,
 };
 use gallery_types::api::rolls::ImportRoll;
 use gallery_types::api::searches::{CreateSearchRequest, SavedSearch, UpdateSearchRequest};
@@ -144,6 +144,11 @@ impl Library {
     /// `GET /media/folders`.
     pub async fn folders(&self, q: FoldersQuery, vis: Visibility) -> Result<FoldersResponse> {
         self.db.read(move |tx| query::folders(tx, &q, vis)).await
+    }
+
+    /// `GET /media/origins`.
+    pub async fn origins(&self, q: OriginsQuery, vis: Visibility) -> Result<OriginsResponse> {
+        self.db.read(move |tx| query::origins(tx, &q, vis)).await
     }
 
     /// `GET /media/{id}`.

@@ -2,6 +2,7 @@
 // Object references (tags, events, …) are shown by id; the builder shows names.
 
 import { t } from '../../core/i18n.js';
+import { originLabel } from '../../media/origin.js';
 import './strings.js';
 
 function leaf(q) {
@@ -27,6 +28,9 @@ function leaf(q) {
     case 'within': return t('search.describe.within', { bbox: q.bbox });
     case 'has_location': return q.value ? t('search.chip.loc') : t('search.adhoc.noLocation');
     case 'roll': return t('search.describe.roll', { id: q.roll });
+    case 'origin':
+      if (q.device != null) return t('search.describe.originDevice', { id: q.device });
+      return t('search.describe.origin', { v: q.origin === 'device' ? t('media.origin.device') : originLabel(q.origin) });
     case 'offline': return q.value ? t('search.describe.offline') : t('search.describe.online');
     case 'folder': {
       const params = { root: q.root, path: q.path ?? '' };

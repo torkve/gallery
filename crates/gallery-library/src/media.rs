@@ -8,13 +8,13 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use gallery_types::api::faces::FaceInfo;
 use gallery_types::api::media::{
-    BulkOp, EditsResponse, EventRef, ExifInfo, FlipAxis, MediaDetail, MediaFileInfo, PlaceRef,
-    RotateDirection, TakenAtInput, UpdateMediaRequest,
+    BulkOp, DeviceRef, EditsResponse, EventRef, ExifInfo, FlipAxis, MediaDetail, MediaFileInfo,
+    MediaOriginInfo, PlaceRef, RotateDirection, TakenAtInput, UpdateMediaRequest,
 };
 use gallery_types::{
     Adjustments, ChangeEntity, ChangeOp, Edits, EventId, FaceBox, FileRole, GeoPoint, Md5Digest,
-    MediaFileId, MediaFormat, MediaId, MediaKind, Orientation, PlaceId, Rating, RawDeveloper,
-    RootId, Sha256Digest, TakenAt, Timestamp, Visibility,
+    MediaFileId, MediaFormat, MediaId, MediaKind, MediaOrigin, Orientation, PlaceId, Rating,
+    RawDeveloper, RootId, Sha256Digest, TakenAt, Timestamp, Visibility,
 };
 
 use gallery_db::changelog::ChangeScope;
@@ -115,6 +115,11 @@ fn detail_row(r: &Row<'_>) -> rusqlite::Result<DetailRow> {
         imported_at: r.get(B + 3)?,
         file_mtime: r.get(B + 4)?,
         import_roll_id: r.get(B + 5)?,
+        // Filled by `detail` (`origin_of`).
+        origin: MediaOriginInfo {
+            source: MediaOrigin::Other,
+            device: None,
+        },
         exif: ExifInfo {
             camera_make: r.get(B + 6)?,
             camera_model: r.get(B + 7)?,
@@ -145,6 +150,33 @@ fn detail_row(r: &Row<'_>) -> rusqlite::Result<DetailRow> {
     })
 }
 
+/// Where item `id` was imported from (`crate::query::ORIGIN_CASE`), with its uploading
+/// device while that still exists.
+fn origin_of(conn: &Connection, id: MediaId) -> Result<MediaOriginInfo> {
+    Ok(conn.query_row(
+        &format!(
+            "SELECT {}, d.id, d.name, d.revoked_at IS NOT NULL \
+             FROM media m LEFT JOIN import_rolls ir ON ir.id = m.import_roll_id \
+             LEFT JOIN devices d ON d.id = ir.device_id AND ir.source = 'device' \
+             WHERE m.id = ?1",
+            crate::query::ORIGIN_CASE
+        ),
+        [id],
+        |r| {
+            let source: MediaOrigin = r.get(0)?;
+            let device = match (r.get(1)?, r.get::<_, Option<String>>(2)?) {
+                (Some(id), Some(name)) if source == MediaOrigin::Device => Some(DeviceRef {
+                    id,
+                    name,
+                    revoked: r.get(3)?,
+                }),
+                _ => None,
+            };
+            Ok(MediaOriginInfo { source, device })
+        },
+    )?)
+}
+
 fn file_name_of(rel: &str) -> String {
     rel.rsplit('/').next().unwrap_or(rel).to_owned()
 }
@@ -171,6 +203,7 @@ pub fn detail(conn: &Connection, id: MediaId) -> Result<MediaDetail> {
         .optional()?
         .ok_or(Error::NotFound("media"))?;
     let mut d = row.detail;
+    d.origin = origin_of(conn, id)?;
     if let Some(place) = row.place {
         d.place = conn
             .query_row(

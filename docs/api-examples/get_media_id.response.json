@@ -26,6 +26,14 @@
   "imported_at": "2024-05-17T10:30:00Z",
   "file_mtime": "2024-05-17T09:31:00Z",
   "import_roll_id": 5,
+  "origin": {
+    "source": "device",
+    "device": {
+      "id": 3,
+      "name": "Pixel 8",
+      "revoked": false
+    }
+  },
   "exif": {
     "camera_make": "NIKON CORPORATION",
     "camera_model": "NIKON D750",

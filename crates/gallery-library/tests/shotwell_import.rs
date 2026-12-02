@@ -708,12 +708,43 @@ fn full_import_of_the_schema20_fixture() {
     assert_eq!(json["counts"]["photos"]["inserted"], 15);
 }
 
+/// Items listed per origin (hidden and trashed included) and the number of media rows.
+fn origins(conn: &Connection) -> (BTreeMap<&'static str, usize>, usize) {
+    use gallery_library::query::{self, MediaFilter};
+    use gallery_types::api::media::{HiddenFilter, MediaSort, SortOrder};
+    use gallery_types::{MediaOrigin, SearchQuery};
+    let mut out = BTreeMap::new();
+    for origin in MediaOrigin::ALL {
+        let mut n = 0;
+        for trash in [false, true] {
+            let filter = MediaFilter {
+                trash,
+                hidden: HiddenFilter::Include,
+                ..MediaFilter::search(SearchQuery::Origin {
+                    origin: *origin,
+                    device: None,
+                })
+            };
+            n += query::list(conn, &filter, MediaSort::Taken, SortOrder::Asc, 500, None)
+                .unwrap()
+                .items
+                .len();
+        }
+        out.insert(origin.as_str(), n);
+    }
+    (out, q::<i64>(conn, "SELECT count(*) FROM media") as usize)
+}
+
 #[test]
 fn rerun_is_a_no_op() {
     let env = Env::new("");
     env.import();
     let conn = env.open();
     let before = table_counts(&conn);
+    // Every imported item reads `shotwell`.
+    let (by_origin, total) = origins(&conn);
+    assert!(total > 0);
+    assert_eq!(by_origin["shotwell"], total, "{by_origin:?}");
     let map_before: Vec<(String, i64, String, i64, String)> = conn
         .prepare("SELECT source_table, shotwell_id, shotwell_key, entity_id, imported_fingerprint FROM shotwell_map ORDER BY 1, 2, 3")
         .unwrap()
@@ -734,6 +765,11 @@ fn rerun_is_a_no_op() {
     );
     let conn = env.open();
     assert_eq!(table_counts(&conn), before);
+    assert_eq!(
+        origins(&conn),
+        (by_origin, total),
+        "the re-run changed no origin"
+    );
     let map_after: Vec<(String, i64, String, i64, String)> = conn
         .prepare("SELECT source_table, shotwell_id, shotwell_key, entity_id, imported_fingerprint FROM shotwell_map ORDER BY 1, 2, 3")
         .unwrap()

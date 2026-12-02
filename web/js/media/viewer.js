@@ -23,6 +23,7 @@ import { confirmDialog } from '../core/ui/dialog.js';
 import * as actions from './actions.js';
 import { listViewerActions, listViewerOverlays, onExtensionsChanged, viewerSlot } from './extensions.js';
 import { mediaIcon } from './icons.js';
+import { originLabel } from './origin.js';
 import { previewUrl, thumbUrl } from './thumbs.js';
 import './strings.js';
 
@@ -965,6 +966,7 @@ export function createViewerCore(o) {
       dl.append(...(kv(t('media.info.place'), d.place ? [d.place.name, d.place.country].filter(Boolean).join(', ') : null) ?? []));
       if (d.location) dl.append(...(kv(t('media.info.location'), `${d.location.lat.toFixed(5)}, ${d.location.lon.toFixed(5)}`, { class: 'mono' }) ?? []));
       dl.append(...(kv(t('media.info.imported'), d.imported_at ? formatDateTime(d.imported_at) : null) ?? []));
+      if (d.origin) dl.append(...(kv(t('media.info.origin'), originLabel(d.origin.source, d.origin.device), { dataset: { testid: 'viewer-origin' } }) ?? []));
     }
     parts.push(dl);
 

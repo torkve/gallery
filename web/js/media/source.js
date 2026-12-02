@@ -21,7 +21,7 @@ import { hasRole } from '../core/session.js';
 export const CHUNK = 1000;
 export const PAGE = 500;
 
-const FILTER_KEYS = ['event', 'tag', 'person', 'rating_min', 'flagged', 'kind', 'from', 'to', 'local_from', 'local_to', 'bbox', 'place', 'q', 'search', 'trash', 'hidden', 'roll', 'undated', 'offline', 'folder_root', 'folder', 'subfolders', 'query'];
+const FILTER_KEYS = ['event', 'tag', 'person', 'rating_min', 'flagged', 'kind', 'from', 'to', 'local_from', 'local_to', 'bbox', 'place', 'q', 'search', 'trash', 'hidden', 'roll', 'origin', 'origin_device', 'undated', 'offline', 'folder_root', 'folder', 'subfolders', 'query'];
 
 /** The `/media` filters of a query object (no sort/cursor/limit). `hidden` is
  * dropped for non-administrators: the server refuses it to them. */
@@ -427,7 +427,7 @@ export function createMediaSource(api, query = {}, opts = {}) {
     },
     /** True when some filters cannot be checked client-side (tag, person, q, …). */
     get opaqueFilters() {
-      return ['tag', 'person', 'bbox', 'place', 'q', 'search', 'roll', 'from', 'to', 'folder_root', 'query'].some((k) => k in filters);
+      return ['tag', 'person', 'bbox', 'place', 'q', 'search', 'roll', 'origin', 'origin_device', 'from', 'to', 'folder_root', 'query'].some((k) => k in filters);
     },
     /**
      * Loads every item id of the listing (for "select all"), up to `max`.

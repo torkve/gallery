@@ -15,7 +15,9 @@
 // undated ones in the root itself; root 2 (every 13th item) holds "Дача & друзья
 // #1 (50%)" and its subfolder "Лето 2024" (names that need URL escaping).
 // GET /media/folders, the folder_root/folder/subfolders and offline filters and the
-// `folder` / `offline` SearchQuery criteria follow docs/API.md. Bulk `enhance`
+// `folder` / `offline` SearchQuery criteria follow docs/API.md, as do GET
+// /media/origins, the origin / origin_device filters and the `origin` criterion
+// (derived from each item's roll; rolls 3 and 5 come from phone 3). Bulk `enhance`
 // queues (the items change shortly after, reported through /changes) and
 // `set_adjustments` applies at once; both skip videos (`skipped`).
 //
@@ -245,6 +247,10 @@ function evalQuery(n, it) {
     case 'roll': return it._roll === n.roll;
     case 'offline': return !!it.offline === !!n.value;
     case 'folder': return it._root === n.root && inFolder(it._folder, n.path ?? '', !!n.recursive);
+    case 'origin': {
+      const o = originOf(it);
+      return o.source === n.origin && (n.device == null || o.device?.id === n.device);
+    }
     case 'text': return (it.title ?? '').toLowerCase().includes(String(n.value ?? '').toLowerCase());
     case 'taken': {
       const d = dayOf(it);
@@ -257,6 +263,18 @@ function evalQuery(n, it) {
     }
     default: return true;
   }
+}
+
+/** Paired phones the generated rolls name (`import_rolls.device_id`). */
+const DEVICES = { 3: { id: 3, name: 'Pixel 8', revoked: false } };
+const ORIGINS = ['shotwell', 'device', 'web', 'cli', 'reconcile', 'other'];
+
+/** Where an item was imported from (MediaDetail.origin), derived from its roll. */
+function originOf(it) {
+  const roll = it._roll == null ? null : lib.rolls.find((r) => r.id === it._roll);
+  if (!roll) return { source: 'other', device: null };
+  const device = roll.source === 'device' && roll.device_id != null ? DEVICES[roll.device_id] ?? null : null;
+  return { source: roll.source, device };
 }
 
 function matcher(q) {
@@ -278,6 +296,8 @@ function matcher(q) {
   const folderRoot = q.has('folder_root') ? Number(q.get('folder_root')) : null;
   const folder = q.get('folder') ?? '';
   const subfolders = bool(q.get('subfolders'));
+  const origin = q.get('origin');
+  const originDevice = q.has('origin_device') ? Number(q.get('origin_device')) : null;
   let ast = null;
   if (q.has('query')) {
     try {
@@ -303,6 +323,11 @@ function matcher(q) {
     if (undated !== null && !it.taken_at !== undated) return false;
     if (offline !== null && !!it.offline !== offline) return false;
     if (folderRoot !== null && (it._root !== folderRoot || !inFolder(it._folder, folder, subfolders))) return false;
+    if (origin || originDevice !== null) {
+      const o = originOf(it);
+      if (origin && o.source !== origin) return false;
+      if (originDevice !== null && (o.source !== 'device' || o.device?.id !== originDevice)) return false;
+    }
     if (localFrom || localTo) {
       const d = dayOf(it);
       if (d === null || (localFrom && d < localFrom) || (localTo && d >= localTo)) return false;
@@ -449,6 +474,21 @@ function folders(q) {
   return { folders: [...rows.values()].sort((a, b) => a.root - b.root || segCmp(a.path, b.path)) };
 }
 
+/** GET /media/origins: matching items per origin (per phone), in MediaOrigin order. */
+function origins(q) {
+  const match = matcher(q);
+  const rows = new Map();
+  for (const it of lib.items) {
+    if (!match(it)) continue;
+    const o = originOf(it);
+    const k = `${o.source}:${o.device?.id ?? ''}`;
+    if (!rows.has(k)) rows.set(k, { origin: o.source, device: o.device, count: 0 });
+    rows.get(k).count++;
+  }
+  const order = (r) => ORIGINS.indexOf(r.origin) * 1e6 + (r.device?.id ?? 0);
+  return { origins: [...rows.values()].sort((a, b) => order(a) - order(b)) };
+}
+
 function detail(it) {
   const d = summary(it);
   const name = `IMG_${it.id}.${it.format === 'raw' ? 'NEF' : it.format === 'heic' ? 'HEIC' : it.kind === 'video' ? 'MP4' : 'JPG'}`;
@@ -475,6 +515,7 @@ function detail(it) {
     imported_at: isoZ(it._imported),
     file_mtime: it.taken_at?.utc ?? null,
     import_roll_id: it._roll,
+    origin: originOf(it),
     exif: it.kind === 'video' ? null : { camera_make: 'NIKON CORPORATION', camera_model: 'NIKON D750', lens: '24.0-120.0 mm f/4.0', iso: 200, aperture: 8.0, shutter_s: 0.004, focal_mm: 35.0 },
     location: null,
     place: null,
@@ -591,6 +632,7 @@ export function handle({ method, path, query, body, json, error }) {
   }
   if (key === 'GET /media/buckets' && !delegated) return json(200, buckets(query));
   if (key === 'GET /media/folders' && !delegated) return json(200, folders(query));
+  if (key === 'GET /media/origins' && !delegated) return json(200, origins(query));
   if ((m = /^GET \/media\/(\d+)$/.exec(key)) && mine(m[1])) return json(200, detail(lib.byId.get(Number(m[1]))));
   if ((m = /^PATCH \/media\/(\d+)$/.exec(key)) && mine(m[1])) {
     const id = Number(m[1]);

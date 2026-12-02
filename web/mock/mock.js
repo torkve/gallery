@@ -351,7 +351,7 @@ export function install(scenario, query) {
     // Hidden media exist only for administrators: the `hidden` filter, PATCH {hidden} and
     // the bulk `set_hidden` are 403 for anybody else, as on the server.
     if (st.role !== 'admin') {
-      const filtered = method === 'GET' && ['/media', '/media/buckets', '/media/folders', '/map/clusters'].includes(path);
+      const filtered = method === 'GET' && ['/media', '/media/buckets', '/media/folders', '/media/origins', '/map/clusters'].includes(path);
       if (filtered && ['true', 'only'].includes(u.searchParams.get('hidden'))) {
         return error(403, 'forbidden', 'hidden: administrators only', { field: 'hidden' });
       }

@@ -374,7 +374,7 @@ pub fn routes() -> Vec<RouteSpec> {
         r(Get, "/media", VIEWER, "List media (filters, sort, keyset pagination)")
             .query::<media::MediaListQuery>()
             .resp::<common::Page<media::MediaSummary>>()
-            .notes("Hidden items exist only for administrators: `hidden=true|only` is `403 forbidden` for anybody else (here and on `/media/buckets`, `/media/folders`, `/map/clusters`), and every route addressing a hidden item by id answers them exactly as for an id that does not exist."),
+            .notes("Hidden items exist only for administrators: `hidden=true|only` is `403 forbidden` for anybody else (here and on `/media/buckets`, `/media/folders`, `/media/origins`, `/map/clusters`), and every route addressing a hidden item by id answers them exactly as for an id that does not exist."),
         r(Get, "/media/buckets", VIEWER, "Counts per month/day for the timeline scrubber")
             .query::<media::BucketsQuery>()
             .resp::<media::BucketsResponse>(),
@@ -382,6 +382,10 @@ pub fn routes() -> Vec<RouteSpec> {
             .query::<media::FoldersQuery>()
             .resp::<media::FoldersResponse>()
             .notes("Lists every directory holding media that match the filters, its ancestors and one `\"\"` entry per root; `count` is direct, `total` includes subdirectories. Paths are relative to the root (absolute root paths are never sent). Browse a directory with `GET /media?folder_root=&folder=&subfolders=`."),
+        r(Get, "/media/origins", VIEWER, "Where the matching media were imported from, with counts")
+            .query::<media::OriginsQuery>()
+            .resp::<media::OriginsResponse>()
+            .notes("One row per origin with at least one matching item; phone uploads have one row per uploading device (its name, and `revoked` once unpaired; `device: null` for phones whose owner was deleted). List an origin with `GET /media?origin=` (and `origin_device=` for a device). An origin is classified from the item's import roll and Shotwell id: an uploader's roll (`device`, `web`, `cli`) wins, then `shotwell` (a Shotwell roll or id), then `reconcile`, else `other`."),
         r(Get, "/media/tags", VIEWER, "Explicitly attached tags of many media at once")
             .query::<media::MediaTagsQuery>()
             .resp::<media::MediaTagsResponse>(),

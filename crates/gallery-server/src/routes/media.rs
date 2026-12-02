@@ -36,6 +36,7 @@ pub fn routes() -> Router<AppState> {
         .route("/media", get(list))
         .route("/media/buckets", get(buckets))
         .route("/media/folders", get(folders))
+        .route("/media/origins", get(origins))
         .route("/media/tags", get(media_tags))
         .route("/media/bulk", post(bulk))
         .route("/media/trash", post(trash))
@@ -82,6 +83,14 @@ async fn folders(
     ApiQuery(q): ApiQuery<FoldersQuery>,
 ) -> ApiResult<Json<FoldersResponse>> {
     Ok(Json(state.library().folders(q, p.visibility()).await?))
+}
+
+async fn origins(
+    State(state): State<AppState>,
+    p: RequireRole<Viewer>,
+    ApiQuery(q): ApiQuery<OriginsQuery>,
+) -> ApiResult<Json<OriginsResponse>> {
+    Ok(Json(state.library().origins(q, p.visibility()).await?))
 }
 
 async fn detail(

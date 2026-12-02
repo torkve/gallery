@@ -4,10 +4,18 @@
 // Ad-hoc URL keys (on /searches): q, kind, rating (minimum), rmax (maximum; equal
 // to `rating` = exactly), flagged (1|0), from, to (local dates, inclusive), tag,
 // event, person, loc (1 = has a location, 0 = has none), edits (1 = has edits),
-// noevent (1). Criteria GET /media has no plain parameter for travel as a
-// SearchQuery in its `query` parameter.
+// noevent (1), origin + origin_device (as on GET /media), hidden (true|only;
+// administrators only). Criteria GET /media has no
+// plain parameter for travel as a SearchQuery in its `query` parameter. `hidden` is
+// never part of a SearchQuery: saved searches are shared, hidden items are not.
 
-export const ADHOC_KEYS = ['q', 'kind', 'rating', 'rmax', 'flagged', 'from', 'to', 'tag', 'event', 'person', 'loc', 'edits', 'noevent'];
+import { hasRole } from '../../core/session.js';
+import { ORIGINS, originValue, parseOriginValue } from '../../media/origin.js';
+
+export const ADHOC_KEYS = ['q', 'kind', 'rating', 'rmax', 'flagged', 'from', 'to', 'tag', 'event', 'person', 'loc', 'edits', 'noevent', 'origin', 'origin_device', 'hidden'];
+
+/** Values of the ad-hoc `hidden` filter (GET /media `hidden=`). */
+export const HIDDEN_MODES = ['true', 'only'];
 
 const RATING = /^-?[0-5]$/;
 
@@ -27,6 +35,12 @@ export function adhocFromQuery(params) {
   if (get('edits') === '1') f.edits = true;
   // "No event" and "in event X" exclude each other; the explicit event wins.
   if (get('noevent') === '1' && !f.event) f.noevent = true;
+  // One filter value: `shotwell`, …, or `device:<id>` (origin_device implies origin=device).
+  let origin = parseOriginValue(`device:${get('origin_device')}`);
+  if (!origin.origin) origin = parseOriginValue(get('origin'));
+  if (origin.origin) f.origin = originValue(origin.origin, origin.origin_device);
+  // Hidden items exist only for administrators (a stale URL is ignored for others).
+  if (HIDDEN_MODES.includes(get('hidden')) && hasRole('admin')) f.hidden = get('hidden');
   return f;
 }
 
@@ -44,6 +58,8 @@ export function adhocToSearch(f) {
   if (f.loc !== undefined) p.set('loc', f.loc ? '1' : '0');
   if (f.edits) p.set('edits', '1');
   if (f.noevent) p.set('noevent', '1');
+  for (const [k, v] of Object.entries(parseOriginValue(f.origin))) p.set(k, String(v));
+  if (f.hidden) p.set('hidden', f.hidden);
   const s = p.toString();
   return s ? `?${s}` : '';
 }
@@ -93,6 +109,8 @@ export function adhocToMedia(f) {
   if (f.tag) q.tag = f.tag;
   if (f.event) q.event = f.event;
   if (f.person) q.person = f.person;
+  Object.assign(q, parseOriginValue(f.origin));
+  if (f.hidden) q.hidden = f.hidden;
   const query = mediaQueryParam(extraCriteria(f));
   if (query) q.query = query;
   return q;
@@ -102,7 +120,8 @@ function shiftDay(day, n) {
   return dayKey(localDay(day, n));
 }
 
-/** The equivalent SearchQuery of ad-hoc filters (for "Save as search"). */
+/** The equivalent SearchQuery of ad-hoc filters (for "Save as search"); the
+ * `hidden` filter has no SearchQuery form and is left out. */
 export function adhocToAst(f) {
   const of = [];
   if (f.q) for (const term of f.q.split(/\s+/).filter(Boolean)) of.push({ op: 'text', field: 'any', mode: 'contains', value: term });
@@ -116,6 +135,8 @@ export function adhocToAst(f) {
   if (f.tag) of.push({ op: 'tag', tag: f.tag, descendants: true });
   if (f.event) of.push({ op: 'event', event: f.event });
   if (f.person) of.push({ op: 'person', person: f.person });
+  const origin = parseOriginValue(f.origin);
+  if (origin.origin) of.push({ op: 'origin', origin: origin.origin, ...(origin.origin_device ? { device: origin.origin_device } : {}) });
   of.push(...extraCriteria(f));
   return { op: 'all', of };
 }
@@ -143,6 +164,7 @@ export const RULES = [
   { op: 'roll', defaults: { roll: null } },
   { op: 'offline', defaults: { value: true } },
   { op: 'folder', defaults: { root: null, path: '', recursive: false } },
+  { op: 'origin', defaults: { origin: 'shotwell', device: null } },
 ];
 export const RULE_OPS = RULES.map((r) => r.op);
 
@@ -188,6 +210,12 @@ export function toAst(node) {
     case 'offline':
     case 'has_location': return { op, value: !!fields.value };
     case 'folder': return { op, root: fields.root === null || fields.root === undefined ? null : Number(fields.root), path: String(fields.path ?? ''), recursive: !!fields.recursive };
+    case 'origin': {
+      // `device` only with origin `device` (the server refuses it otherwise).
+      const out = { op, origin: fields.origin };
+      if (fields.origin === 'device' && fields.device !== null && fields.device !== undefined) out.device = Number(fields.device);
+      return out;
+    }
     case 'modified_by': return { op, change: fields.change, value: !!fields.value };
     case 'rating': return { op, cmp: fields.cmp, value: Number(fields.value) };
     case 'taken': {
@@ -246,6 +274,9 @@ export function validate(node, out = []) {
     case 'place': if (!node.place) bad('place'); break;
     case 'roll': if (!node.roll) bad('roll'); break;
     case 'folder': if (!node.root || !validFolderPath(node.path)) bad('folder'); break;
+    case 'origin':
+      if (!ORIGINS.includes(node.origin) || (node.device != null && (node.origin !== 'device' || !(Number.isSafeInteger(node.device) && node.device > 0)))) bad('origin');
+      break;
     case 'within': if (!parseBbox(node.bbox)) bad('bbox'); break;
     case 'text':
       if (node.mode !== 'is_set' && node.mode !== 'is_not_set' && !String(node.value ?? '').trim()) bad('value');
